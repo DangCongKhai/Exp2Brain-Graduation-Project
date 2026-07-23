@@ -1,0 +1,97 @@
+"""Shared data models for the experiment-block pipeline."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class TableMode(str, Enum):
+    SINGLE_CONTRAST = "single_contrast"
+    SECTION_ROWS_ONLY = "section_rows_only"
+    COMPARISON_CARRY_FORWARD = "comparison_carry_forward"
+    MULTI_LEVEL = "multi_level"
+
+
+class ValidationStatus(str, Enum):
+    EXACT_MATCH = "exact_match" # Same set of peaks
+    SUPERSET = "superset" # More peaks than the reference
+    SUBSET = "subset" # Less peaks than the reference
+    MISMATCH = "mismatch" # Different set of peaks
+    NO_COORDS_PARSED = "no_coords_parsed" # No peaks parsed
+    NO_TABLE_IN_XML = "no_table_in_xml" # No table in XML
+    NO_FULLTEXT = "no_fulltext" # No fulltext
+    PARSE_FAILED = "parse_failed"
+
+
+class BlockLabels(BaseModel):
+    outer: str | None = None
+    inner: str | None = None
+
+
+class LeafBlock(BaseModel):
+    block_id: str
+    labels: BlockLabels
+    coordinates: list[tuple[float, float, float]] = Field(default_factory=list)
+
+    def coord_set(self) -> set[tuple[float, float, float]]:
+        return set(self.coordinates)
+
+
+class ParsedTable(BaseModel):
+    table_id: str
+    table_label: str | None = None
+    caption: str | None = None
+    mode: TableMode
+    comparison_col: int | None = None
+    xyz_cols: tuple[int, int, int] | None = None
+    coordinate_space: str = "unknown"
+    blocks: list[LeafBlock] = Field(default_factory=list)
+    row_trace: list[dict[str, Any]] = Field(default_factory=list)
+
+    def union_coords(self) -> set[tuple[float, float, float]]:
+        out: set[tuple[float, float, float]] = set()
+        for block in self.blocks:
+            out |= block.coord_set()
+        return out
+
+
+class BlockTextBundle(BaseModel):
+    pmid: int
+    pmcid: int
+    table_id: str
+    block_id: str
+    block_labels: BlockLabels
+    caption: str | None = None
+    methods_excerpt: str = ""
+    results_excerpt: str = ""
+    title: str = ""
+    abstract_excerpt: str = ""
+
+
+class TextStructured(BaseModel):
+    task_description: str
+    contrast_description: str
+    modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
+    population: str = ""
+
+
+class ExperimentBlockRecord(BaseModel):
+    pmid: int
+    pmcid: int
+    table_id: str
+    table_name: str | None = None
+    block_id: str
+    table_mode: TableMode
+    block_labels: BlockLabels
+    n_coordinates: int
+    coordinates: list[list[float]]
+    coordinate_space: str = "unknown"
+    text: str = ""
+    text_structured: dict[str, Any] = Field(default_factory=dict)
+    text_sources: dict[str, Any] = Field(default_factory=dict)
+    validation_status: ValidationStatus = ValidationStatus.EXACT_MATCH
+    granularity: str = "contrast"
+    split: str = "train"
