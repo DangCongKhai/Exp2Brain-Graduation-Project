@@ -1,10 +1,33 @@
 [project]
-name = "graduation-project-fmri-image-reconstruction"
+name = "graduation-project"
 version = "0.1.0"
-description = "Add your description here"
+description = "Contrast-level text-to-brain activation dataset pipeline"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.43.6",
+    "lxml>=5.0.0",
+    "matplotlib>=3.11.0",
     "nilearn>=0.13.1",
+    "openai>=2.47.0",
+    "pandas>=2.2.0",
+    "pubget>=0.0.7",
+    "pyarrow>=16.0.0",
+    "pydantic>=2.0.0",
+    "requests>=2.31.0",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
