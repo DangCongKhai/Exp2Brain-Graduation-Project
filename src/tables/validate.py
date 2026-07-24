@@ -1,0 +1,122 @@
+"""Reconcile parsed leaf-block coordinates against NeuroQuery ground truth."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+from src.schemas import ParsedTable, ValidationStatus
+
+
+def round_coord(coord: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (round(float(coord[0]), 1), round(float(coord[1]), 1), round(float(coord[2]), 1))
+
+
+def as_coord_set(
+    coords: list[tuple[float, float, float]] | set[tuple[float, float, float]],
+) -> set[tuple[float, float, float]]:
+    return {round_coord(c) for c in coords}
+
+
+def reconcile(
+    parsed: ParsedTable | None,
+    expected: set[tuple[float, float, float]],
+) -> dict[str, Any]:
+    expected = as_coord_set(expected)
+    if parsed is None:
+        return {
+            "status": ValidationStatus.NO_TABLE_IN_XML.value,
+            "parsed": set(),
+            "expected": expected,
+            "missing": sorted(expected),
+            "extra": [],
+            "n_blocks": 0,
+            "mode": None,
+        }
+
+    parsed_set = as_coord_set(parsed.union_coords())
+    missing = expected - parsed_set
+    extra = parsed_set - expected
+
+    if not parsed_set:
+        status = ValidationStatus.NO_COORDS_PARSED
+    elif not missing and not extra:
+        status = ValidationStatus.EXACT_MATCH
+    elif missing and not extra:
+        status = ValidationStatus.SUBSET
+    elif extra and not missing:
+        status = ValidationStatus.SUPERSET
+    else:
+        status = ValidationStatus.MISMATCH
+
+    return {
+        "status": status.value,
+        "parsed": parsed_set,
+        "expected": expected,
+        "missing": sorted(missing),
+        "extra": sorted(extra),
+        "n_blocks": len(parsed.blocks),
+        "mode": parsed.mode.value,
+        "xyz_cols": parsed.xyz_cols,
+        "comparison_col": parsed.comparison_col,
+    }
+
+
+def write_quarantine(
+    quarantine_dir: Path,
+    *,
+    pmid: int,
+    table_id: str,
+    tables_xml: Path | None,
+    parsed: ParsedTable | None,
+    result: dict[str, Any],
+) -> Path:
+    safe_tid = table_id.replace("/", "_")
+    out = quarantine_dir / f"{pmid}_{safe_tid}"
+    out.mkdir(parents=True, exist_ok=True)
+
+    if tables_xml and tables_xml.exists():
+        shutil.copy2(tables_xml, out / "tables.xml")
+
+    parse_debug = {
+        "pmid": pmid,
+        "table_id": table_id,
+        "mode": result.get("mode"),
+        "xyz_cols": result.get("xyz_cols"),
+        "comparison_col": result.get("comparison_col"),
+        "n_blocks": result.get("n_blocks"),
+        "blocks": [],
+        "row_trace": [],
+    }
+    if parsed is not None:
+        parse_debug["blocks"] = [
+            {
+                "block_id": b.block_id,
+                "labels": b.labels.model_dump(),
+                "n_coordinates": len(b.coordinates),
+                "coordinates": [list(c) for c in b.coordinates],
+            }
+            for b in parsed.blocks
+        ]
+        parse_debug["row_trace"] = parsed.row_trace
+
+    (out / "parse_debug.json").write_text(
+        json.dumps(parse_debug, indent=2, default=str), encoding="utf-8"
+    )
+    (out / "diff.json").write_text(
+        json.dumps(
+            {
+                "status": result["status"],
+                "missing": [list(c) for c in result["missing"]],
+                "extra": [list(c) for c in result["extra"]],
+                "n_expected": len(result["expected"]),
+                "n_parsed": len(result["parsed"]),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (out / "status.txt").write_text(result["status"] + "\n", encoding="utf-8")
+    return out
