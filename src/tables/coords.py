@@ -168,19 +168,139 @@ def find_xyz_column_groups(headers: Sequence[str]) -> list[tuple[int, int, int]]
 def prefer_xyz_group(
     headers: Sequence[str], groups: list[tuple[int, int, int]]
 ) -> tuple[int, int, int] | None:
+    ranked = score_xyz_groups(headers, groups)
+    return ranked[0] if ranked else None
+
+
+def score_xyz_groups(
+    headers: Sequence[str], groups: list[tuple[int, int, int]]
+) -> list[tuple[int, int, int]]:
+    """Rank xyz groups; drop groups whose leaf headers look like stats/voxels."""
     if not groups:
-        return None
+        return []
     scored: list[tuple[int, tuple[int, int, int]]] = []
     for g in groups:
+        if _group_looks_like_non_coord(headers, g):
+            continue
         score = 0
         if g[0] != g[2]:
             score += 10
             for idx, axis in zip(g, "xyz"):
-                if re.search(rf"\b{axis}\b", headers[idx], re.I):
+                h = headers[idx] if idx < len(headers) else ""
+                if re.search(rf"\b{axis}\b", h, re.I):
                     score += 3
+                if re.search(r"(?i)coord|mni|talairach|\btal\b", h):
+                    score += 2
+        else:
+            score += 5
         scored.append((score, g))
     scored.sort(key=lambda x: x[0], reverse=True)
-    return scored[0][1]
+    return [g for _, g in scored]
+
+
+_NON_COORD_LEAF = re.compile(
+    r"(?i)\b(voxel|voxels|size|volume|cluster|t-?value|z-?value|p-?value|max\s*z)\b"
+)
+
+
+def _group_looks_like_non_coord(
+    headers: Sequence[str], group: tuple[int, int, int]
+) -> bool:
+    """Reject triplets that clearly include voxel/stat columns as an axis."""
+    for idx, axis in zip(group, "xyz"):
+        if idx >= len(headers):
+            return True
+        h = headers[idx]
+        # e.g. "Size in voxels z" — has axis letter but is not a coordinate
+        if _NON_COORD_LEAF.search(h) and not re.search(
+            r"(?i)coord|mni|talairach|\btal\b", h
+        ):
+            return True
+        # Bare "Max z" / "Peak z Value" as the z column of a fake triplet
+        if axis == "z" and re.search(r"(?i)\b(max|peak)\s*z\b", h):
+            if not re.search(r"(?i)coord|mni|talairach", h):
+                return True
+    return False
+
+
+def is_plausible_brain_coord(coord: tuple[float, float, float]) -> bool:
+    """Reject voxel counts / stats mistaken for stereotactic coords."""
+    x, y, z = coord
+    if any(abs(v) >= 150 for v in (x, y, z)):
+        return False
+    # All near-zero unit interval → not MNI/Talairach peaks
+    if all(abs(v) <= 1 for v in (x, y, z)):
+        return False
+    return True
+
+
+def extract_xyz_from_cells(
+    cells: Sequence[str],
+    xyz_cols: tuple[int, int, int],
+) -> tuple[float, float, float] | None:
+    """Extract x,y,z from a row given column indices.
+
+    If all three indices are equal, treat that cell as an x,y,z triplet string.
+    """
+    xi, yi, zi = xyz_cols
+    if xi == yi == zi:
+        if xi >= len(cells):
+            return None
+        coord = split_xyz_triplet(cells[xi])
+    else:
+        if max(xi, yi, zi) >= len(cells):
+            return None
+        x = to_float(cells[xi])
+        y = to_float(cells[yi])
+        z = to_float(cells[zi])
+        if x is None or y is None or z is None:
+            return None
+        coord = (x, y, z)
+    if coord is None or not is_plausible_brain_coord(coord):
+        return None
+    return coord
+
+
+def extract_all_xyz_from_cells(
+    cells: Sequence[str],
+    xyz_groups: Sequence[tuple[int, int, int]],
+    *,
+    n_cols: int | None = None,
+) -> list[tuple[float, float, float]]:
+    """Extract peaks from every xyz column group, with ragged-row padding."""
+    cell_list = list(cells)
+    # Missing leading Region cells → left-pad to header width
+    if n_cols is not None and 0 < len(cell_list) < n_cols:
+        cell_list = [""] * (n_cols - len(cell_list)) + cell_list
+
+    found: list[tuple[float, float, float]] = []
+    seen: set[tuple[float, float, float]] = set()
+
+    def _add(coord: tuple[float, float, float] | None) -> None:
+        if coord is None or coord in seen:
+            return
+        seen.add(coord)
+        found.append(coord)
+
+    for group in xyz_groups:
+        _add(extract_xyz_from_cells(cell_list, group))
+
+    for cell in cell_list:
+        _add(split_xyz_triplet(cell))
+
+    # Only scan numeric runs when header groups produced nothing
+    if not found:
+        for i in range(len(cell_list) - 2):
+            x = to_float(cell_list[i])
+            y = to_float(cell_list[i + 1])
+            z = to_float(cell_list[i + 2])
+            if x is None or y is None or z is None:
+                continue
+            coord = (x, y, z)
+            if is_plausible_brain_coord(coord):
+                _add(coord)
+
+    return found
 
 
 def find_comparison_column(headers: Sequence[str]) -> int | None:
@@ -197,30 +317,6 @@ def detect_coordinate_space(*texts: str | None) -> str:
     if _COORD_SPACE_TAL.search(blob):
         return "Talairach"
     return "unknown"
-
-
-def extract_xyz_from_cells(
-    cells: Sequence[str],
-    xyz_cols: tuple[int, int, int],
-) -> tuple[float, float, float] | None:
-    """Extract x,y,z from a row given column indices.
-
-    If all three indices are equal, treat that cell as an x,y,z triplet string.
-    """
-    xi, yi, zi = xyz_cols
-    if xi == yi == zi:
-        if xi >= len(cells):
-            return None
-        return split_xyz_triplet(cells[xi])
-
-    if max(xi, yi, zi) >= len(cells):
-        return None
-    x = to_float(cells[xi])
-    y = to_float(cells[yi])
-    z = to_float(cells[zi])
-    if x is None or y is None or z is None:
-        return None
-    return (x, y, z)
 
 
 def slugify(label: str | None, *, fallback: str = "default") -> str:

@@ -14,15 +14,16 @@ from src.tables.classify import (
     get_headers,
     infer_n_cols,
     is_section_row,
+    looks_like_inner_section,
 )
 from src.tables.coords import (
     detect_coordinate_space,
-    extract_xyz_from_cells,
+    extract_all_xyz_from_cells,
     find_xyz_column_groups,
-    normalize_text,
-    prefer_xyz_group,
+    score_xyz_groups,
     slugify,
     split_xyz_triplet,
+    to_float,
 )
 
 
@@ -36,22 +37,19 @@ def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
     return "default"
 
 
-def _guess_xyz_from_body(
+def _guess_xyz_groups_from_body(
     table: etree._Element, n_cols: int
-) -> tuple[int, int, int] | None:
-    """Fallback: find columns that look like numeric x,y,z across body rows."""
-    from src.tables.coords import to_float
-
+) -> list[tuple[int, int, int]]:
+    """Fallback: find column index groups that look like numeric x,y,z."""
     tbody = table.find(".//tbody")
     if tbody is None:
-        return None
+        return []
 
-    # Prefer a single-cell x,y,z triplet column
     for tr in tbody.findall("./tr"):
         tds = tr.findall("./td")
         for i, td in enumerate(tds):
             if split_xyz_triplet(cell_text(td)):
-                return (i, i, i)
+                return [(i, i, i)]
 
     best_i: int | None = None
     best_score = 0
@@ -71,8 +69,8 @@ def _guess_xyz_from_body(
             best_score = count
             best_i = i
     if best_i is not None and best_score >= 1:
-        return (best_i, best_i + 1, best_i + 2)
-    return None
+        return [(best_i, best_i + 1, best_i + 2)]
+    return []
 
 
 def parse_table_element(
@@ -83,14 +81,17 @@ def parse_table_element(
     caption: str | None = None,
 ) -> ParsedTable:
     headers = get_headers(table)
-    mode, comparison_col, xyz_cols = classify_table(table, headers=headers)
+    mode, comparison_col, xyz_groups = classify_table(table, headers=headers)
     n_cols = infer_n_cols(table, headers)
 
-    if xyz_cols is None:
-        groups = find_xyz_column_groups(headers) if headers else []
-        xyz_cols = prefer_xyz_group(headers, groups) if headers else None
-        if xyz_cols is None:
-            xyz_cols = _guess_xyz_from_body(table, n_cols)
+    if not xyz_groups:
+        xyz_groups = score_xyz_groups(
+            headers, find_xyz_column_groups(headers)
+        ) if headers else []
+    if not xyz_groups:
+        xyz_groups = _guess_xyz_groups_from_body(table, n_cols)
+
+    xyz_cols = xyz_groups[0] if xyz_groups else None
 
     coordinate_space = detect_coordinate_space(
         caption, table_label, " ".join(headers)
@@ -102,6 +103,9 @@ def parse_table_element(
     inner_label: str | None = None
     current_coords: list[tuple[float, float, float]] = []
     current_key: tuple[str | None, str | None] | None = None
+    last_was_section = False
+    # Nested banners without a comparison column (e.g. TD>ASD / Happiness>anger)
+    nested_banner_mode = mode == TableMode.MULTI_LEVEL and comparison_col is None
 
     def flush() -> None:
         nonlocal current_coords, current_key
@@ -109,16 +113,10 @@ def parse_table_element(
             current_coords = []
             return
         outer, inner = current_key
-        if not current_coords and mode != TableMode.SINGLE_CONTRAST:
-            # Keep empty only if we never saw coords; still skip empty flushes
-            current_coords = []
-            current_key = None
-            return
         if not current_coords:
             current_key = None
             return
         bid = _block_id(mode, outer, inner)
-        # Merge into existing block with same id if labels restart
         for existing in blocks:
             if existing.block_id == bid:
                 existing.coordinates.extend(current_coords)
@@ -152,7 +150,9 @@ def parse_table_element(
             return
         if mode == TableMode.SECTION_ROWS_ONLY and outer_label is None:
             return
-        if mode == TableMode.MULTI_LEVEL and (outer_label is None or inner_label is None):
+        if mode == TableMode.MULTI_LEVEL and (
+            outer_label is None or inner_label is None
+        ):
             return
 
         if current_key is None:
@@ -161,25 +161,48 @@ def parse_table_element(
             flush()
             current_key = key
 
+    def handle_section(label: str) -> None:
+        nonlocal outer_label, inner_label, last_was_section
+        flush()
+        if nested_banner_mode:
+            if last_was_section:
+                # Consecutive banners: previous is outer, this is inner
+                inner_label = label
+            elif outer_label is not None and looks_like_inner_section(label):
+                # Sibling contrast/subsection under the current group outer
+                inner_label = label
+            else:
+                outer_label = label
+                inner_label = None
+        else:
+            # Flat section rows, or multi_level with comparison column
+            outer_label = label
+            inner_label = None
+        last_was_section = True
+
     tbody = table.find(".//tbody")
     body_rows = tbody.findall("./tr") if tbody is not None else []
 
     for row_idx, tr in enumerate(body_rows):
         if is_section_row(tr, n_cols):
-            flush()
-            outer_label = cell_text(tr.find("./td"))
-            inner_label = None
+            label = cell_text(tr.find("./td"))
+            handle_section(label)
             row_trace.append(
                 {
                     "row": row_idx,
                     "type": "section",
                     "outer": outer_label,
+                    "inner": inner_label,
                 }
             )
             continue
 
         tds = tr.findall("./td")
         cells = [cell_text(td) for td in tds]
+        if not any(cells):
+            continue
+
+        last_was_section = False
 
         if comparison_col is not None and comparison_col < len(cells):
             comp = cells[comparison_col]
@@ -187,36 +210,27 @@ def parse_table_element(
                 flush()
                 inner_label = comp
 
-        xyz = None
-        if xyz_cols is not None:
-            xyz = extract_xyz_from_cells(cells, xyz_cols)
-            # Also try scanning for a triplet cell if separate cols failed
-            if xyz is None:
-                for cell in cells:
-                    xyz = split_xyz_triplet(cell)
-                    if xyz:
-                        break
+        peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=n_cols)
 
         trace = {
             "row": row_idx,
             "type": "data",
             "outer": outer_label,
             "inner": inner_label,
-            "xyz": xyz,
+            "xyz": peaks,
             "n_cells": len(cells),
         }
         row_trace.append(trace)
 
-        if xyz is not None:
+        if peaks:
             ensure_block()
             if current_key is not None or mode == TableMode.SINGLE_CONTRAST:
                 if mode == TableMode.SINGLE_CONTRAST and current_key is None:
                     current_key = (None, None)
-                current_coords.append(xyz)
+                current_coords.extend(peaks)
 
     flush()
 
-    # Single-contrast with coords but no blocks yet
     if mode == TableMode.SINGLE_CONTRAST and not blocks and current_coords:
         blocks.append(
             LeafBlock(
@@ -233,6 +247,7 @@ def parse_table_element(
         mode=mode,
         comparison_col=comparison_col,
         xyz_cols=xyz_cols,
+        xyz_groups=list(xyz_groups),
         coordinate_space=coordinate_space,
         blocks=blocks,
         row_trace=row_trace,
