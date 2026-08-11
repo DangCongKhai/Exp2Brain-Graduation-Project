@@ -47,6 +47,7 @@ class ParsedTable(BaseModel):
     mode: TableMode
     comparison_col: int | None = None
     xyz_cols: tuple[int, int, int] | None = None
+    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
     coordinate_space: str = "unknown"
     blocks: list[LeafBlock] = Field(default_factory=list)
     row_trace: list[dict[str, Any]] = Field(default_factory=list)
