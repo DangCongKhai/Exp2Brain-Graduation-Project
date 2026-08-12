@@ -11,6 +11,7 @@ from src.schemas import BlockLabels, LeafBlock, ParsedTable, TableMode
 from src.tables.classify import (
     cell_text,
     classify_table,
+    expand_tbody_grid,
     get_headers,
     infer_n_cols,
     is_section_row,
@@ -19,20 +20,29 @@ from src.tables.classify import (
 from src.tables.coords import (
     detect_coordinate_space,
     extract_all_xyz_from_cells,
+    extract_xyz_from_cells,
     find_xyz_column_groups,
     score_xyz_groups,
     slugify,
+    split_header_leaf_label,
     split_xyz_triplet,
     to_float,
+    xyz_group_stem,
 )
 
 
 def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
-    if mode == TableMode.MULTI_LEVEL:
+    if mode == TableMode.TWO_LEVEL:
         return slugify(f"{outer or 'section'}__{inner or 'contrast'}")
-    if mode == TableMode.COMPARISON_CARRY_FORWARD:
+    if mode == TableMode.HEADERS_CONTRAST:
+        if outer and inner:
+            return slugify(f"{outer}__{inner}")
+        return slugify(inner or outer)
+    if mode == TableMode.CONTRAST_SPANS_ROW:
+        if outer and inner:
+            return slugify(f"{outer}__{inner}")
         return slugify(inner)
-    if mode == TableMode.SECTION_ROWS_ONLY:
+    if mode == TableMode.CONTRAST_SPANS_COL:
         return slugify(outer)
     return "default"
 
@@ -81,21 +91,41 @@ def parse_table_element(
     caption: str | None = None,
 ) -> ParsedTable:
     headers = get_headers(table)
-    mode, comparison_col, xyz_groups = classify_table(table, headers=headers)
+    mode, contrast_col, xyz_groups = classify_table(table, headers=headers)
     n_cols = infer_n_cols(table, headers)
 
     if not xyz_groups:
-        xyz_groups = score_xyz_groups(
-            headers, find_xyz_column_groups(headers)
-        ) if headers else []
+        xyz_groups = (
+            score_xyz_groups(headers, find_xyz_column_groups(headers))
+            if headers
+            else []
+        )
     if not xyz_groups:
         xyz_groups = _guess_xyz_groups_from_body(table, n_cols)
 
-    xyz_cols = xyz_groups[0] if xyz_groups else None
+    # No coordinate columns → skip peak extraction (empty blocks)
+    if not xyz_groups:
+        return ParsedTable(
+            table_id=table_id,
+            table_label=table_label,
+            caption=caption,
+            mode=mode,
+            comparison_col=contrast_col,
+            xyz_cols=None,
+            xyz_groups=[],
+            coordinate_space=detect_coordinate_space(
+                caption, table_label, " ".join(headers)
+            ),
+            blocks=[],
+            row_trace=[],
+        )
 
+    xyz_cols = xyz_groups[0]
     coordinate_space = detect_coordinate_space(
         caption, table_label, " ".join(headers)
     )
+
+    group_labels = [xyz_group_stem(headers, g) for g in xyz_groups]
 
     blocks: list[LeafBlock] = []
     row_trace: list[dict[str, Any]] = []
@@ -104,8 +134,7 @@ def parse_table_element(
     current_coords: list[tuple[float, float, float]] = []
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
-    # Nested banners without a comparison column (e.g. TD>ASD / Happiness>anger)
-    nested_banner_mode = mode == TableMode.MULTI_LEVEL and comparison_col is None
+    nested_banner_mode = mode == TableMode.TWO_LEVEL and contrast_col is None
 
     def flush() -> None:
         nonlocal current_coords, current_key
@@ -133,26 +162,17 @@ def parse_table_element(
         current_coords = []
         current_key = None
 
-    def ensure_block() -> None:
+    def set_key(key: tuple[str | None, str | None]) -> None:
         nonlocal current_key
-        if mode == TableMode.SINGLE_CONTRAST:
-            key = (None, None)
-        elif mode == TableMode.SECTION_ROWS_ONLY:
-            key = (outer_label, None)
-        elif mode == TableMode.COMPARISON_CARRY_FORWARD:
-            key = (None, inner_label)
-        else:
-            key = (outer_label, inner_label)
-
         if key[0] is None and key[1] is None and mode != TableMode.SINGLE_CONTRAST:
             return
-        if mode == TableMode.COMPARISON_CARRY_FORWARD and inner_label is None:
+        if mode == TableMode.CONTRAST_SPANS_ROW and key[1] is None:
             return
-        if mode == TableMode.SECTION_ROWS_ONLY and outer_label is None:
+        if mode == TableMode.CONTRAST_SPANS_COL and key[0] is None:
             return
-        if mode == TableMode.MULTI_LEVEL and (
-            outer_label is None or inner_label is None
-        ):
+        if mode == TableMode.TWO_LEVEL and (key[0] is None or key[1] is None):
+            return
+        if mode == TableMode.HEADERS_CONTRAST and key[0] is None and key[1] is None:
             return
 
         if current_key is None:
@@ -161,25 +181,61 @@ def parse_table_element(
             flush()
             current_key = key
 
+    def ensure_block() -> None:
+        if mode == TableMode.SINGLE_CONTRAST:
+            set_key((None, None))
+        elif mode == TableMode.CONTRAST_SPANS_COL:
+            set_key((outer_label, None))
+        elif mode == TableMode.CONTRAST_SPANS_ROW:
+            set_key((None, inner_label))
+        elif mode == TableMode.HEADERS_CONTRAST:
+            return  # handled per xyz group
+        else:
+            set_key((outer_label, inner_label))
+
     def handle_section(label: str) -> None:
         nonlocal outer_label, inner_label, last_was_section
         flush()
         if nested_banner_mode:
             if last_was_section:
-                # Consecutive banners: previous is outer, this is inner
                 inner_label = label
             elif outer_label is not None and looks_like_inner_section(label):
-                # Sibling contrast/subsection under the current group outer
                 inner_label = label
             else:
                 outer_label = label
                 inner_label = None
         else:
-            # Flat section rows, or multi_level with comparison column
             outer_label = label
             inner_label = None
         last_was_section = True
 
+    def append_peaks(peaks: list[tuple[float, float, float]]) -> None:
+        nonlocal current_coords, current_key
+        if not peaks:
+            return
+        ensure_block()
+        if current_key is not None or mode == TableMode.SINGLE_CONTRAST:
+            if mode == TableMode.SINGLE_CONTRAST and current_key is None:
+                current_key = (None, None)
+            current_coords.extend(peaks)
+
+    def append_header_group_peaks(cells: list[str]) -> list[tuple[float, float, float]]:
+        """One leaf per xyz group (contrast × optional field strength)."""
+        nonlocal current_coords, current_key
+        found: list[tuple[float, float, float]] = []
+        for group, stem in zip(xyz_groups, group_labels):
+            peak = extract_xyz_from_cells(cells, group)
+            if peak is None:
+                continue
+            found.append(peak)
+            field, contrast = split_header_leaf_label(stem)
+            set_key((field, contrast))
+            if current_key is not None:
+                current_coords.append(peak)
+        return found
+
+    # Use expanded grid so rowspan contrast labels appear on every covered row
+    grid = expand_tbody_grid(table, n_cols)
     tbody = table.find(".//tbody")
     body_rows = tbody.findall("./tr") if tbody is not None else []
 
@@ -197,37 +253,60 @@ def parse_table_element(
             )
             continue
 
-        tds = tr.findall("./td")
-        cells = [cell_text(td) for td in tds]
+        if row_idx < len(grid):
+            cells = list(grid[row_idx])
+        else:
+            cells = [cell_text(td) for td in tr.findall("./td")]
+
         if not any(cells):
             continue
 
         last_was_section = False
 
-        if comparison_col is not None and comparison_col < len(cells):
-            comp = cells[comparison_col]
-            if comp:
+        if (
+            mode in (TableMode.CONTRAST_SPANS_ROW, TableMode.TWO_LEVEL)
+            and contrast_col is not None
+            and contrast_col < len(cells)
+        ):
+            comp = cells[contrast_col]
+            if comp and comp != inner_label:
                 flush()
                 inner_label = comp
 
-        peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=n_cols)
+        if mode == TableMode.HEADERS_CONTRAST:
+            peaks = append_header_group_peaks(cells)
+        elif (
+            mode == TableMode.CONTRAST_SPANS_ROW
+            and len(xyz_groups) > 1
+            and len({s for s in group_labels if s}) >= 2
+        ):
+            # Row contrast × header group (e.g. 1.5 T / 3 T)
+            peaks = []
+            for group, stem in zip(xyz_groups, group_labels):
+                peak = extract_xyz_from_cells(cells, group)
+                if peak is None:
+                    continue
+                peaks.append(peak)
+                field, rest = split_header_leaf_label(stem)
+                outer = field or stem
+                set_key((outer, inner_label))
+                if current_key is not None:
+                    current_coords.append(peak)
+        else:
+            peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=n_cols)
+            if peaks:
+                append_peaks(peaks)
 
-        trace = {
-            "row": row_idx,
-            "type": "data",
-            "outer": outer_label,
-            "inner": inner_label,
-            "xyz": peaks,
-            "n_cells": len(cells),
-        }
-        row_trace.append(trace)
-
-        if peaks:
-            ensure_block()
-            if current_key is not None or mode == TableMode.SINGLE_CONTRAST:
-                if mode == TableMode.SINGLE_CONTRAST and current_key is None:
-                    current_key = (None, None)
-                current_coords.extend(peaks)
+        row_trace.append(
+            {
+                "row": row_idx,
+                "type": "data",
+                "outer": outer_label,
+                "inner": inner_label,
+                "xyz": peaks,
+                "n_cells": len(cells),
+            }
+        )
 
     flush()
 
@@ -245,7 +324,7 @@ def parse_table_element(
         table_label=table_label,
         caption=caption,
         mode=mode,
-        comparison_col=comparison_col,
+        comparison_col=contrast_col,
         xyz_cols=xyz_cols,
         xyz_groups=list(xyz_groups),
         coordinate_space=coordinate_space,

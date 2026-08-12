@@ -72,7 +72,13 @@ _COORD_DATA_TRIPLET = _TRIPLET.format(
 )
 
 _COMPARISON_HEADER = re.compile(
-    r"(?i)\b(compar|contrast|condition|functional)\b"
+    r"(?i)\b(comparisons?|contrasts?|conditions?|protocols?|functional)\b"
+)
+
+_FIELD_STRENGTH = re.compile(r"(?i)\b(\d+(?:\.\d+)?\s*T)\b")
+_AXIS_SUFFIX = re.compile(r"(?i)\s*[xyz]\s*$")
+_CONTRAST_IN_LABEL = re.compile(
+    r"(?:>|≥|<=|vs\.?|versus|\bminus\b|–|-)", re.I
 )
 
 _COORD_SPACE_MNI = re.compile(r"(?i)\bmni\b")
@@ -98,6 +104,10 @@ def to_float(value: str | None) -> float | None:
     if value is None:
         return None
     text = normalize_number_token(value)
+    if not text:
+        return None
+    # Strip trailing parenthetical SD / notes: "-41 (4)", "-41(4)"
+    text = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
     if not text:
         return None
     try:
@@ -310,6 +320,47 @@ def find_comparison_column(headers: Sequence[str]) -> int | None:
     return None
 
 
+def xyz_group_stem(headers: Sequence[str], group: tuple[int, int, int]) -> str:
+    """Header text for an xyz group with trailing axis letter removed."""
+    xi = group[0]
+    if xi >= len(headers):
+        return ""
+    stem = normalize_text(headers[xi])
+    stem = _AXIS_SUFFIX.sub("", stem).strip()
+    # Drop redundant "coordinates" tails left after removing x
+    stem = re.sub(r"(?i)\bcoordinates?\b\s*$", "", stem).strip()
+    return stem
+
+
+def split_header_leaf_label(stem: str) -> tuple[str | None, str | None]:
+    """Split '1.5 T Words-pictures' into (field_strength, contrast)."""
+    text = normalize_text(stem)
+    if not text:
+        return None, None
+    m = _FIELD_STRENGTH.search(text)
+    if m:
+        field = normalize_text(m.group(1))
+        rest = normalize_text(text[: m.start()] + text[m.end() :])
+        rest = rest.strip(" -–—:")
+        return field, rest or text
+    return None, text
+
+
+def header_group_looks_like_contrast(stem: str) -> bool:
+    t = normalize_text(stem)
+    if not t:
+        return False
+    if _FIELD_STRENGTH.search(t):
+        return True
+    if _CONTRAST_IN_LABEL.search(t) and len(t) >= 3:
+        return True
+    # Distinct condition names in headers (Right hand / Left hand) count
+    # only when they are not pure axis/coord noise
+    if re.search(r"(?i)\b(hand|words?|pictures?|objects?|faces?)\b", t):
+        return True
+    return False
+
+
 def detect_coordinate_space(*texts: str | None) -> str:
     blob = " ".join(normalize_text(t) for t in texts if t)
     if _COORD_SPACE_MNI.search(blob):
@@ -326,3 +377,5 @@ def slugify(label: str | None, *, fallback: str = "default") -> str:
     text = re.sub(r"[^a-z0-9]+", "_", text)
     text = text.strip("_")
     return text or fallback
+
+
