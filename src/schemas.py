@@ -9,10 +9,17 @@ from pydantic import BaseModel, Field
 
 
 class TableMode(str, Enum):
+    """How contrast/task labels are laid out in the table HTML."""
+
     SINGLE_CONTRAST = "single_contrast"
-    SECTION_ROWS_ONLY = "section_rows_only"
-    COMPARISON_CARRY_FORWARD = "comparison_carry_forward"
-    MULTI_LEVEL = "multi_level"
+    # Full-width banner rows (large colspan) — formerly section_rows_only
+    CONTRAST_SPANS_COL = "contrast_spans_col"
+    # Label column with rowspan and/or empty-cell carry-forward
+    CONTRAST_SPANS_ROW = "contrast_spans_row"
+    # Outer + inner labels (nested banners, or banner + span column)
+    TWO_LEVEL = "two_level"
+    # Leaf identity comes from header parents of each xyz column group
+    HEADERS_CONTRAST = "headers_contrast"
 
 
 class ValidationStatus(str, Enum):
