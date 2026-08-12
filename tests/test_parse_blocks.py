@@ -22,10 +22,10 @@ def _tables(pmcid: str, bucket: str) -> Path:
 
 
 @pytest.mark.skipif(not ARTICLES.exists(), reason="pubget articles not present")
-def test_pmc3777707_table1_carry_forward():
+def test_pmc3777707_table1_contrast_spans_row():
     parsed = parse_table_by_id(_tables("3777707", "1f7"), "t0005")
     assert parsed is not None
-    assert parsed.mode == TableMode.COMPARISON_CARRY_FORWARD
+    assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
     assert len(parsed.blocks) == 2
     by_id = {b.block_id: b for b in parsed.blocks}
     assert "dev_sta" in by_id
@@ -36,10 +36,10 @@ def test_pmc3777707_table1_carry_forward():
 
 
 @pytest.mark.skipif(not ARTICLES.exists(), reason="pubget articles not present")
-def test_pmc3777707_table2_multi_level():
+def test_pmc3777707_table2_two_level():
     parsed = parse_table_by_id(_tables("3777707", "1f7"), "t0010")
     assert parsed is not None
-    assert parsed.mode == TableMode.MULTI_LEVEL
+    assert parsed.mode == TableMode.TWO_LEVEL
     assert len(parsed.blocks) >= 4
     labels = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
     assert ("Controls > ASD", "Dev > Sta") in labels
@@ -49,12 +49,12 @@ def test_pmc3777707_table2_multi_level():
 
 
 @pytest.mark.skipif(not ARTICLES.exists(), reason="pubget articles not present")
-def test_pmc4281542_section_rows():
+def test_pmc4281542_contrast_spans_col():
     parsed = parse_table_by_id(
         _tables("4281542", "550"), "BMJOPEN2014006411TB1"
     )
     assert parsed is not None
-    assert parsed.mode == TableMode.SECTION_ROWS_ONLY
+    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
     assert len(parsed.blocks) == 4
     outers = {b.labels.outer for b in parsed.blocks}
     assert outers == {
@@ -110,7 +110,7 @@ def test_dual_xyz_groups_17566608():
     parsed = parse_table_by_id(QUARANTINE / "17566608_tbl1/tables.xml", "tbl1")
     assert parsed is not None
     assert len(parsed.xyz_groups) >= 2
-    assert parsed.mode == TableMode.MULTI_LEVEL
+    assert parsed.mode == TableMode.TWO_LEVEL
     idx = coords_index_from_df(
         load_neuroquery_coords(
             REPO / "neuroquery_data/data/data-neuroquery_version-1_coordinates.tsv"
@@ -131,7 +131,7 @@ def test_nested_banner_sections_28516421():
 
     parsed = parse_table_by_id(QUARANTINE / "28516421_Tab2/tables.xml", "Tab2")
     assert parsed is not None
-    assert parsed.mode == TableMode.MULTI_LEVEL
+    assert parsed.mode == TableMode.TWO_LEVEL
     assert parsed.xyz_groups == [(2, 3, 4)]
     labels = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
     assert ("TD > ASD", "Happiness > anger") in labels
@@ -139,7 +139,6 @@ def test_nested_banner_sections_28516421():
         "Autistic traits (ASD group only)",
         "Happiness > anger",
     ) in labels
-    # Voxel counts must not appear as z
     for x, y, z in parsed.union_coords():
         assert abs(z) < 150
     idx = coords_index_from_df(
@@ -149,3 +148,38 @@ def test_nested_banner_sections_28516421():
     )
     result = reconcile(parsed, idx[(28516421, "Tab2")])
     assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(
+    not (QUARANTINE / "28577338_Tab2/tables.xml").exists(),
+    reason="quarantine fixture missing",
+)
+def test_rowspan_contrast_28577338():
+    """Protocols/Contrasts column uses rowspan — contrast_spans_row."""
+    parsed = parse_table_by_id(QUARANTINE / "28577338_Tab2/tables.xml", "Tab2")
+    assert parsed is not None
+    assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
+    assert parsed.comparison_col == 0
+    by_inner = {b.labels.inner: b for b in parsed.blocks}
+    assert "CONV > WPHF" in by_inner
+    assert "WPHF > CONV" in by_inner
+    assert len(by_inner["CONV > WPHF"].coordinates) == 4
+    assert (-8.0, 4.0, 14.0) in by_inner["CONV > WPHF"].coordinates
+
+
+@pytest.mark.skipif(
+    not (QUARANTINE / "17712786_tbl2/tables.xml").exists(),
+    reason="quarantine fixture missing",
+)
+def test_headers_contrast_17712786():
+    """Contrasts live in header parents of each xyz group; Tesla splits leaves."""
+    parsed = parse_table_by_id(QUARANTINE / "17712786_tbl2/tables.xml", "tbl5")
+    assert parsed is not None
+    assert parsed.mode == TableMode.HEADERS_CONTRAST
+    assert len(parsed.xyz_groups) == 4
+    # Field strength is outer; contrast is inner
+    keys = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
+    assert any(o and "1.5" in o and i and "Words" in i for o, i in keys)
+    assert any(o and "3" in o for o, i in keys)
+    assert len(parsed.blocks) >= 2
+    assert len(parsed.union_coords()) >= 10

@@ -14,6 +14,11 @@ def test_unicode_minus():
     assert to_float("- 6") == -6.0
 
 
+def test_float_with_sd_parentheses():
+    assert to_float("-41 (4)") == -41.0
+    assert to_float("-41(4)") == -41.0
+
+
 def test_triplet_split():
     assert split_xyz_triplet("−8, 38, −16") == (-8.0, 38.0, -16.0)
     assert split_xyz_triplet("[-6, 14, -2]") == (-6.0, 14.0, -2.0)
