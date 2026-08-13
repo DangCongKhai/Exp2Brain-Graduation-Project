@@ -145,13 +145,51 @@ def is_section_row(tr: etree._Element, n_cols: int) -> bool:
     if len(tds) == 1:
         colspan = int(tds[0].get("colspan") or 1)
         text = cell_text(tds[0])
-        if not text or text == 'None':
+        if not text:
+            return False
+        if looks_like_note_section(text):
             return False
         if colspan >= max(n_cols - 1, 1) or (n_cols >= 4 and colspan >= n_cols - 1):
             return True
         if colspan >= 6:
             return True
     return False
+
+
+def is_note_banner_row(tr: etree._Element, n_cols: int) -> bool:
+    """Full-width row that only states absence of results (not a contrast)."""
+    tds = tr.findall("./td")
+    if len(tds) != 1:
+        return False
+    colspan = int(tds[0].get("colspan") or 1)
+    text = cell_text(tds[0])
+    if not text or not looks_like_note_section(text):
+        return False
+    return colspan >= max(n_cols - 1, 1) or colspan >= 6
+
+
+_NOTE_SECTION = re.compile(
+    r"(?i)\b("
+    r"no\s+deactivations?\s+found"
+    r"|no\s+activations?\s+found"
+    r"|no\s+significant"
+    r"|none\s+found"
+    r"|not\s+significant"
+    r"|n\.?\s*s\.?"
+    r"|no\s+clusters?\s+found"
+    r"|no\s+peaks?\s+found"
+    r"|nothing\s+found"
+    r"|no\s+results?"
+    r")\b"
+)
+
+
+def looks_like_note_section(text: str) -> bool:
+    """True for prose notes like 'No deactivations found…'."""
+    t = normalize_text(text)
+    if not t or t.lower() in {"none", "n/a", "na", "-", "—"}:
+        return True
+    return bool(_NOTE_SECTION.search(t))
 
 
 def has_section_rows(table: etree._Element, n_cols: int) -> bool:

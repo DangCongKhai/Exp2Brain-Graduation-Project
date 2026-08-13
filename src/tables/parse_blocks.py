@@ -14,6 +14,7 @@ from src.tables.classify import (
     expand_tbody_grid,
     get_headers,
     infer_n_cols,
+    is_note_banner_row,
     is_section_row,
     looks_like_inner_section,
 )
@@ -111,7 +112,6 @@ def parse_table_element(
             caption=caption,
             mode=mode,
             comparison_col=contrast_col,
-            xyz_cols=None,
             xyz_groups=[],
             coordinate_space=detect_coordinate_space(
                 caption, table_label, " ".join(headers)
@@ -120,7 +120,6 @@ def parse_table_element(
             row_trace=[],
         )
 
-    xyz_cols = xyz_groups[0]
     coordinate_space = detect_coordinate_space(
         caption, table_label, " ".join(headers)
     )
@@ -240,6 +239,17 @@ def parse_table_element(
     body_rows = tbody.findall("./tr") if tbody is not None else []
 
     for row_idx, tr in enumerate(body_rows):
+        if is_note_banner_row(tr, n_cols):
+            row_trace.append(
+                {
+                    "row": row_idx,
+                    "type": "note",
+                    "outer": outer_label,
+                    "inner": inner_label,
+                }
+            )
+            continue
+
         if is_section_row(tr, n_cols):
             label = cell_text(tr.find("./td"))
             handle_section(label)
@@ -325,7 +335,6 @@ def parse_table_element(
         caption=caption,
         mode=mode,
         comparison_col=contrast_col,
-        xyz_cols=xyz_cols,
         xyz_groups=list(xyz_groups),
         coordinate_space=coordinate_space,
         blocks=blocks,

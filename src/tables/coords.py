@@ -246,13 +246,13 @@ def is_plausible_brain_coord(coord: tuple[float, float, float]) -> bool:
 
 def extract_xyz_from_cells(
     cells: Sequence[str],
-    xyz_cols: tuple[int, int, int],
+    xyz_group: tuple[int, int, int],
 ) -> tuple[float, float, float] | None:
-    """Extract x,y,z from a row given column indices.
+    """Extract x,y,z from a row given one (x,y,z) column-index group.
 
     If all three indices are equal, treat that cell as an x,y,z triplet string.
     """
-    xi, yi, zi = xyz_cols
+    xi, yi, zi = xyz_group
     if xi == yi == zi:
         if xi >= len(cells):
             return None

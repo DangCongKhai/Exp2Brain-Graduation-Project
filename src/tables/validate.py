@@ -59,10 +59,23 @@ def reconcile(
         "extra": sorted(extra),
         "n_blocks": len(parsed.blocks),
         "mode": parsed.mode.value,
-        "xyz_cols": parsed.xyz_cols,
         "xyz_groups": parsed.xyz_groups,
         "comparison_col": parsed.comparison_col,
     }
+
+
+def quarantine_path(quarantine_dir: Path, pmid: int, table_id: str) -> Path:
+    safe_tid = table_id.replace("/", "_")
+    return quarantine_dir / f"{pmid}_{safe_tid}"
+
+
+def clear_quarantine_entry(
+    quarantine_dir: Path, *, pmid: int, table_id: str
+) -> None:
+    """Remove a table's quarantine folder (e.g. after it becomes exact_match)."""
+    out = quarantine_path(quarantine_dir, pmid, table_id)
+    if out.exists():
+        shutil.rmtree(out)
 
 
 def write_quarantine(
@@ -74,8 +87,9 @@ def write_quarantine(
     parsed: ParsedTable | None,
     result: dict[str, Any],
 ) -> Path:
-    safe_tid = table_id.replace("/", "_")
-    out = quarantine_dir / f"{pmid}_{safe_tid}"
+    out = quarantine_path(quarantine_dir, pmid, table_id)
+    if out.exists():
+        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
     if tables_xml and tables_xml.exists():
@@ -85,7 +99,6 @@ def write_quarantine(
         "pmid": pmid,
         "table_id": table_id,
         "mode": result.get("mode"),
-        "xyz_cols": result.get("xyz_cols"),
         "xyz_groups": result.get("xyz_groups"),
         "comparison_col": result.get("comparison_col"),
         "n_blocks": result.get("n_blocks"),

@@ -21,7 +21,11 @@ from src.inventory import (
 )
 from src.schemas import BlockTextBundle, ExperimentBlockRecord, ValidationStatus
 from src.tables.parse_blocks import parse_table_by_id, parse_tables_xml
-from src.tables.validate import reconcile, write_quarantine
+from src.tables.validate import (
+    clear_quarantine_entry,
+    reconcile,
+    write_quarantine,
+)
 from src.text.extract_methods import cache_methods, extract_results_mentions
 from src.text.llm_rewrite import flatten_text, get_rewriter, load_anatomy_lexicon, quality_ok
 
@@ -131,6 +135,8 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         }
         inventory.append(inv_row)
 
+        inventory.append(inv_row)
+
         if result["status"] != ValidationStatus.EXACT_MATCH.value:
             write_quarantine(
                 quarantine_dir,
@@ -146,8 +152,34 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     "failure_reason": result["status"],
                 }
             )
+            # Table-level NeuroQuery fallback for training (still quarantined)
+            if expected:
+                coords = [list(c) for c in sorted(expected)]
+                parsed_records.append(
+                    {
+                        "pmid": pmid,
+                        "pmcid": pmcid,
+                        "table_id": table_id,
+                        "table_name": item.get("table_name")
+                        or (parsed.table_label if parsed else None),
+                        "block_id": "nq_table_fallback",
+                        "table_mode": (parsed.mode.value if parsed else None),
+                        "block_labels": {"outer": None, "inner": None},
+                        "coordinates": coords,
+                        "n_coordinates": len(coords),
+                        "coordinate_space": (
+                            parsed.coordinate_space if parsed else "unknown"
+                        ),
+                        "caption": parsed.caption if parsed else None,
+                        "validation_status": result["status"],
+                        "granularity": "table",
+                    }
+                )
             continue
 
+        clear_quarantine_entry(
+            quarantine_dir, pmid=pmid, table_id=table_id
+        )
         assert parsed is not None
         for block in parsed.blocks:
             parsed_records.append(
@@ -164,6 +196,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     "coordinate_space": parsed.coordinate_space,
                     "caption": parsed.caption,
                     "validation_status": ValidationStatus.EXACT_MATCH.value,
+                    "granularity": "contrast",
                 }
             )
 
@@ -175,6 +208,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
     n_exact = status_counts.get(ValidationStatus.EXACT_MATCH.value, 0)
     n_total = sum(status_counts.values()) or 1
+
     t2 = time.time()
     logger.info("Parse and validate step completed in %s seconds", t2 - t1)
     metrics = {
