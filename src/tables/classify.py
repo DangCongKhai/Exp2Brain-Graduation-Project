@@ -145,7 +145,7 @@ def is_section_row(tr: etree._Element, n_cols: int) -> bool:
     if len(tds) == 1:
         colspan = int(tds[0].get("colspan") or 1)
         text = cell_text(tds[0])
-        if not text:
+        if not text or text == 'None':
             return False
         if colspan >= max(n_cols - 1, 1) or (n_cols >= 4 and colspan >= n_cols - 1):
             return True
