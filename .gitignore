@@ -9,10 +9,13 @@ wheels/
 # Virtual environments
 .venv
 
-
-# Ignore nsd data
-nsd_data/
-
+# Ignore neuroquery and pubgetdata
+neuroquery_data/
+pubget_data/
 
 # Ignore sandbox file
 sandbox.ipynb
+
+# Pipeline outputs
+data/
+nilearn_cache/
