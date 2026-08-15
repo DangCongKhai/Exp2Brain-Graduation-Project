@@ -189,6 +189,41 @@ def load_pmcid_paths(path: Path) -> dict[str, dict[str, str]]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_pmid_pmcid_map(path: Path) -> dict[int, int]:
+    """Load pmid → pmcid from a TSV with columns pmid, pmcid."""
+    df = pd.read_csv(path, sep="\t")
+    out: dict[int, int] = {}
+    for _, row in df.iterrows():
+        try:
+            out[int(row["pmid"])] = int(row["pmcid"])
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
+
+
+def resolve_tables_xml(
+    pmid: int,
+    *,
+    repo_root: Path,
+    pmid_pmcid_path: Path | None = None,
+    pmcid_paths_path: Path | None = None,
+) -> Path | None:
+    """Resolve pubget tables.xml for a PMID (not quarantine)."""
+    pmid_pmcid_path = pmid_pmcid_path or (repo_root / "data/mappings/pmid_pmcid.tsv")
+    pmcid_paths_path = pmcid_paths_path or (
+        repo_root / "data/mappings/pmcid_paths.json"
+    )
+    if not pmid_pmcid_path.exists() or not pmcid_paths_path.exists():
+        return None
+    pmcid = load_pmid_pmcid_map(pmid_pmcid_path).get(int(pmid))
+    if pmcid is None:
+        return None
+    _article, tables = resolve_article_paths(
+        pmcid, load_pmcid_paths(pmcid_paths_path), repo_root=repo_root
+    )
+    return tables
+
+
 def resolve_article_paths(
     pmcid: int | str,
     path_index: dict[str, dict[str, str]],
