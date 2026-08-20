@@ -8,7 +8,7 @@ from src.ai.base import env_first, load_ai_env, parse_json_object
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
 DEFAULT_MODEL = "local-model"
-
+DEFAULT_TEMPERATURE = 1.0
 
 class LocalJSONClient:
     """Call a local OpenAI-compatible endpoint and parse JSON."""
@@ -48,15 +48,15 @@ class LocalJSONClient:
     def generate_json(
         self,
         *,
-        system: str,
-        user: str,
-        temperature: float = 0.1,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
             ],
             "temperature": temperature,
         }

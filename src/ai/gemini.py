@@ -7,6 +7,7 @@ from typing import Any
 from src.ai.base import env_first, load_ai_env, parse_json_object
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_TEMPERATURE = 1.0
 
 
 class GeminiJSONClient:
@@ -35,17 +36,17 @@ class GeminiJSONClient:
     def generate_json(
         self,
         *,
-        system: str,
-        user: str,
-        temperature: float = 0.1,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> dict[str, Any]:
         from google.genai import types
 
         response = self._client.models.generate_content(
             model=self.model,
-            contents=user,
+            contents=user_prompt,
             config=types.GenerateContentConfig(
-                system_instruction=system,
+                system_instruction=system_prompt,
                 temperature=temperature,
                 response_mime_type="application/json",
             ),

@@ -8,6 +8,7 @@ import re
 from typing import Any, Protocol
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
+DEFAULT_TEMPERATURE = 1.0
 
 
 class JSONClient(Protocol):
@@ -16,16 +17,15 @@ class JSONClient(Protocol):
     def generate_json(
         self,
         *,
-        system: str,
-        user: str,
-        temperature: float = 0.1,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> dict[str, Any]: ...
 
 
 def load_ai_env() -> None:
     try:
         from dotenv import load_dotenv
-
         load_dotenv()
     except Exception:
         pass
