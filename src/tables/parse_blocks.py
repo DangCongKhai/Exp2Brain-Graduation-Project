@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Generator
 
 from lxml import etree
 
@@ -443,8 +443,13 @@ def load_extracted_tables(tables_xml_path: Path | str) -> list[etree._Element]:
     return list(tree.iterfind(".//extracted-table"))
 
 
-def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:
-    results: list[ParsedTable] = []
+def iter_extracted_tables(
+    tables_xml_path: Path | str,
+) -> Generator[dict[str, Any], None, None]:
+    """Yield one dict per extractable ``<table>`` in tables.xml.
+
+    Each item has keys ``table_element``, ``table_id``, ``table_label``, ``caption``.
+    """
     for extracted in load_extracted_tables(tables_xml_path):
         table_id = extracted.findtext("table-id") or ""
         table_label = extracted.findtext("table-label")
@@ -454,15 +459,25 @@ def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:
             table_element = extracted.find(".//transformed-table//{*}table")
         if table_element is None:
             continue
-        results.append(
-            parse_table_element(
-                table_element,
-                table_id=table_id,
-                table_label=table_label,
-                caption=caption,
-            )
+        yield {
+            "table_element": table_element,
+            "table_id": table_id,
+            "table_label": table_label,
+            "caption": caption,
+        }
+
+
+def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:
+    """Parse every extractable table in tables.xml into ``ParsedTable`` objects."""
+    return [
+        parse_table_element(
+            extracted["table_element"],
+            table_id=extracted["table_id"],
+            table_label=extracted["table_label"],
+            caption=extracted["caption"],
         )
-    return results
+        for extracted in iter_extracted_tables(tables_xml_path)
+    ]
 
 
 def parse_table_by_id(
@@ -472,21 +487,3 @@ def parse_table_by_id(
         if parsed.table_id == table_id:
             return parsed
     return None
-
-
-def iter_extracted_tables(
-    tables_xml_path: Path | str,
-) -> list[tuple[etree._Element, str, str | None, str | None]]:
-    """Return (table_element, table_id, table_label, caption) for each table."""
-    out: list[tuple[etree._Element, str, str | None, str | None]] = []
-    for extracted in load_extracted_tables(tables_xml_path):
-        table_id = extracted.findtext("table-id") or ""
-        table_label = extracted.findtext("table-label")
-        caption = extracted.findtext("table-caption")
-        table_element = extracted.find(".//original-table//{*}table")
-        if table_element is None:
-            table_element = extracted.find(".//transformed-table//{*}table")
-        if table_element is None:
-            continue
-        out.append((table_element, table_id, table_label, caption))
-    return out

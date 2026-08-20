@@ -26,7 +26,6 @@ from src.tables.llm_structure import extract_table_structure
 from src.tables.parse_blocks import (
     iter_extracted_tables,
     parse_table_element,
-    parse_tables_xml,
 )
 from src.tables.regression import compare_parse_inventories, write_parse_diff
 from src.tables.validate import (
@@ -130,53 +129,56 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 result = reconcile(None, expected)
                 result["status"] = ValidationStatus.NO_TABLE_IN_XML.value
             else:
-                parsed_tables = parse_tables_xml(tables_xml)
-                for candidate in parsed_tables:
-                    if candidate.table_id == table_id:
-                        parsed = candidate
-                        break
-                    label = (candidate.table_label or "").lower().replace(".", "")
+                matched_table_element = None
+                matched_table_id = table_id
+                matched_table_label = None
+                matched_caption = None
+                for candidate in iter_extracted_tables(tables_xml):
+                    candidate_table_element = candidate["table_element"]
+                    candidate_table_id = candidate["table_id"]
+                    candidate_table_label = candidate["table_label"]
+                    candidate_caption = candidate["caption"]
+
+                    label = (candidate_table_label or "").lower().replace(".", "")
                     name = (item.get("table_name") or "").lower().replace(".", "")
-                    if name and name in label:
-                        parsed = candidate
+                    if candidate_table_id == table_id or (name and name in label):
+                        matched_table_element = candidate_table_element
+                        matched_table_id = candidate_table_id
+                        matched_table_label = candidate_table_label
+                        matched_caption = candidate_caption
+                        parsed = parse_table_element(
+                            matched_table_element,
+                            table_id=matched_table_id,
+                            table_label=matched_table_label,
+                            caption=matched_caption,
+                        )
                         break
+
                 result = reconcile(parsed, expected)
                 if (
                     llm_client is not None
-                    and tables_xml is not None
+                    and matched_table_element is not None
                     and result["status"] != ValidationStatus.EXACT_MATCH.value
                 ):
-                    table_element = None
-                    table_label = parsed.table_label if parsed else None
-                    table_caption = parsed.caption if parsed else None
-                    for (
-                        candidate_table,
-                        candidate_table_id,
-                        candidate_label,
-                        candidate_caption,
-                    ) in iter_extracted_tables(tables_xml):
-                        if candidate_table_id == table_id:
-                            table_element = candidate_table
-                            table_label = candidate_label
-                            table_caption = candidate_caption
-                            break
-                    if table_element is not None:
-                        hint = extract_table_structure(
-                            table_element, caption=table_caption, client=llm_client
+                    hint = extract_table_structure(
+                        matched_table_element,
+                        caption=matched_caption,
+                        client=llm_client,
+                    )
+                    if hint is not None:
+                        n_llm_structure += 1
+                        parsed = parse_table_element(
+                            matched_table_element,
+                            table_id=matched_table_id,
+                            table_label=matched_table_label,
+                            caption=matched_caption,
+                            structure_hint=hint,
                         )
-                        if hint is not None:
-                            n_llm_structure += 1
-                            parsed = parse_table_element(
-                                table_element,
-                                table_id=table_id,
-                                table_label=table_label,
-                                caption=table_caption,
-                                structure_hint=hint,
-                            )
-                            result = reconcile(parsed, expected)
-                            if result["status"] == ValidationStatus.EXACT_MATCH.value:
-                                n_llm_structure_exact += 1
-                            result["structure_source"] = parsed.structure_source
+                        result = reconcile(parsed, expected)
+                        if result["status"] == ValidationStatus.EXACT_MATCH.value:
+                            n_llm_structure_exact += 1
+                        result["structure_source"] = parsed.structure_source
+
         except Exception as exc:
             logger.exception("Parse failed for %s %s", pmid, table_id)
             result = {
