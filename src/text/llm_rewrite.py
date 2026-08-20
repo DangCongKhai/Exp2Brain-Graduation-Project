@@ -9,9 +9,14 @@ from typing import Protocol
 
 from src.schemas import BlockTextBundle, TextStructured
 from src.tables.coords import normalize_text
-from openai import OpenAI
+
 _COORD_TRIPLET = re.compile(
     r"[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?"
+)
+
+_REWRITE_SYSTEM = (
+    "You rewrite neuroimaging paper context into task-level text. "
+    "Return the output strictly in valid JSON format. Do not include any introductory text, explanations, or markdown formatting"
 )
 
 
@@ -50,7 +55,6 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
         "striatum",
         "accumbens",
         "cingulate",
-        "precuneus",
         "brainstem",
         "midbrain",
         "pons",
@@ -118,7 +122,6 @@ class HeuristicRewriter:
         contrast = " / ".join(parts) if parts else "main experimental contrast"
 
         methods = normalize_text(bundle.methods_excerpt)
-        # Keep first ~400 chars of methods as task context, strip likely region words lightly
         methods_short = methods[:500]
         caption = normalize_text(bundle.caption or "")[:300]
 
@@ -144,18 +147,16 @@ class HeuristicRewriter:
         )
 
 
-class AIWriter:
-    """AI-backed rewriter that connects to LM studio via api_key"""
+class LLMRewriter:
+    """Task/contrast rewrite via Gemini or a local OpenAI-compatible server."""
 
-    def __init__(self, api_key:str,  model: str = "gpt-4o-mini", base_url = "http://localhost:1234/v1"):
-        
-        self.model = model
-        self.base_url = base_url
-        self.api_key = api_key
-    def rewrite(self, bundle: BlockTextBundle) -> TextStructured:
-        
-        client = OpenAI(base_url = self.base_url, api_key=self.api_key)
-        prompt = {
+    def __init__(self, client=None, provider: str = "gemini") -> None:
+        from src.ai import get_json_client
+
+        self.client = client or get_json_client(provider)
+
+    def rewrite(self, bundle: BlockTextBundle, temperature: float = 1) -> TextStructured:
+        payload = {
             "caption": bundle.caption,
             "block_labels": bundle.block_labels.model_dump(),
             "methods_excerpt": bundle.methods_excerpt[:4000],
@@ -170,20 +171,11 @@ class AIWriter:
                 "contrast_description, modalities, population."
             ),
         }
-        response = client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You rewrite neuroimaging paper context into task-level text.",
-                },
-                {"role": "user", "content": json.dumps(prompt)},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.2,
+        data = self.client.generate_json(
+            system=_REWRITE_SYSTEM,
+            user=json.dumps(payload),
+            temperature=temperature,
         )
-        content = response.choices[0].message.content or "{}"
-        data = json.loads(content)
         return TextStructured(
             task_description=str(data.get("task_description", "")),
             contrast_description=str(data.get("contrast_description", "")),
@@ -199,6 +191,7 @@ def flatten_text(structured: TextStructured) -> str:
 
 
 def get_rewriter(provider: str = "heuristic") -> TextRewriter:
-    if provider == "openai":
-        return AIWriter()
+    if provider in {"gemini", "locally", "local", "openai"}:
+        mapped = "locally" if provider in {"locally", "local", "openai"} else "gemini"
+        return LLMRewriter(provider=mapped)
     return HeuristicRewriter()
