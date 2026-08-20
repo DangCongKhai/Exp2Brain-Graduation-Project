@@ -36,17 +36,17 @@ def load_neuroquery_coords(
 
 def write_jsonl(records: list[dict], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with path.open("w", encoding="utf-8") as file_handle:
+        for record in records:
+            file_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
     rows = []
-    with path.open(encoding="utf-8") as fh:
-        for line in fh:
+    with path.open(encoding="utf-8") as file_handle:
+        for line in file_handle:
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
@@ -97,14 +97,14 @@ def build_inventory(
     write_jsonl(
         [
             {
-                "pmid": int(r.pmid),
-                "table_id": str(r.table_id),
-                "table_name": getattr(r, "table_name", None),
-                "x": float(r.x),
-                "y": float(r.y),
-                "z": float(r.z),
+                "pmid": int(row.pmid),
+                "table_id": str(row.table_id),
+                "table_name": getattr(row, "table_name", None),
+                "x": float(row.x),
+                "y": float(row.y),
+                "z": float(row.z),
             }
-            for r in coords_df.itertuples(index=False)
+            for row in coords_df.itertuples(index=False)
         ],
         coords_out,
     )
@@ -168,7 +168,7 @@ def build_inventory(
         )
 
     write_jsonl(records, work_queue_out)
-    n_ready = sum(1 for r in records if r["status"] == "ready")
+    n_ready = sum(1 for record in records if record["status"] == "ready")
     return {
         "n_coord_rows": len(coords_df),
         "n_tables": len(records),

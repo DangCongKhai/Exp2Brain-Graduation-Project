@@ -71,8 +71,12 @@ _COORD_DATA_TRIPLET = _TRIPLET.format(
     postfix=r"\s*",
 )
 
-_COMPARISON_HEADER = re.compile(
-    r"(?i)\b(comparisons?|contrasts?|conditions?|protocols?|functional)\b"
+_COMPARISON_KEYWORD = re.compile(
+    r"(?i)\b(comparisons?|contrasts?|conditions?|protocols?)\b"
+)
+_COMPARISON_NOISE = re.compile(
+    r"(?i)\b(ba|brodmann|voxel|voxels|coordinate|[xyz]|p-?value|t-?value|"
+    r"z-?value|cluster|size|region|area)\b"
 )
 
 _FIELD_STRENGTH = re.compile(r"(?i)\b(\d+(?:\.\d+)?\s*T)\b")
@@ -185,27 +189,51 @@ def prefer_xyz_group(
 def score_xyz_groups(
     headers: Sequence[str], groups: list[tuple[int, int, int]]
 ) -> list[tuple[int, int, int]]:
-    """Rank xyz groups; drop groups whose leaf headers look like stats/voxels."""
+    """Rank xyz groups; prefer coordinate/MNI/Talairach parents over bare x,y,z."""
     if not groups:
         return []
-    scored: list[tuple[int, tuple[int, int, int]]] = []
-    for g in groups:
-        if _group_looks_like_non_coord(headers, g):
+    scored: list[tuple[int, tuple[int, int, int], int]] = []
+    for group in groups:
+        if _group_looks_like_non_coord(headers, group):
             continue
         score = 0
-        if g[0] != g[2]:
+        coord_hits = 0
+        if group[0] != group[2]:
             score += 10
-            for idx, axis in zip(g, "xyz"):
-                h = headers[idx] if idx < len(headers) else ""
-                if re.search(rf"\b{axis}\b", h, re.I):
-                    score += 3
-                if re.search(r"(?i)coord|mni|talairach|\btal\b", h):
-                    score += 2
+            for column_index, axis in zip(group, "xyz"):
+                header = headers[column_index] if column_index < len(headers) else ""
+                if re.search(rf"\b{axis}\b", header, re.I):
+                    score += 1
+                if re.search(r"(?i)coord|mni|talairach|\btal\b", header):
+                    coord_hits += 1
+                    score += 6
+            # Misaligned thead: x/y/z glued onto Area/Side/Cluster
+            if coord_hits == 0:
+                anatomyish = 0
+                for column_index in group:
+                    header = (
+                        headers[column_index] if column_index < len(headers) else ""
+                    )
+                    if re.search(
+                        r"(?i)\b(area|region|cluster|size|side|left|right|"
+                        r"hemisphere)\b",
+                        header,
+                    ):
+                        anatomyish += 1
+                if anatomyish >= 2:
+                    score -= 25
         else:
             score += 5
-        scored.append((score, g))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [g for _, g in scored]
+            header = headers[group[0]] if group[0] < len(headers) else ""
+            if re.search(r"(?i)coord|mni|talairach|\btal\b", header):
+                coord_hits = 1
+                score += 6
+        scored.append((score, group, coord_hits))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    ranked = [group for score, group, _ in scored if score > 0]
+    # Keep all plausible groups (e.g. Right hand + Left hand). Drop only
+    # negatively scored misaligned Area/Side/Cluster triplets.
+    return ranked or [group for _, group, _ in scored]
 
 
 _NON_COORD_LEAF = re.compile(
@@ -217,18 +245,18 @@ def _group_looks_like_non_coord(
     headers: Sequence[str], group: tuple[int, int, int]
 ) -> bool:
     """Reject triplets that clearly include voxel/stat columns as an axis."""
-    for idx, axis in zip(group, "xyz"):
-        if idx >= len(headers):
+    for column_index, axis in zip(group, "xyz"):
+        if column_index >= len(headers):
             return True
-        h = headers[idx]
+        header = headers[column_index]
         # e.g. "Size in voxels z" — has axis letter but is not a coordinate
-        if _NON_COORD_LEAF.search(h) and not re.search(
-            r"(?i)coord|mni|talairach|\btal\b", h
+        if _NON_COORD_LEAF.search(header) and not re.search(
+            r"(?i)coord|mni|talairach|\btal\b", header
         ):
             return True
         # Bare "Max z" / "Peak z Value" as the z column of a fake triplet
-        if axis == "z" and re.search(r"(?i)\b(max|peak)\s*z\b", h):
-            if not re.search(r"(?i)coord|mni|talairach", h):
+        if axis == "z" and re.search(r"(?i)\b(max|peak)\s*z\b", header):
+            if not re.search(r"(?i)coord|mni|talairach", header):
                 return True
     return False
 
@@ -271,6 +299,35 @@ def extract_xyz_from_cells(
     return coord
 
 
+_SIDE_TOKEN = re.compile(r"(?i)^(l|r|lh|rh|left|right)$")
+
+
+def looks_like_leading_omission(first_cell: str) -> bool:
+    """True when the first cell of a short row is Side / numeric, not a region."""
+    t = normalize_text(first_cell).rstrip(".")
+    if not t:
+        return True
+    if _SIDE_TOKEN.match(t):
+        return True
+    if t.lower() in {"n.s.", "ns", "n/a", "na", "-", "—"}:
+        return True
+    if re.match(r"^[-+]?\d", t):
+        return True
+    return False
+
+
+def left_pad_short_row(
+    cells: Sequence[str], n_cols: int | None
+) -> list[str]:
+    """Left-pad omitted leading Region cells so xyz indices stay aligned."""
+    cell_list = list(cells)
+    if n_cols is None or not (0 < len(cell_list) < n_cols):
+        return cell_list
+    if not looks_like_leading_omission(cell_list[0]):
+        return cell_list
+    return [""] * (n_cols - len(cell_list)) + cell_list
+
+
 def extract_all_xyz_from_cells(
     cells: Sequence[str],
     xyz_groups: Sequence[tuple[int, int, int]],
@@ -278,10 +335,7 @@ def extract_all_xyz_from_cells(
     n_cols: int | None = None,
 ) -> list[tuple[float, float, float]]:
     """Extract peaks from every xyz column group, with ragged-row padding."""
-    cell_list = list(cells)
-    # Missing leading Region cells → left-pad to header width
-    if n_cols is not None and 0 < len(cell_list) < n_cols:
-        cell_list = [""] * (n_cols - len(cell_list)) + cell_list
+    cell_list = left_pad_short_row(cells, n_cols)
 
     found: list[tuple[float, float, float]] = []
     seen: set[tuple[float, float, float]] = set()
@@ -314,9 +368,15 @@ def extract_all_xyz_from_cells(
 
 
 def find_comparison_column(headers: Sequence[str]) -> int | None:
+    """Return a dedicated Contrast/Protocols column — not 'Main Contrasts BA'."""
     for i, h in enumerate(headers):
-        if _COMPARISON_HEADER.search(normalize_text(h)):
-            return i
+        t = normalize_text(h)
+        if not t or not _COMPARISON_KEYWORD.search(t):
+            continue
+        # Reject span leftovers like "Main Contrasts BA" / "... X"
+        if _COMPARISON_NOISE.search(t):
+            continue
+        return i
     return None
 
 

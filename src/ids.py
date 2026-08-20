@@ -51,9 +51,9 @@ def pmid_to_pmcid(
         url = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
         response = requests.get(url, params=params, timeout=60)
         response.raise_for_status()
-        for rec in response.json().get("records", []):
-            pmid = str(rec.get("pmid", ""))
-            pmcid = normalize_pmcid(rec.get("pmcid"))
+        for record in response.json().get("records", []):
+            pmid = str(record.get("pmid", ""))
+            pmcid = normalize_pmcid(record.get("pmcid"))
             if pmid and pmcid:
                 mapping[pmid] = pmcid
         time.sleep(sleep_s)
@@ -66,13 +66,13 @@ def extract_pmid_from_article(article_xml: Path | str) -> int | None:
 
     tree = etree.parse(str(article_xml))
     root = tree.getroot()
-    for el in root.iter():
-        tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
+    for element in root.iter():
+        tag = element.tag.split("}")[-1] if "}" in element.tag else element.tag
         if tag != "article-id":
             continue
-        pub_id_type = (el.get("pub-id-type") or "").lower()
+        pub_id_type = (element.get("pub-id-type") or "").lower()
         if pub_id_type in {"pmid", "pubmed"}:
-            text = (el.text or "").strip()
+            text = (element.text or "").strip()
             if text.isdigit():
                 return int(text)
     return None

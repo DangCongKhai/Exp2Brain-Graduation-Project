@@ -6,9 +6,11 @@ import argparse
 import json
 import logging
 import random
+import shutil
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
-import time
+
 import pandas as pd
 
 from src.ids import load_pmcid_paths, resolve_article_paths
@@ -20,7 +22,13 @@ from src.inventory import (
     write_jsonl,
 )
 from src.schemas import BlockTextBundle, ExperimentBlockRecord, ValidationStatus
-from src.tables.parse_blocks import parse_table_by_id, parse_tables_xml
+from src.tables.llm_structure import extract_table_structure
+from src.tables.parse_blocks import (
+    iter_extracted_tables,
+    parse_table_element,
+    parse_tables_xml,
+)
+from src.tables.regression import compare_parse_inventories, write_parse_diff
 from src.tables.validate import (
     clear_quarantine_entry,
     reconcile,
@@ -30,6 +38,18 @@ from src.text.extract_methods import cache_methods, extract_results_mentions
 from src.text.llm_rewrite import flatten_text, get_rewriter, load_anatomy_lexicon, quality_ok
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_llm_provider(args: argparse.Namespace) -> str:
+    explicit = getattr(args, "llm_provider", None)
+    if explicit:
+        return explicit
+    rewriter = getattr(args, "rewriter", "heuristic")
+    if rewriter in {"gemini", "locally"}:
+        return rewriter
+    if rewriter in {"openai", "local"}:
+        return "locally"
+    return "gemini"
 
 DEFAULT_REPO = Path(__file__).resolve().parents[1]
 DEFAULT_ARTICLES = (
@@ -70,12 +90,30 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     parsed_blocks_path = repo / "data/processed/parsed_blocks.jsonl"
     parsed_records = []
 
-    ready = [r for r in work_queue if r.get("status") == "ready"]
+    ready = [item for item in work_queue if item.get("status") == "ready"]
     if args.limit:
         ready = ready[: args.limit]
 
     status_counts: Counter[str] = Counter()
     mode_counts: Counter[str] = Counter()
+    n_llm_structure = 0
+    n_llm_structure_exact = 0
+
+    llm_client = None
+    if getattr(args, "llm_structure", False):
+        try:
+            from src.ai import get_json_client
+
+            provider = _resolve_llm_provider(args)
+            llm_client = get_json_client(provider)
+            logger.info(
+                "LLM table-structure fallback enabled (%s / %s)",
+                provider,
+                llm_client.model,
+            )
+        except Exception as exc:
+            logger.warning("LLM structure disabled: %s", exc)
+            llm_client = None
 
     for item in ready:
         pmid = int(item["pmid"])
@@ -93,16 +131,52 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 result["status"] = ValidationStatus.NO_TABLE_IN_XML.value
             else:
                 parsed_tables = parse_tables_xml(tables_xml)
-                for cand in parsed_tables:
-                    if cand.table_id == table_id:
-                        parsed = cand
+                for candidate in parsed_tables:
+                    if candidate.table_id == table_id:
+                        parsed = candidate
                         break
-                    label = (cand.table_label or "").lower().replace(".", "")
+                    label = (candidate.table_label or "").lower().replace(".", "")
                     name = (item.get("table_name") or "").lower().replace(".", "")
                     if name and name in label:
-                        parsed = cand
+                        parsed = candidate
                         break
                 result = reconcile(parsed, expected)
+                if (
+                    llm_client is not None
+                    and tables_xml is not None
+                    and result["status"] != ValidationStatus.EXACT_MATCH.value
+                ):
+                    table_element = None
+                    table_label = parsed.table_label if parsed else None
+                    table_caption = parsed.caption if parsed else None
+                    for (
+                        candidate_table,
+                        candidate_table_id,
+                        candidate_label,
+                        candidate_caption,
+                    ) in iter_extracted_tables(tables_xml):
+                        if candidate_table_id == table_id:
+                            table_element = candidate_table
+                            table_label = candidate_label
+                            table_caption = candidate_caption
+                            break
+                    if table_element is not None:
+                        hint = extract_table_structure(
+                            table_element, caption=table_caption, client=llm_client
+                        )
+                        if hint is not None:
+                            n_llm_structure += 1
+                            parsed = parse_table_element(
+                                table_element,
+                                table_id=table_id,
+                                table_label=table_label,
+                                caption=table_caption,
+                                structure_hint=hint,
+                            )
+                            result = reconcile(parsed, expected)
+                            if result["status"] == ValidationStatus.EXACT_MATCH.value:
+                                n_llm_structure_exact += 1
+                            result["structure_source"] = parsed.structure_source
         except Exception as exc:
             logger.exception("Parse failed for %s %s", pmid, table_id)
             result = {
@@ -132,9 +206,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             "n_parsed": len(result.get("parsed") or []),
             "n_missing": len(result.get("missing") or []),
             "n_extra": len(result.get("extra") or []),
+            "comparison_col": result.get("comparison_col"),
+            "xyz_groups": result.get("xyz_groups"),
         }
-        inventory.append(inv_row)
-
         inventory.append(inv_row)
 
         if result["status"] != ValidationStatus.EXACT_MATCH.value:
@@ -154,7 +228,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             )
             # Table-level NeuroQuery fallback for training (still quarantined)
             if expected:
-                coords = [list(c) for c in sorted(expected)]
+                coords = [list(coordinate) for coordinate in sorted(expected)]
                 parsed_records.append(
                     {
                         "pmid": pmid,
@@ -191,7 +265,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     "block_id": block.block_id,
                     "table_mode": parsed.mode.value,
                     "block_labels": block.labels.model_dump(),
-                    "coordinates": [list(c) for c in block.coordinates],
+                    "coordinates": [list(coordinate) for coordinate in block.coordinates],
                     "n_coordinates": len(block.coordinates),
                     "coordinate_space": parsed.coordinate_space,
                     "caption": parsed.caption,
@@ -200,11 +274,50 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 }
             )
 
-    write_jsonl(inventory, repo / "data/processed/table_inventory.jsonl")
+    inventory_path = repo / "data/processed/table_inventory.jsonl"
+    write_jsonl(inventory, inventory_path)
     write_jsonl(
         quarantine_summary, repo / "data/processed/quarantine_summary.jsonl"
     )
     write_jsonl(parsed_records, parsed_blocks_path)
+
+    snapshot = getattr(args, "snapshot_inventory", None)
+    if snapshot:
+        snapshot = Path(snapshot)
+        if not snapshot.is_absolute():
+            snapshot = repo / snapshot
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(inventory_path, snapshot)
+        logger.info("Snapshot inventory → %s", snapshot)
+
+    compare_baseline = getattr(args, "compare_baseline", None)
+    if compare_baseline:
+        baseline = Path(compare_baseline)
+        if not baseline.is_absolute():
+            baseline = repo / baseline
+        if baseline.exists():
+            diff_out = getattr(args, "parse_diff_out", None) or (
+                repo / "data/processed/parse_diff.json"
+            )
+            diff_out = Path(diff_out)
+            if not diff_out.is_absolute():
+                diff_out = repo / diff_out
+            report = compare_parse_inventories(
+                baseline,
+                inventory_path,
+                baseline_label="before",
+                current_label="after",
+            )
+            write_parse_diff(report, diff_out)
+            logger.info(
+                "Parse diff → %s (regressed=%s improved=%s)",
+                diff_out,
+                report["summary"]["regressed"],
+                report["summary"]["improved"],
+            )
+            print(json.dumps(report["summary"], indent=2))
+        else:
+            logger.warning("compare-baseline not found: %s", baseline)
 
     n_exact = status_counts.get(ValidationStatus.EXACT_MATCH.value, 0)
     n_total = sum(status_counts.values()) or 1
@@ -219,6 +332,8 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "status_counts": dict(status_counts),
         "mode_counts": dict(mode_counts),
         "n_parsed_blocks": len(parsed_records),
+        "n_llm_structure": n_llm_structure,
+        "n_llm_structure_exact": n_llm_structure_exact,
         "parse_time": f"{t2 - t1:.2f} seconds",
     }
     (repo / "data/processed/parse_metrics.json").write_text(
@@ -246,12 +361,14 @@ def step_text(args: argparse.Namespace) -> None:
     # Prefetch methods once per PMID
     methods_by_pmid: dict[int, dict] = {}
     results_by_key: dict[tuple[int, str], str] = {}
-    unique_pmids = {int(r["pmid"]): int(r["pmcid"]) for r in parsed_blocks}
+    unique_pmids = {
+        int(block["pmid"]): int(block["pmcid"]) for block in parsed_blocks
+    }
     tables_by_pmid: dict[int, set[str]] = defaultdict(set)
-    for r in parsed_blocks:
-        tables_by_pmid[int(r["pmid"])].add(str(r["table_id"]))
+    for block in parsed_blocks:
+        tables_by_pmid[int(block["pmid"])].add(str(block["table_id"]))
 
-    for i, (pmid, pmcid) in enumerate(unique_pmids.items()):
+    for index, (pmid, pmcid) in enumerate(unique_pmids.items()):
         article_xml, _tables = resolve_article_paths(
             pmcid, path_index, repo_root=repo
         )
@@ -261,21 +378,25 @@ def step_text(args: argparse.Namespace) -> None:
                 "abstract": "",
                 "methods_excerpt": "",
             }
-            for tid in tables_by_pmid[pmid]:
-                results_by_key[(pmid, tid)] = ""
+            for table_id in tables_by_pmid[pmid]:
+                results_by_key[(pmid, table_id)] = ""
             continue
         methods_by_pmid[pmid] = cache_methods(article_xml, cache_dir, pmid)
         # Skip per-table results xref scan by default (slow on large JATS);
         # captions + methods + block labels are the primary text sources.
-        for tid in tables_by_pmid[pmid]:
-            results_by_key[(pmid, tid)] = ""
+        for table_id in tables_by_pmid[pmid]:
+            results_by_key[(pmid, table_id)] = ""
         if getattr(args, "include_results", False):
-            for tid in tables_by_pmid[pmid]:
-                results_by_key[(pmid, tid)] = extract_results_mentions(
-                    article_xml, tid
+            for table_id in tables_by_pmid[pmid]:
+                results_by_key[(pmid, table_id)] = extract_results_mentions(
+                    article_xml, table_id
                 )
-        if i and i % 200 == 0:
-            logger.info("Cached methods for %d / %d PMIDs", i, len(unique_pmids))
+        if index and index % 200 == 0:
+            logger.info(
+                "Cached methods for %d / %d PMIDs",
+                index,
+                len(unique_pmids),
+            )
 
     out_records = []
     rejected = []
@@ -350,16 +471,26 @@ def assign_splits(
     seed: int = 42,
     ratios: tuple[float, float, float] = (0.8, 0.1, 0.1),
 ) -> list[dict]:
+    """Assign train/val/test splits by PMID (all blocks of a paper stay together).
+
+    Args:
+        records (list[dict]): Experiment-block records to split.
+        seed (int): RNG seed for reproducible shuffling.
+        ratios (tuple[float, float, float]): Train, validation, test fractions.
+
+    Returns:
+        list[dict]: Copies of records with a ``split`` field set.
+    """
     by_pmid: dict[int, list[dict]] = defaultdict(list)
-    for rec in records:
-        by_pmid[int(rec["pmid"])].append(rec)
+    for record in records:
+        by_pmid[int(record["pmid"])].append(record)
 
     pmids = sorted(by_pmid.keys())
     rng = random.Random(seed)
     rng.shuffle(pmids)
 
     # Stratify lightly by block count buckets
-    pmids.sort(key=lambda p: len(by_pmid[p]))
+    pmids.sort(key=lambda pmid: len(by_pmid[pmid]))
     # re-shuffle within terciles
     n = len(pmids)
     chunks = [pmids[: n // 3], pmids[n // 3 : 2 * n // 3], pmids[2 * n // 3 :]]
@@ -371,21 +502,21 @@ def assign_splits(
     n_train = int(len(ordered) * ratios[0])
     n_val = int(len(ordered) * ratios[1])
     split_of = {}
-    for i, pmid in enumerate(ordered):
-        if i < n_train:
+    for index, pmid in enumerate(ordered):
+        if index < n_train:
             split_of[pmid] = "train"
-        elif i < n_train + n_val:
+        elif index < n_train + n_val:
             split_of[pmid] = "val"
         else:
             split_of[pmid] = "test"
 
     out = []
-    for pmid, recs in by_pmid.items():
+    for pmid, pmid_records in by_pmid.items():
         split = split_of.get(pmid, "train")
-        for rec in recs:
-            rec = dict(rec)
-            rec["split"] = split
-            out.append(rec)
+        for record in pmid_records:
+            record = dict(record)
+            record["split"] = split
+            out.append(record)
     return out
 
 
@@ -395,35 +526,38 @@ def step_export(args: argparse.Namespace) -> None:
     if not records:
         # Allow export from parsed blocks without text during early runs
         records = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
-        for rec in records:
-            rec.setdefault("text", "")
-            rec.setdefault("text_structured", {})
-            rec.setdefault("text_sources", {})
-            rec.setdefault("granularity", "contrast")
+        for record in records:
+            record.setdefault("text", "")
+            record.setdefault("text_structured", {})
+            record.setdefault("text_sources", {})
+            record.setdefault("granularity", "contrast")
 
     records = assign_splits(records, seed=args.seed)
     # Normalize to ExperimentBlockRecord fields
     final = []
-    for rec in records:
+    for record in records:
         final.append(
             ExperimentBlockRecord(
-                pmid=int(rec["pmid"]),
-                pmcid=int(rec["pmcid"]),
-                table_id=str(rec["table_id"]),
-                table_name=rec.get("table_name"),
-                block_id=str(rec["block_id"]),
-                table_mode=rec["table_mode"],
-                block_labels=rec.get("block_labels") or {},
-                n_coordinates=int(rec.get("n_coordinates") or len(rec.get("coordinates") or [])),
-                coordinates=rec.get("coordinates") or [],
-                coordinate_space=rec.get("coordinate_space") or "unknown",
-                text=rec.get("text") or "",
-                text_structured=rec.get("text_structured") or {},
-                text_sources=rec.get("text_sources") or {},
-                validation_status=rec.get("validation_status")
+                pmid=int(record["pmid"]),
+                pmcid=int(record["pmcid"]),
+                table_id=str(record["table_id"]),
+                table_name=record.get("table_name"),
+                block_id=str(record["block_id"]),
+                table_mode=record["table_mode"],
+                block_labels=record.get("block_labels") or {},
+                n_coordinates=int(
+                    record.get("n_coordinates")
+                    or len(record.get("coordinates") or [])
+                ),
+                coordinates=record.get("coordinates") or [],
+                coordinate_space=record.get("coordinate_space") or "unknown",
+                text=record.get("text") or "",
+                text_structured=record.get("text_structured") or {},
+                text_sources=record.get("text_sources") or {},
+                validation_status=record.get("validation_status")
                 or ValidationStatus.EXACT_MATCH.value,
-                granularity=rec.get("granularity") or "contrast",
-                split=rec.get("split") or "train",
+                granularity=record.get("granularity") or "contrast",
+                split=record.get("split") or "train",
             ).model_dump()
         )
 
@@ -461,13 +595,62 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-api", action="store_true", help="Do not call NCBI ID API")
     p.add_argument("--force-refresh-mapping", action="store_true")
     p.add_argument("--limit", type=int, default=None)
-    p.add_argument("--rewriter", choices=["heuristic", "openai"], default="heuristic")
+    p.add_argument(
+        "--rewriter",
+        choices=["heuristic", "gemini", "locally", "openai"],
+        default="heuristic",
+        help=(
+            "Text rewrite backend. gemini = Gemini API; locally = LM Studio / "
+            "OpenAI-compatible endpoint; openai is an alias for locally."
+        ),
+    )
+    p.add_argument(
+        "--llm-structure",
+        action="store_true",
+        help=(
+            "If heuristic parse ≠ exact_match, ask an LLM for a layout plan "
+            "and re-parse (coords still come from XML)."
+        ),
+    )
+    p.add_argument(
+        "--llm-provider",
+        choices=["gemini", "locally"],
+        default=None,
+        help=(
+            "Provider for --llm-structure. Defaults to --rewriter when that is "
+            "gemini/locally, otherwise gemini."
+        ),
+    )
     p.add_argument(
         "--include-results",
         action="store_true",
         help="Include Results paragraphs that xref the table (slower)",
     )
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--snapshot-inventory",
+        type=Path,
+        default=None,
+        help=(
+            "After parse, copy table_inventory.jsonl to this path "
+            "(e.g. data/processed/baselines/table_inventory_before.jsonl)"
+        ),
+    )
+    p.add_argument(
+        "--compare-baseline",
+        type=Path,
+        default=None,
+        help=(
+            "After parse, diff current inventory against this baseline "
+            "and write parse_diff.json"
+        ),
+    )
+    p.add_argument(
+        "--parse-diff-out",
+        type=Path,
+        default=None,
+        help="Output path for --compare-baseline (default: data/processed/parse_diff.json)",
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 

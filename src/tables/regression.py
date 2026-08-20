@@ -10,8 +10,8 @@ from typing import Any
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
+    with path.open(encoding="utf-8") as file_handle:
+        for line in file_handle:
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
@@ -23,9 +23,9 @@ def _index_inventory(
 ) -> dict[tuple[int, str], dict[str, Any]]:
     """Last row wins for duplicate (pmid, table_id) keys."""
     out: dict[tuple[int, str], dict[str, Any]] = {}
-    for r in rows:
-        key = (int(r["pmid"]), str(r["table_id"]))
-        out[key] = r
+    for row in rows:
+        key = (int(row["pmid"]), str(row["table_id"]))
+        out[key] = row
     return out
 
 
@@ -50,20 +50,22 @@ def _guess_cause(
 ) -> str:
     if before is None or after is None:
         return "other"
-    b_comp = before.get("comparison_col")
-    a_comp = after.get("comparison_col")
-    b_xyz = before.get("xyz_groups")
-    a_xyz = after.get("xyz_groups")
-    b_mode = before.get("table_mode")
-    a_mode = after.get("table_mode")      
+    before_comparison_col = before.get("comparison_col")
+    after_comparison_col = after.get("comparison_col")
+    before_xyz = before.get("xyz_groups")
+    after_xyz = after.get("xyz_groups")
+    before_mode = before.get("table_mode")
+    after_mode = after.get("table_mode")
 
-    if b_comp is not None and a_comp is None:
+    if before_comparison_col is not None and after_comparison_col is None:
         return "comparison_col_lost"
-    if b_comp != a_comp and (b_comp is not None or a_comp is not None):
+    if before_comparison_col != after_comparison_col and (
+        before_comparison_col is not None or after_comparison_col is not None
+    ):
         return "comparison_col_changed"
-    if b_xyz is not None and a_xyz is not None and b_xyz != a_xyz:
+    if before_xyz is not None and after_xyz is not None and before_xyz != after_xyz:
         return "xyz_groups_changed"
-    if b_mode != a_mode:
+    if before_mode != after_mode:
         return "mode_changed"
     return "other"
 
@@ -91,40 +93,43 @@ def compare_parse_inventories(
     only_current = 0
 
     for pmid, table_id in keys:
-        b = baseline.get((pmid, table_id))
-        c = current.get((pmid, table_id))
-        if b is None:
+        baseline_row = baseline.get((pmid, table_id))
+        current_row = current.get((pmid, table_id))
+        if baseline_row is None:
             only_current += 1
             continue
-        if c is None:
+        if current_row is None:
             only_baseline += 1
             continue
 
-        b_status = b.get("validation_status")
-        c_status = c.get("validation_status")
-        b_mode = b.get("table_mode")
-        c_mode = c.get("table_mode")
-        status_transitions[f"{b_status}->{c_status}"] += 1
-        if b_mode != c_mode:
-            mode_transitions[f"{b_mode}->{c_mode}"] += 1
+        baseline_status = baseline_row.get("validation_status")
+        current_status = current_row.get("validation_status")
+        baseline_mode = baseline_row.get("table_mode")
+        current_mode = current_row.get("table_mode")
+        status_transitions[f"{baseline_status}->{current_status}"] += 1
+        if baseline_mode != current_mode:
+            mode_transitions[f"{baseline_mode}->{current_mode}"] += 1
 
         entry = {
             "pmid": pmid,
-            "pmcid": b.get("pmcid") or c.get("pmcid"),
+            "pmcid": baseline_row.get("pmcid") or current_row.get("pmcid"),
             "table_id": table_id,
-            "table_name": c.get("table_name") or b.get("table_name"),
-            "before": _snapshot_fields(b),
-            "after": _snapshot_fields(c),
-            "likely_cause": _guess_cause(b, c),
+            "table_name": current_row.get("table_name") or baseline_row.get("table_name"),
+            "before": _snapshot_fields(baseline_row),
+            "after": _snapshot_fields(current_row),
+            "likely_cause": _guess_cause(baseline_row, current_row),
         }
 
-        if b_status == "exact_match" and c_status == "exact_match":
+        if baseline_status == "exact_match" and current_status == "exact_match":
             still_exact += 1
-            if b_mode != c_mode or b.get("n_blocks") != c.get("n_blocks"):
+            if (
+                baseline_mode != current_mode
+                or baseline_row.get("n_blocks") != current_row.get("n_blocks")
+            ):
                 mode_changed_still_exact.append(entry)
-        elif b_status == "exact_match" and c_status != "exact_match":
+        elif baseline_status == "exact_match" and current_status != "exact_match":
             regressed.append(entry)
-        elif b_status != "exact_match" and c_status == "exact_match":
+        elif baseline_status != "exact_match" and current_status == "exact_match":
             improved.append(entry)
 
     return {
@@ -143,7 +148,7 @@ def compare_parse_inventories(
             "status_transitions": dict(status_transitions.most_common()),
             "mode_transitions": dict(mode_transitions.most_common()),
             "regressed_by_cause": dict(
-                Counter(e["likely_cause"] for e in regressed).most_common()
+                Counter(entry["likely_cause"] for entry in regressed).most_common()
             ),
         },
         "regressed": regressed,

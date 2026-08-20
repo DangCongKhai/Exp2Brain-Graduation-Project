@@ -17,13 +17,22 @@ def round_coord(coord: tuple[float, float, float]) -> tuple[float, float, float]
 def as_coord_set(
     coords: list[tuple[float, float, float]] | set[tuple[float, float, float]],
 ) -> set[tuple[float, float, float]]:
-    return {round_coord(c) for c in coords}
+    return {round_coord(coordinate) for coordinate in coords}
 
 
 def reconcile(
     parsed: ParsedTable | None,
     expected: set[tuple[float, float, float]],
 ) -> dict[str, Any]:
+    """Compare parsed peak coordinates against NeuroQuery expected peaks.
+
+    Args:
+        parsed (ParsedTable | None): Parsed table, or None if missing from XML.
+        expected (set[tuple[float, float, float]]): Ground-truth coordinate set.
+
+    Returns:
+        dict[str, Any]: Status plus parsed/expected/missing/extra peak sets.
+    """
     expected = as_coord_set(expected)
     if parsed is None:
         return {
@@ -108,12 +117,12 @@ def write_quarantine(
     if parsed is not None:
         parse_debug["blocks"] = [
             {
-                "block_id": b.block_id,
-                "labels": b.labels.model_dump(),
-                "n_coordinates": len(b.coordinates),
-                "coordinates": [list(c) for c in b.coordinates],
+                "block_id": block.block_id,
+                "labels": block.labels.model_dump(),
+                "n_coordinates": len(block.coordinates),
+                "coordinates": [list(coordinate) for coordinate in block.coordinates],
             }
-            for b in parsed.blocks
+            for block in parsed.blocks
         ]
         parse_debug["row_trace"] = parsed.row_trace
 
@@ -124,8 +133,8 @@ def write_quarantine(
         json.dumps(
             {
                 "status": result["status"],
-                "missing": [list(c) for c in result["missing"]],
-                "extra": [list(c) for c in result["extra"]],
+                "missing": [list(coordinate) for coordinate in result["missing"]],
+                "extra": [list(coordinate) for coordinate in result["extra"]],
                 "n_expected": len(result["expected"]),
                 "n_parsed": len(result["parsed"]),
             },

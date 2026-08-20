@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Protocol
 
+from src.ai.base import JSONClient
 from src.schemas import BlockTextBundle, TextStructured
 from src.tables.coords import normalize_text
 
@@ -16,7 +17,17 @@ _COORD_TRIPLET = re.compile(
 
 _REWRITE_SYSTEM = (
     "You rewrite neuroimaging paper context into task-level text. "
-    "Return the output strictly in valid JSON format. Do not include any introductory text, explanations, or markdown formatting"
+    "Return JSON only with keys task_description, contrast_description, "
+    "modalities, and population. No markdown fences or commentary."
+)
+
+_REWRITE_INSTRUCTIONS = (
+    "Write a concise task/contrast description for an fMRI study. "
+    "Do NOT mention brain regions, coordinates, BA, clusters, voxels, "
+    "t-values, or p-values. Do not invent stimuli. Expand abbreviations "
+    "using methods context. "
+    "modalities must be a list of strings (usually [\"fMRI\"]). "
+    "population is a short string (or empty if unknown)."
 )
 
 
@@ -30,6 +41,12 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
     Full NeuroQuery termcategories has ~40k terms and is too large for
     per-document regex scanning. Prefer a curated core set, optionally
     extended with short anatomy-category terms.
+
+    Args:
+        termcategories_csv (Path | None): Optional NeuroQuery categories CSV.
+
+    Returns:
+        set[str]: Lowercase anatomy terms used for leakage detection.
     """
     core = {
         "cortex",
@@ -72,15 +89,15 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
     try:
         import pandas as pd
 
-        df = pd.read_csv(termcategories_csv)
-        if "term" not in df.columns or "category" not in df.columns:
+        dataframe = pd.read_csv(termcategories_csv)
+        if "term" not in dataframe.columns or "category" not in dataframe.columns:
             return core
-        for _, row in df.iterrows():
+        for _, row in dataframe.iterrows():
             term = str(row["term"]).lower().strip()
-            cat = str(row["category"]).lower()
+            category = str(row["category"]).lower()
             if len(term) < 5 or len(term) > 30 or " " in term:
                 continue
-            if any(k in cat for k in ("anat", "region", "structure")):
+            if any(key in category for key in ("anat", "region", "structure")):
                 core.add(term)
             if len(core) > 400:
                 break
@@ -150,12 +167,30 @@ class HeuristicRewriter:
 class LLMRewriter:
     """Task/contrast rewrite via Gemini or a local OpenAI-compatible server."""
 
-    def __init__(self, client=None, provider: str = "gemini") -> None:
+    def __init__(
+        self,
+        client: JSONClient | None = None,
+        provider: str = "gemini",
+    ) -> None:
         from src.ai import get_json_client
 
         self.client = client or get_json_client(provider)
 
-    def rewrite(self, bundle: BlockTextBundle, temperature: float = 1) -> TextStructured:
+    def rewrite(
+        self,
+        bundle: BlockTextBundle,
+        temperature: float = 1.0,
+    ) -> TextStructured:
+        """Rewrite block context into structured task/contrast JSON.
+
+        Args:
+            bundle (BlockTextBundle): Caption, labels, and paper excerpts.
+            temperature (float): Sampling temperature for the LLM call.
+
+        Returns:
+            TextStructured: Parsed fields; missing keys become empty defaults
+            when the model returns partial JSON (soft fallback).
+        """
         payload = {
             "caption": bundle.caption,
             "block_labels": bundle.block_labels.model_dump(),
@@ -163,18 +198,13 @@ class LLMRewriter:
             "results_excerpt": bundle.results_excerpt[:500],
             "title": bundle.title,
             "abstract_excerpt": bundle.abstract_excerpt[:500],
-            "instructions": (
-                "Write a concise task/contrast description for an fMRI study. "
-                "Do NOT mention brain regions, coordinates, BA, clusters, voxels, "
-                "t-values, or p-values. Do not invent stimuli. Expand abbreviations "
-                "using methods context. Return JSON with keys task_description, "
-                "contrast_description, modalities, population."
-            ),
+            "instructions": _REWRITE_INSTRUCTIONS,
         }
         data = self.client.generate_json(
-            system=_REWRITE_SYSTEM,
-            user=json.dumps(payload),
+            system_prompt=_REWRITE_SYSTEM,
+            user_prompt=json.dumps(payload),
             temperature=temperature,
+            response_format=TextStructured,
         )
         return TextStructured(
             task_description=str(data.get("task_description", "")),

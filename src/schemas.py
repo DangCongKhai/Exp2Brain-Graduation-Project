@@ -33,6 +33,39 @@ class ValidationStatus(str, Enum):
     PARSE_FAILED = "parse_failed"
 
 
+class TableSectionRole(str, Enum):
+    OUTER = "outer"
+    INNER = "inner"
+    ALIAS = "alias"
+    NOTE = "note"
+
+
+class TableSectionHint(BaseModel):
+    row: int
+    role: TableSectionRole
+    label: str = ""
+
+
+class TableStructureLLMResponse(BaseModel):
+    """JSON shape requested from the table-structure LLM (no internal fields)."""
+
+    mode: TableMode | None = None
+    comparison_col: int | None = None
+    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
+    section_rows: list[TableSectionHint] = Field(default_factory=list)
+
+
+class TableStructureHint(BaseModel):
+    """Optional LLM/heuristic overlay for parse_table_element."""
+
+    mode: TableMode | None = None
+    comparison_col: int | None = None
+    has_comparison_col: bool = False
+    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
+    section_rows: list[TableSectionHint] = Field(default_factory=list)
+    source: str = "heuristic"
+
+
 class BlockLabels(BaseModel):
     outer: str | None = None
     inner: str | None = None
@@ -57,6 +90,7 @@ class ParsedTable(BaseModel):
     coordinate_space: str = "unknown"
     blocks: list[LeafBlock] = Field(default_factory=list)
     row_trace: list[dict[str, Any]] = Field(default_factory=list)
+    structure_source: str = "heuristic"
 
     def union_coords(self) -> set[tuple[float, float, float]]:
         out: set[tuple[float, float, float]] = set()

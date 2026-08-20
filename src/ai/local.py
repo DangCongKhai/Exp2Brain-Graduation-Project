@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Type
 
-from src.ai.base import env_first, load_ai_env, parse_json_object
+from pydantic import BaseModel
+
+from src.ai.base import (
+    DEFAULT_TEMPERATURE,
+    coerce_to_response_format,
+    env_first,
+    load_ai_env,
+    parse_json_object,
+)
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
 DEFAULT_MODEL = "local-model"
-DEFAULT_TEMPERATURE = 1.0
+
 
 class LocalJSONClient:
     """Call a local OpenAI-compatible endpoint and parse JSON."""
@@ -51,6 +59,7 @@ class LocalJSONClient:
         system_prompt: str,
         user_prompt: str,
         temperature: float = DEFAULT_TEMPERATURE,
+        response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -60,12 +69,38 @@ class LocalJSONClient:
             ],
             "temperature": temperature,
         }
-        try:
-            response = self._client.chat.completions.create(
-                **kwargs,
-                response_format={"type": "json_object"},
+
+        format_candidates: list[dict[str, Any] | None] = []
+        if response_format is not None:
+            format_candidates.append(
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": response_format.__name__,
+                        "schema": response_format.model_json_schema(),
+                    },
+                }
             )
-        except Exception:
-            response = self._client.chat.completions.create(**kwargs)
+        format_candidates.append({"type": "json_object"})
+        format_candidates.append(None)
+
+        response = None
+        last_error: Exception | None = None
+        for openai_response_format in format_candidates:
+            try:
+                call_kwargs = dict(kwargs)
+                if openai_response_format is not None:
+                    call_kwargs["response_format"] = openai_response_format
+                response = self._client.chat.completions.create(**call_kwargs)
+                break
+            except Exception as exc:
+                last_error = exc
+                continue
+        if response is None:
+            raise RuntimeError(
+                f"Local JSON client failed after format fallbacks: {last_error}"
+            )
+
         content = response.choices[0].message.content
-        return parse_json_object(content)
+        data = parse_json_object(content)
+        return coerce_to_response_format(data, response_format)

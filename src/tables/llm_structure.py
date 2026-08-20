@@ -14,6 +14,7 @@ from src.schemas import (
     TableSectionHint,
     TableSectionRole,
     TableStructureHint,
+    TableStructureLLMResponse,
 )
 from src.tables.classify import (
     cell_text,
@@ -71,37 +72,40 @@ Do NOT emit:
 - a contrast banner that has no x,y,z rows under it
 - note rows
 
-JSON keys: mode, comparison_col, xyz_groups, section_rows.
+Return JSON matching keys: mode, comparison_col, xyz_groups, section_rows.
+section_rows items: {row (int), role (outer|inner|alias|note), label (string)}.
 """
 
 
 def compact_table_preview(
-    table: etree._Element,
+    table_element: etree._Element,
     *,
     caption: str | None = None,
     max_rows: int = 40,
 ) -> str:
     """Plain-text preview of headers + body for the structure model."""
-    headers = get_headers(table)
-    n_cols = infer_n_cols(table, headers)
+    headers = get_headers(table_element)
+    n_cols = infer_n_cols(table_element, headers)
     lines = [f"n_cols={n_cols}", f"caption={caption or ''}"]
-    lines.append("headers: " + " | ".join(f"[{i}] {h}" for i, h in enumerate(headers)))
-    tbody = table.find(".//tbody")
+    lines.append(
+        "headers: " + " | ".join(f"[{i}] {h}" for i, h in enumerate(headers))
+    )
+    tbody = table_element.find(".//tbody")
     if tbody is None:
         return "\n".join(lines)
-    for i, tr in enumerate(tbody.findall("./tr")[:max_rows]):
+    for row_index, table_row in enumerate(tbody.findall("./tr")[:max_rows]):
         cells = []
-        for td in tr.xpath("./td|./th"):
-            cs = td.get("colspan") or "1"
-            rs = td.get("rowspan") or "1"
-            txt = cell_text(td)[:80]
+        for cell in table_row.xpath("./td|./th"):
+            colspan = cell.get("colspan") or "1"
+            rowspan = cell.get("rowspan") or "1"
+            text = cell_text(cell)[:80]
             flag = ""
-            if cs != "1":
-                flag += f" cs={cs}"
-            if rs != "1":
-                flag += f" rs={rs}"
-            cells.append(f"{txt}{flag}")
-        lines.append(f"r{i}: " + " || ".join(cells))
+            if colspan != "1":
+                flag += f" cs={colspan}"
+            if rowspan != "1":
+                flag += f" rs={rowspan}"
+            cells.append(f"{text}{flag}")
+        lines.append(f"r{row_index}: " + " || ".join(cells))
     return "\n".join(lines)
 
 
@@ -111,7 +115,7 @@ def _clean_section_rows(raw_rows: list[Any]) -> list[TableSectionHint]:
         if not isinstance(row, dict):
             continue
         try:
-            ridx = int(row.get("row"))
+            row_index = int(row.get("row"))
             role = TableSectionRole(str(row.get("role")))
         except (TypeError, ValueError, KeyError):
             continue
@@ -126,11 +130,19 @@ def _clean_section_rows(raw_rows: list[Any]) -> list[TableSectionHint]:
             role = TableSectionRole.OUTER
         elif role != TableSectionRole.ALIAS and looks_like_abbreviation_section(label):
             role = TableSectionRole.ALIAS
-        section_rows.append(TableSectionHint(row=ridx, role=role, label=label))
+        section_rows.append(TableSectionHint(row=row_index, role=role, label=label))
     return section_rows
 
 
 def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
+    """Convert raw LLM JSON into a ``TableStructureHint`` (soft / partial parse).
+
+    Args:
+        data (dict[str, Any]): Parsed JSON object from the structure model.
+
+    Returns:
+        TableStructureHint | None: Hint with ``source=\"llm\"``, or None if empty/unusable.
+    """
     if not data:
         return None
     mode = None
@@ -148,10 +160,10 @@ def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
             has_comparison_col = False
 
     xyz_groups: list[tuple[int, int, int]] = []
-    for g in data.get("xyz_groups") or []:
-        if isinstance(g, (list, tuple)) and len(g) == 3:
+    for group in data.get("xyz_groups") or []:
+        if isinstance(group, (list, tuple)) and len(group) == 3:
             try:
-                xyz_groups.append((int(g[0]), int(g[1]), int(g[2])))
+                xyz_groups.append((int(group[0]), int(group[1]), int(group[2])))
             except (TypeError, ValueError):
                 continue
 
@@ -174,10 +186,10 @@ def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
     )
 
 
-def _comparison_col_is_anatomy(headers: list[str], col: int | None) -> bool:
-    if col is None or col < 0 or col >= len(headers):
-        return col is not None
-    return bool(_BAD_COMPARISON_HEADER.search(headers[col] or ""))
+def _comparison_col_is_anatomy(headers: list[str], column_index: int | None) -> bool:
+    if column_index is None or column_index < 0 or column_index >= len(headers):
+        return column_index is not None
+    return bool(_BAD_COMPARISON_HEADER.search(headers[column_index] or ""))
 
 
 def _row_has_xyz(
@@ -192,26 +204,29 @@ def _row_has_xyz(
 
 def _keep_banners_with_peaks(
     section_rows: list[TableSectionHint],
-    table: etree._Element,
+    table_element: etree._Element,
     xyz_groups: list[tuple[int, int, int]],
 ) -> list[TableSectionHint]:
-    headers = get_headers(table)
-    n_cols = infer_n_cols(table, headers)
+    headers = get_headers(table_element)
+    n_cols = infer_n_cols(table_element, headers)
     groups = xyz_groups or find_xyz_column_groups(headers)
-    tbody = table.find(".//tbody")
-    body = tbody.findall("./tr") if tbody is not None else []
-    grid = expand_tbody_grid(table, n_cols)
-    ordered = sorted(section_rows, key=lambda s: s.row)
+    tbody = table_element.find(".//tbody")
+    body_rows = tbody.findall("./tr") if tbody is not None else []
+    grid = expand_tbody_grid(table_element, n_cols)
+    ordered = sorted(section_rows, key=lambda section: section.row)
     kept: list[TableSectionHint] = []
-    for i, section in enumerate(ordered):
-        nxt = ordered[i + 1].row if i + 1 < len(ordered) else len(body)
+    for index, section in enumerate(ordered):
+        next_row = (
+            ordered[index + 1].row if index + 1 < len(ordered) else len(body_rows)
+        )
         has_peak = False
-        for r in range(section.row + 1, nxt):
-            if r < len(body) and (
-                is_section_row(body[r], n_cols) or is_note_banner_row(body[r], n_cols)
+        for row_index in range(section.row + 1, next_row):
+            if row_index < len(body_rows) and (
+                is_section_row(body_rows[row_index], n_cols)
+                or is_note_banner_row(body_rows[row_index], n_cols)
             ):
                 continue
-            cells = list(grid[r]) if r < len(grid) else []
+            cells = list(grid[row_index]) if row_index < len(grid) else []
             if _row_has_xyz(cells, groups, n_cols):
                 has_peak = True
                 break
@@ -239,25 +254,34 @@ def _coerce_mode(hint: TableStructureHint) -> TableMode | None:
 
 def sanitize_structure_hint(
     hint: TableStructureHint | None,
-    table: etree._Element | None = None,
+    table_element: etree._Element | None = None,
 ) -> TableStructureHint | None:
-    """Drop notes/empty-peak banners; coerce impossible mode+column combinations."""
+    """Drop notes/empty-peak banners; coerce impossible mode+column combinations.
+
+    Args:
+        hint (TableStructureHint | None): Raw LLM or heuristic structure hint.
+        table_element (etree._Element | None): Optional table used to validate banners.
+
+    Returns:
+        TableStructureHint | None: Cleaned hint, or None if input was None.
+    """
     if hint is None:
         return None
 
     section_rows = [
-        s
-        for s in hint.section_rows
-        if s.role != TableSectionRole.NOTE and not looks_like_note_section(s.label)
+        section
+        for section in hint.section_rows
+        if section.role != TableSectionRole.NOTE
+        and not looks_like_note_section(section.label)
     ]
 
     comparison_col = hint.comparison_col
     has_comparison_col = hint.has_comparison_col
     headers: list[str] = []
-    if table is not None:
-        headers = get_headers(table)
+    if table_element is not None:
+        headers = get_headers(table_element)
         section_rows = _keep_banners_with_peaks(
-            section_rows, table, list(hint.xyz_groups)
+            section_rows, table_element, list(hint.xyz_groups)
         )
         if comparison_col is not None and _comparison_col_is_anatomy(
             headers, comparison_col
@@ -279,16 +303,30 @@ def sanitize_structure_hint(
 
 
 def extract_table_structure(
-    table: etree._Element,
+    table_element: etree._Element,
     *,
     caption: str | None = None,
     client: JSONClient,
 ) -> TableStructureHint | None:
-    preview = compact_table_preview(table, caption=caption)
+    """Ask the LLM for table layout JSON, then sanitize into a parse hint.
+
+    Args:
+        table_element (etree._Element): HTML/XML ``<table>`` node to analyze.
+        caption (str | None): Optional table caption for context.
+        client (JSONClient): Gemini or local OpenAI-compatible JSON client.
+
+    Returns:
+        TableStructureHint | None: Sanitized layout hint, or None on failure/empty.
+    """
+    preview = compact_table_preview(table_element, caption=caption)
     user_prompt = f"{_INSTRUCTIONS}\n{preview}"
     try:
-        data = client.generate_json(system_prompt=_SYSTEM_PROMPT, user_prompt=user_prompt)
+        data = client.generate_json(
+            system_prompt=_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_format=TableStructureLLMResponse,
+        )
     except Exception:
         logger.exception("LLM table-structure call failed")
         return None
-    return sanitize_structure_hint(hint_from_llm_json(data), table)
+    return sanitize_structure_hint(hint_from_llm_json(data), table_element)

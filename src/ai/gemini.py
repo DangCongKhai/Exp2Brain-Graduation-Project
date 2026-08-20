@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Type
 
-from src.ai.base import env_first, load_ai_env, parse_json_object
+from pydantic import BaseModel
+
+from src.ai.base import (
+    DEFAULT_TEMPERATURE,
+    coerce_to_response_format,
+    env_first,
+    load_ai_env,
+    parse_json_object,
+)
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
-DEFAULT_TEMPERATURE = 1.0
 
 
 class GeminiJSONClient:
@@ -39,16 +46,22 @@ class GeminiJSONClient:
         system_prompt: str,
         user_prompt: str,
         temperature: float = DEFAULT_TEMPERATURE,
+        response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]:
         from google.genai import types
+
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": temperature,
+            "response_mime_type": "application/json",
+        }
+        if response_format is not None:
+            config_kwargs["response_schema"] = response_format
 
         response = self._client.models.generate_content(
             model=self.model,
             contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=temperature,
-                response_mime_type="application/json",
-            ),
+            config=types.GenerateContentConfig(**config_kwargs),
         )
-        return parse_json_object(response.text)
+        data = parse_json_object(response.text)
+        return coerce_to_response_format(data, response_format)

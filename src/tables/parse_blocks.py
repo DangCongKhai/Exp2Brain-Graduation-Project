@@ -7,7 +7,14 @@ from typing import Any
 
 from lxml import etree
 
-from src.schemas import BlockLabels, LeafBlock, ParsedTable, TableMode
+from src.schemas import (
+    BlockLabels,
+    LeafBlock,
+    ParsedTable,
+    TableMode,
+    TableSectionRole,
+    TableStructureHint,
+)
 from src.tables.classify import (
     cell_text,
     classify_table,
@@ -16,6 +23,7 @@ from src.tables.classify import (
     infer_n_cols,
     is_note_banner_row,
     is_section_row,
+    looks_like_abbreviation_section,
     looks_like_inner_section,
 )
 from src.tables.coords import (
@@ -49,51 +57,79 @@ def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
 
 
 def _guess_xyz_groups_from_body(
-    table: etree._Element, n_cols: int
+    table_element: etree._Element, n_cols: int
 ) -> list[tuple[int, int, int]]:
     """Fallback: find column index groups that look like numeric x,y,z."""
-    tbody = table.find(".//tbody")
+    tbody = table_element.find(".//tbody")
     if tbody is None:
         return []
 
-    for tr in tbody.findall("./tr"):
-        tds = tr.findall("./td")
-        for i, td in enumerate(tds):
-            if split_xyz_triplet(cell_text(td)):
-                return [(i, i, i)]
+    for table_row in tbody.findall("./tr"):
+        cells = table_row.findall("./td")
+        for column_index, cell in enumerate(cells):
+            if split_xyz_triplet(cell_text(cell)):
+                return [(column_index, column_index, column_index)]
 
-    best_i: int | None = None
+    best_start: int | None = None
     best_score = 0
-    for i in range(max(n_cols - 2, 0)):
+    for start_column in range(max(n_cols - 2, 0)):
         count = 0
-        for tr in tbody.findall("./tr"):
-            tds = tr.findall("./td")
-            if len(tds) <= i + 2:
+        for table_row in tbody.findall("./tr"):
+            cells = table_row.findall("./td")
+            if len(cells) <= start_column + 2:
                 continue
             if (
-                to_float(cell_text(tds[i])) is not None
-                and to_float(cell_text(tds[i + 1])) is not None
-                and to_float(cell_text(tds[i + 2])) is not None
+                to_float(cell_text(cells[start_column])) is not None
+                and to_float(cell_text(cells[start_column + 1])) is not None
+                and to_float(cell_text(cells[start_column + 2])) is not None
             ):
                 count += 1
         if count > best_score:
             best_score = count
-            best_i = i
-    if best_i is not None and best_score >= 1:
-        return [(best_i, best_i + 1, best_i + 2)]
+            best_start = start_column
+    if best_start is not None and best_score >= 1:
+        return [(best_start, best_start + 1, best_start + 2)]
     return []
 
 
 def parse_table_element(
-    table: etree._Element,
+    table_element: etree._Element,
     *,
     table_id: str,
     table_label: str | None = None,
     caption: str | None = None,
+    structure_hint: TableStructureHint | None = None,
 ) -> ParsedTable:
-    headers = get_headers(table)
-    mode, contrast_col, xyz_groups = classify_table(table, headers=headers)
-    n_cols = infer_n_cols(table, headers)
+    """Parse one HTML/XML table into leaf experiment blocks with coordinates.
+
+    Args:
+        table_element (etree._Element): The ``<table>`` node to parse.
+        table_id (str): Stable table identifier from extracted-tables XML.
+        table_label (str | None): Optional human-readable table label.
+        caption (str | None): Optional caption text.
+        structure_hint (TableStructureHint | None): Optional LLM/heuristic overlay.
+
+    Returns:
+        ParsedTable: Mode, blocks, coordinates, and a row-level debug trace.
+    """
+    headers = get_headers(table_element)
+    mode, contrast_col, xyz_groups = classify_table(table_element, headers=headers)
+    n_cols = infer_n_cols(table_element, headers)
+    structure_source = "heuristic"
+
+    if structure_hint is not None:
+        structure_source = structure_hint.source or "llm"
+        if structure_hint.mode is not None:
+            mode = structure_hint.mode
+        if structure_hint.has_comparison_col:
+            contrast_col = structure_hint.comparison_col
+        if structure_hint.xyz_groups:
+            xyz_groups = list(structure_hint.xyz_groups)
+
+    section_by_row = {
+        section.row: section
+        for section in (structure_hint.section_rows if structure_hint else [])
+    }
 
     if not xyz_groups:
         xyz_groups = (
@@ -102,7 +138,7 @@ def parse_table_element(
             else []
         )
     if not xyz_groups:
-        xyz_groups = _guess_xyz_groups_from_body(table, n_cols)
+        xyz_groups = _guess_xyz_groups_from_body(table_element, n_cols)
 
     # No coordinate columns → skip peak extraction (empty blocks)
     if not xyz_groups:
@@ -118,13 +154,14 @@ def parse_table_element(
             ),
             blocks=[],
             row_trace=[],
+            structure_source=structure_source,
         )
 
     coordinate_space = detect_coordinate_space(
         caption, table_label, " ".join(headers)
     )
 
-    group_labels = [xyz_group_stem(headers, g) for g in xyz_groups]
+    group_labels = [xyz_group_stem(headers, group) for group in xyz_groups]
 
     blocks: list[LeafBlock] = []
     row_trace: list[dict[str, Any]] = []
@@ -144,16 +181,16 @@ def parse_table_element(
         if not current_coords:
             current_key = None
             return
-        bid = _block_id(mode, outer, inner)
+        block_id = _block_id(mode, outer, inner)
         for existing in blocks:
-            if existing.block_id == bid:
+            if existing.block_id == block_id:
                 existing.coordinates.extend(current_coords)
                 current_coords = []
                 current_key = None
                 return
         blocks.append(
             LeafBlock(
-                block_id=bid,
+                block_id=block_id,
                 labels=BlockLabels(outer=outer, inner=inner),
                 coordinates=list(current_coords),
             )
@@ -194,6 +231,13 @@ def parse_table_element(
 
     def handle_section(label: str) -> None:
         nonlocal outer_label, inner_label, last_was_section
+        # Alias banner: merge into current outer, do not start a new leaf level
+        if looks_like_abbreviation_section(label) and outer_label is not None:
+            if label not in outer_label:
+                outer_label = f"{outer_label} {label}"
+            last_was_section = True
+            return
+
         flush()
         if nested_banner_mode:
             if last_was_section:
@@ -234,28 +278,55 @@ def parse_table_element(
         return found
 
     # Use expanded grid so rowspan contrast labels appear on every covered row
-    grid = expand_tbody_grid(table, n_cols)
-    tbody = table.find(".//tbody")
+    grid = expand_tbody_grid(table_element, n_cols)
+    tbody = table_element.find(".//tbody")
     body_rows = tbody.findall("./tr") if tbody is not None else []
 
-    for row_idx, tr in enumerate(body_rows):
-        if is_note_banner_row(tr, n_cols):
-            row_trace.append(
-                {
-                    "row": row_idx,
-                    "type": "note",
-                    "outer": outer_label,
-                    "inner": inner_label,
-                }
-            )
-            continue
-
-        if is_section_row(tr, n_cols):
-            label = cell_text(tr.find("./td"))
+    for row_index, table_row in enumerate(body_rows):
+        hinted = section_by_row.get(row_index)
+        if hinted is not None:
+            label = hinted.label or cell_text(table_row.find("./td"))
+            if hinted.role == TableSectionRole.NOTE:
+                row_trace.append(
+                    {
+                        "row": row_index,
+                        "type": "note",
+                        "outer": outer_label,
+                        "inner": inner_label,
+                    }
+                )
+                continue
+            if hinted.role == TableSectionRole.ALIAS:
+                if outer_label is not None and label and label not in outer_label:
+                    outer_label = f"{outer_label} {label}"
+                last_was_section = True
+                row_trace.append(
+                    {
+                        "row": row_index,
+                        "type": "section",
+                        "outer": outer_label,
+                        "inner": inner_label,
+                    }
+                )
+                continue
+            if hinted.role == TableSectionRole.INNER:
+                flush()
+                inner_label = label
+                last_was_section = True
+                row_trace.append(
+                    {
+                        "row": row_index,
+                        "type": "section",
+                        "outer": outer_label,
+                        "inner": inner_label,
+                    }
+                )
+                continue
+            # outer
             handle_section(label)
             row_trace.append(
                 {
-                    "row": row_idx,
+                    "row": row_index,
                     "type": "section",
                     "outer": outer_label,
                     "inner": inner_label,
@@ -263,10 +334,34 @@ def parse_table_element(
             )
             continue
 
-        if row_idx < len(grid):
-            cells = list(grid[row_idx])
+        if is_note_banner_row(table_row, n_cols):
+            row_trace.append(
+                {
+                    "row": row_index,
+                    "type": "note",
+                    "outer": outer_label,
+                    "inner": inner_label,
+                }
+            )
+            continue
+
+        if is_section_row(table_row, n_cols):
+            label = cell_text(table_row.find("./td"))
+            handle_section(label)
+            row_trace.append(
+                {
+                    "row": row_index,
+                    "type": "section",
+                    "outer": outer_label,
+                    "inner": inner_label,
+                }
+            )
+            continue
+
+        if row_index < len(grid):
+            cells = list(grid[row_index])
         else:
-            cells = [cell_text(td) for td in tr.findall("./td")]
+            cells = [cell_text(td) for td in table_row.findall("./td")]
 
         if not any(cells):
             continue
@@ -278,10 +373,10 @@ def parse_table_element(
             and contrast_col is not None
             and contrast_col < len(cells)
         ):
-            comp = cells[contrast_col]
-            if comp and comp != inner_label:
+            comparison_text = cells[contrast_col]
+            if comparison_text and comparison_text != inner_label:
                 flush()
-                inner_label = comp
+                inner_label = comparison_text
 
         if mode == TableMode.HEADERS_CONTRAST:
             peaks = append_header_group_peaks(cells)
@@ -309,7 +404,7 @@ def parse_table_element(
 
         row_trace.append(
             {
-                "row": row_idx,
+                "row": row_index,
                 "type": "data",
                 "outer": outer_label,
                 "inner": inner_label,
@@ -339,6 +434,7 @@ def parse_table_element(
         coordinate_space=coordinate_space,
         blocks=blocks,
         row_trace=row_trace,
+        structure_source=structure_source,
     )
 
 
@@ -353,14 +449,14 @@ def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:
         table_id = extracted.findtext("table-id") or ""
         table_label = extracted.findtext("table-label")
         caption = extracted.findtext("table-caption")
-        table = extracted.find(".//original-table//{*}table")
-        if table is None:
-            table = extracted.find(".//transformed-table//{*}table")
-        if table is None:
+        table_element = extracted.find(".//original-table//{*}table")
+        if table_element is None:
+            table_element = extracted.find(".//transformed-table//{*}table")
+        if table_element is None:
             continue
         results.append(
             parse_table_element(
-                table,
+                table_element,
                 table_id=table_id,
                 table_label=table_label,
                 caption=caption,
@@ -376,3 +472,21 @@ def parse_table_by_id(
         if parsed.table_id == table_id:
             return parsed
     return None
+
+
+def iter_extracted_tables(
+    tables_xml_path: Path | str,
+) -> list[tuple[etree._Element, str, str | None, str | None]]:
+    """Return (table_element, table_id, table_label, caption) for each table."""
+    out: list[tuple[etree._Element, str, str | None, str | None]] = []
+    for extracted in load_extracted_tables(tables_xml_path):
+        table_id = extracted.findtext("table-id") or ""
+        table_label = extracted.findtext("table-label")
+        caption = extracted.findtext("table-caption")
+        table_element = extracted.find(".//original-table//{*}table")
+        if table_element is None:
+            table_element = extracted.find(".//transformed-table//{*}table")
+        if table_element is None:
+            continue
+        out.append((table_element, table_id, table_label, caption))
+    return out
