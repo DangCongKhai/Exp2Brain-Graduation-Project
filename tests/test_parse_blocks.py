@@ -163,3 +163,49 @@ def test_headers_contrast_17712786():
     assert any(o and "3" in o for o, i in keys)
     assert len(parsed.blocks) >= 2
     assert len(parsed.union_coords()) >= 10
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_skip_note_section_17133385():
+    """Note banners must not create fake two_level nesting."""
+    parsed = _parse(17133385, "tbl2")
+    assert parsed is not None
+    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert len(parsed.blocks) == 1
+    assert parsed.blocks[0].labels.outer and "TLE" in parsed.blocks[0].labels.outer
+    assert parsed.blocks[0].labels.inner is None
+    assert any(r["type"] == "note" for r in parsed.row_trace)
+    result = reconcile(parsed, _nq_index()[(17133385, "tbl2")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_abbreviation_banners_18682729():
+    """'(SF-W>AF-W)' merges into prior banner; BA is not a contrast column."""
+    parsed = _parse(18682729, "pone-0002868-t001")
+    assert parsed is not None
+    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert parsed.comparison_col is None
+    outers = {b.labels.outer for b in parsed.blocks}
+    assert any(o and "Won>Lost" == o for o in outers)
+    assert any(o and "SF-W>AF-W" in o and "Smiling" in o for o in outers)
+    assert all(b.labels.inner is None for b in parsed.blocks)
+    # Must not invent leaves from Brodmann areas
+    assert not any(
+        b.labels.inner and str(b.labels.inner).isdigit() for b in parsed.blocks
+    )
+    result = reconcile(parsed, _nq_index()[(18682729, "pone-0002868-t001")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_left_pad_talairach_17764976():
+    """Prefer Talairach columns; left-pad short rows so T is not read as z."""
+    parsed = _parse(17764976, "tbl3")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 4, 5)]
+    for _x, _y, z in parsed.union_coords():
+        assert abs(z) >= 1 or abs(_x) > 1  # not T-values ~3.x as z alone
+        assert abs(z) < 100  # T-values as z were ~3–5 with shifted x/y
+    result = reconcile(parsed, _nq_index()[(17764976, "tbl3")])
+    assert result["status"] == "exact_match"
