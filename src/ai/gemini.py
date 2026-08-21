@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from src.ai.base import (
     DEFAULT_TEMPERATURE,
+    call_with_rate_limit_retry,
     coerce_to_response_format,
     env_first,
     load_ai_env,
@@ -58,10 +59,13 @@ class GeminiJSONClient:
         if response_format is not None:
             config_kwargs["response_schema"] = response_format
 
-        response = self._client.models.generate_content(
-            model=self.model,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
-        )
+        def _request() -> Any:
+            return self._client.models.generate_content(
+                model=self.model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+
+        response = call_with_rate_limit_retry(_request)
         data = parse_json_object(response.text)
         return coerce_to_response_format(data, response_format)

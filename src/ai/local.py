@@ -8,8 +8,10 @@ from pydantic import BaseModel
 
 from src.ai.base import (
     DEFAULT_TEMPERATURE,
+    call_with_rate_limit_retry,
     coerce_to_response_format,
     env_first,
+    is_rate_limit_error,
     load_ai_env,
     parse_json_object,
 )
@@ -91,9 +93,19 @@ class LocalJSONClient:
                 call_kwargs = dict(kwargs)
                 if openai_response_format is not None:
                     call_kwargs["response_format"] = openai_response_format
-                response = self._client.chat.completions.create(**call_kwargs)
+
+                def _request(
+                    request_kwargs: dict[str, Any] = call_kwargs,
+                ) -> Any:
+                    return self._client.chat.completions.create(**request_kwargs)
+
+                response = call_with_rate_limit_retry(_request)
                 break
             except Exception as exc:
+                # Exhausted rate-limit retries → fail closed; other errors try
+                # the next response_format fallback.
+                if is_rate_limit_error(exc):
+                    raise
                 last_error = exc
                 continue
         if response is None:
