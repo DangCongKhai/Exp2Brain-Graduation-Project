@@ -22,7 +22,16 @@ from src.inventory import (
     write_jsonl,
 )
 from src.schemas import BlockTextBundle, ExperimentBlockRecord, ValidationStatus
-from src.tables.llm_structure import extract_table_structure
+from src.tables.llm_structure import (
+    extract_table_structure,
+    hint_from_cache_entry,
+    hint_to_cache_entry,
+    load_structure_cache,
+    sanitize_structure_hint,
+    save_structure_cache,
+    structure_cache_fingerprint,
+    structure_cache_key,
+)
 from src.tables.parse_blocks import (
     iter_extracted_tables,
     parse_table_element,
@@ -97,18 +106,37 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     mode_counts: Counter[str] = Counter()
     n_llm_structure = 0
     n_llm_structure_exact = 0
+    n_llm_structure_cache_hits = 0
 
     llm_client = None
+    structure_cache: dict[str, dict] = {}
+    structure_cache_path = repo / "data/processed/llm_structure_cache.json"
+    structure_fingerprint = ""
+    structure_cache_dirty = False
     if getattr(args, "llm_structure", False):
         try:
             from src.ai import get_json_client
 
             provider = _resolve_llm_provider(args)
             llm_client = get_json_client(provider)
+            structure_fingerprint = structure_cache_fingerprint(
+                model=llm_client.model
+            )
+            cache_arg = getattr(args, "llm_structure_cache", None)
+            if cache_arg:
+                structure_cache_path = Path(cache_arg)
+                if not structure_cache_path.is_absolute():
+                    structure_cache_path = repo / structure_cache_path
+            structure_cache = load_structure_cache(
+                structure_cache_path,
+                fingerprint=structure_fingerprint,
+            )
             logger.info(
-                "LLM table-structure fallback enabled (%s / %s)",
+                "LLM table-structure fallback enabled (%s / %s); cache=%s (%d entries)",
                 provider,
                 llm_client.model,
+                structure_cache_path,
+                len(structure_cache),
             )
         except Exception as exc:
             logger.warning("LLM structure disabled: %s", exc)
@@ -160,13 +188,30 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     and matched_table_element is not None
                     and result["status"] != ValidationStatus.EXACT_MATCH.value
                 ):
-                    hint = extract_table_structure(
-                        matched_table_element,
-                        caption=matched_caption,
-                        client=llm_client,
-                    )
+                    cache_key = structure_cache_key(pmid, table_id)
+                    hint = None
+                    hint_from_cache = False
+                    cached_entry = structure_cache.get(cache_key)
+                    if cached_entry is not None:
+                        hint = sanitize_structure_hint(
+                            hint_from_cache_entry(cached_entry),
+                            matched_table_element,
+                        )
+                        hint_from_cache = hint is not None
+
+                    if hint is None:
+                        hint = extract_table_structure(
+                            matched_table_element,
+                            caption=matched_caption,
+                            client=llm_client,
+                        )
+                        hint_from_cache = False
+
                     if hint is not None:
-                        n_llm_structure += 1
+                        if hint_from_cache:
+                            n_llm_structure_cache_hits += 1
+                        else:
+                            n_llm_structure += 1
                         parsed = parse_table_element(
                             matched_table_element,
                             table_id=matched_table_id,
@@ -175,8 +220,38 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             structure_hint=hint,
                         )
                         result = reconcile(parsed, expected)
-                        if result["status"] == ValidationStatus.EXACT_MATCH.value:
+                        if result["status"] != ValidationStatus.EXACT_MATCH.value:
+                            if hint_from_cache:
+                                # Stale cache miss: ask the LLM once, then cache on success.
+                                hint = extract_table_structure(
+                                    matched_table_element,
+                                    caption=matched_caption,
+                                    client=llm_client,
+                                )
+                                if hint is not None:
+                                    n_llm_structure += 1
+                                    parsed = parse_table_element(
+                                        matched_table_element,
+                                        table_id=matched_table_id,
+                                        table_label=matched_table_label,
+                                        caption=matched_caption,
+                                        structure_hint=hint,
+                                    )
+                                    result = reconcile(parsed, expected)
+                                    if (
+                                        result["status"]
+                                        == ValidationStatus.EXACT_MATCH.value
+                                    ):
+                                        n_llm_structure_exact += 1
+                                        structure_cache[cache_key] = (
+                                            hint_to_cache_entry(hint)
+                                        )
+                                        structure_cache_dirty = True
+                        else:
                             n_llm_structure_exact += 1
+                            if not hint_from_cache:
+                                structure_cache[cache_key] = hint_to_cache_entry(hint)
+                                structure_cache_dirty = True
                         result["structure_source"] = parsed.structure_source
 
         except Exception as exc:
@@ -283,6 +358,19 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     )
     write_jsonl(parsed_records, parsed_blocks_path)
 
+    if llm_client is not None and structure_fingerprint and structure_cache_dirty:
+        save_structure_cache(
+            structure_cache_path,
+            fingerprint=structure_fingerprint,
+            model=llm_client.model,
+            tables=structure_cache,
+        )
+        logger.info(
+            "Wrote LLM structure cache → %s (%d entries)",
+            structure_cache_path,
+            len(structure_cache),
+        )
+
     snapshot = getattr(args, "snapshot_inventory", None)
     if snapshot:
         snapshot = Path(snapshot)
@@ -336,6 +424,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "n_parsed_blocks": len(parsed_records),
         "n_llm_structure": n_llm_structure,
         "n_llm_structure_exact": n_llm_structure_exact,
+        "n_llm_structure_cache_hits": n_llm_structure_cache_hits,
         "parse_time": f"{t2 - t1:.2f} seconds",
     }
     (repo / "data/processed/parse_metrics.json").write_text(
@@ -612,6 +701,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "If heuristic parse ≠ exact_match, ask an LLM for a layout plan "
             "and re-parse (coords still come from XML)."
+        ),
+    )
+    p.add_argument(
+        "--llm-structure-cache",
+        type=Path,
+        default=None,
+        help=(
+            "Option A JSON cache path for successful LLM structure hints "
+            "(default: data/processed/llm_structure_cache.json). "
+            "Delete this file after changing llm_structure prompts."
         ),
     )
     p.add_argument(

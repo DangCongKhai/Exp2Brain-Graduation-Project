@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
+from pathlib import Path
 from typing import Any
 
 from lxml import etree
@@ -330,3 +333,111 @@ def extract_table_structure(
         logger.exception("LLM table-structure call failed")
         return None
     return sanitize_structure_hint(hint_from_llm_json(data), table_element)
+
+
+def structure_cache_key(pmid: int, table_id: str) -> str:
+    return f"{int(pmid)}:{table_id}"
+
+
+def structure_cache_fingerprint(*, model: str) -> str:
+    """Hash of prompts + model + response schema fields."""
+    schema_fields = ",".join(TableStructureLLMResponse.model_fields.keys())
+    payload = "\n".join(
+        [
+            _SYSTEM_PROMPT,
+            _INSTRUCTIONS,
+            model,
+            schema_fields,
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def hint_to_cache_entry(hint: TableStructureHint) -> dict[str, Any]:
+    return {
+        "mode": hint.mode.value if hint.mode is not None else None,
+        "comparison_col": hint.comparison_col,
+        "has_comparison_col": hint.has_comparison_col,
+        "xyz_groups": [list(group) for group in hint.xyz_groups],
+        "section_rows": [
+            {"row": section.row, "role": section.role.value, "label": section.label}
+            for section in hint.section_rows
+        ],
+        "source": hint.source,
+    }
+
+
+def hint_from_cache_entry(entry: dict[str, Any]) -> TableStructureHint | None:
+    """Rebuild a hint from a cache row, preserving ``has_comparison_col``."""
+    if not isinstance(entry, dict):
+        return None
+    data = {
+        "mode": entry.get("mode"),
+        "xyz_groups": entry.get("xyz_groups") or [],
+        "section_rows": entry.get("section_rows") or [],
+    }
+    if "comparison_col" in entry:
+        data["comparison_col"] = entry.get("comparison_col")
+    hint = hint_from_llm_json(data)
+    if hint is None:
+        return None
+    updates: dict[str, Any] = {}
+    if "has_comparison_col" in entry:
+        updates["has_comparison_col"] = bool(entry["has_comparison_col"])
+    if entry.get("source"):
+        updates["source"] = str(entry["source"])
+    return hint.model_copy(update=updates) if updates else hint
+
+
+def load_structure_cache(
+    path: Path | str,
+    *,
+    fingerprint: str,
+) -> dict[str, dict[str, Any]]:
+    """Load Option A cache; return empty tables map if missing or fingerprint mismatch."""
+    cache_path = Path(path)
+    if not cache_path.exists():
+        return {}
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Could not read LLM structure cache %s; starting empty", cache_path)
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("fingerprint") != fingerprint:
+        logger.info(
+            "LLM structure cache fingerprint mismatch (%s); ignoring stale cache",
+            cache_path,
+        )
+        return {}
+    tables = payload.get("tables") or {}
+    if not isinstance(tables, dict):
+        return {}
+    return {
+        str(key): value
+        for key, value in tables.items()
+        if isinstance(value, dict)
+    }
+
+
+def save_structure_cache(
+    path: Path | str,
+    *,
+    fingerprint: str,
+    model: str,
+    tables: dict[str, dict[str, Any]],
+) -> Path:
+    """Write one fingerprint + tables map."""
+    cache_path = Path(path)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "fingerprint": fingerprint,
+        "model": model,
+        "tables": tables,
+    }
+    cache_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return cache_path

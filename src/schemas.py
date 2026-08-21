@@ -51,7 +51,7 @@ class TableStructureLLMResponse(BaseModel):
 
     mode: TableMode | None = None
     comparison_col: int | None = None
-    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
+    xyz_groups: list[list[int]] = Field(default_factory=list)
     section_rows: list[TableSectionHint] = Field(default_factory=list)
 
 
@@ -61,7 +61,7 @@ class TableStructureHint(BaseModel):
     mode: TableMode | None = None
     comparison_col: int | None = None
     has_comparison_col: bool = False
-    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
+    xyz_groups: list[list[int]] = Field(default_factory=list)
     section_rows: list[TableSectionHint] = Field(default_factory=list)
     source: str = "heuristic"
 
