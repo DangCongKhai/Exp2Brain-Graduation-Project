@@ -69,7 +69,7 @@ def reconcile(
         "n_blocks": len(parsed.blocks),
         "mode": parsed.mode.value,
         "xyz_groups": parsed.xyz_groups,
-        "comparison_col": parsed.comparison_col,
+        "comparison_cols": parsed.comparison_cols,
     }
 
 
@@ -109,7 +109,7 @@ def write_quarantine(
         "table_id": table_id,
         "mode": result.get("mode"),
         "xyz_groups": result.get("xyz_groups"),
-        "comparison_col": result.get("comparison_col"),
+        "comparison_cols": result.get("comparison_cols"),
         "n_blocks": result.get("n_blocks"),
         "blocks": [],
         "row_trace": [],

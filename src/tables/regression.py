@@ -40,7 +40,7 @@ def _snapshot_fields(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "n_parsed": row.get("n_parsed"),
         "n_missing": row.get("n_missing"),
         "n_extra": row.get("n_extra"),
-        "comparison_col": row.get("comparison_col"),
+        "comparison_cols": row.get("comparison_cols"),
         "xyz_groups": row.get("xyz_groups"),
     }
 
@@ -50,19 +50,19 @@ def _guess_cause(
 ) -> str:
     if before is None or after is None:
         return "other"
-    before_comparison_col = before.get("comparison_col")
-    after_comparison_col = after.get("comparison_col")
+    before_comparison_cols = before.get("comparison_cols")
+    after_comparison_cols = after.get("comparison_cols")
     before_xyz = before.get("xyz_groups")
     after_xyz = after.get("xyz_groups")
     before_mode = before.get("table_mode")
     after_mode = after.get("table_mode")
 
-    if before_comparison_col is not None and after_comparison_col is None:
-        return "comparison_col_lost"
-    if before_comparison_col != after_comparison_col and (
-        before_comparison_col is not None or after_comparison_col is not None
+    if before_comparison_cols and not after_comparison_cols:
+        return "comparison_cols_lost"
+    if before_comparison_cols != after_comparison_cols and (
+        before_comparison_cols or after_comparison_cols
     ):
-        return "comparison_col_changed"
+        return "comparison_cols_changed"
     if before_xyz is not None and after_xyz is not None and before_xyz != after_xyz:
         return "xyz_groups_changed"
     if before_mode != after_mode:

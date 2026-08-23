@@ -25,6 +25,7 @@ from src.tables.classify import (
     is_section_row,
     looks_like_abbreviation_section,
     looks_like_inner_section,
+    strip_lettered_peer_prefix,
 )
 from src.tables.coords import (
     detect_coordinate_space,
@@ -54,6 +55,16 @@ def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
     if mode == TableMode.CONTRAST_SPANS_COL:
         return slugify(outer)
     return "default"
+
+
+def _join_comparison_cells(cells: list[str], column_indices: list[int]) -> str:
+    parts: list[str] = []
+    for column_index in column_indices:
+        if 0 <= column_index < len(cells):
+            text = cells[column_index].strip()
+            if text:
+                parts.append(text)
+    return " ".join(parts)
 
 
 def _guess_xyz_groups_from_body(
@@ -114,6 +125,7 @@ def parse_table_element(
     """
     headers = get_headers(table_element)
     mode, contrast_col, xyz_groups = classify_table(table_element, headers=headers)
+    contrast_cols: list[int] = [contrast_col] if contrast_col is not None else []
     n_cols = infer_n_cols(table_element, headers)
     structure_source = "heuristic"
 
@@ -121,10 +133,16 @@ def parse_table_element(
         structure_source = structure_hint.source or "llm"
         if structure_hint.mode is not None:
             mode = structure_hint.mode
-        if structure_hint.has_comparison_col:
-            contrast_col = structure_hint.comparison_col
+        if structure_hint.has_comparison_cols:
+            contrast_cols = list(structure_hint.comparison_cols)
         if structure_hint.xyz_groups:
             xyz_groups = list(structure_hint.xyz_groups)
+
+    comparison_label_by_row = {
+        item.row: item.label
+        for item in (structure_hint.comparison_labels if structure_hint else [])
+        if item.label
+    }
 
     section_by_row = {
         section.row: section
@@ -147,7 +165,7 @@ def parse_table_element(
             table_label=table_label,
             caption=caption,
             mode=mode,
-            comparison_col=contrast_col,
+            comparison_cols=contrast_cols,
             xyz_groups=[],
             coordinate_space=detect_coordinate_space(
                 caption, table_label, " ".join(headers)
@@ -170,7 +188,7 @@ def parse_table_element(
     current_coords: list[tuple[float, float, float]] = []
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
-    nested_banner_mode = mode == TableMode.TWO_LEVEL and contrast_col is None
+    nested_banner_mode = mode == TableMode.TWO_LEVEL and not contrast_cols
 
     def flush() -> None:
         nonlocal current_coords, current_key
@@ -286,6 +304,7 @@ def parse_table_element(
         hinted = section_by_row.get(row_index)
         if hinted is not None:
             label = hinted.label or cell_text(table_row.find("./td"))
+            label = strip_lettered_peer_prefix(label)
             if hinted.role == TableSectionRole.NOTE:
                 row_trace.append(
                     {
@@ -346,7 +365,7 @@ def parse_table_element(
             continue
 
         if is_section_row(table_row, n_cols):
-            label = cell_text(table_row.find("./td"))
+            label = strip_lettered_peer_prefix(cell_text(table_row.find("./td")))
             handle_section(label)
             row_trace.append(
                 {
@@ -368,15 +387,17 @@ def parse_table_element(
 
         last_was_section = False
 
-        if (
-            mode in (TableMode.CONTRAST_SPANS_ROW, TableMode.TWO_LEVEL)
-            and contrast_col is not None
-            and contrast_col < len(cells)
-        ):
-            comparison_text = cells[contrast_col]
-            if comparison_text and comparison_text != inner_label:
+        if mode in (TableMode.CONTRAST_SPANS_ROW, TableMode.TWO_LEVEL):
+            contrast_label = None
+            if row_index in comparison_label_by_row:
+                contrast_label = comparison_label_by_row[row_index]
+            elif comparison_label_by_row:
+                contrast_label = None
+            elif contrast_cols:
+                contrast_label = _join_comparison_cells(cells, contrast_cols) or None
+            if contrast_label and contrast_label != inner_label:
                 flush()
-                inner_label = comparison_text
+                inner_label = contrast_label
 
         if mode == TableMode.HEADERS_CONTRAST:
             peaks = append_header_group_peaks(cells)
@@ -429,7 +450,7 @@ def parse_table_element(
         table_label=table_label,
         caption=caption,
         mode=mode,
-        comparison_col=contrast_col,
+        comparison_cols=contrast_cols,
         xyz_groups=list(xyz_groups),
         coordinate_space=coordinate_space,
         blocks=blocks,

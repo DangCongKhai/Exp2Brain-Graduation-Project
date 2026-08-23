@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
@@ -13,11 +14,13 @@ from lxml import etree
 
 from src.ai.base import JSONClient
 from src.schemas import (
+    ComparisonLabelHint,
     TableMode,
     TableSectionHint,
     TableSectionRole,
     TableStructureHint,
     TableStructureLLMResponse,
+    ValidationStatus,
 )
 from src.tables.classify import (
     cell_text,
@@ -27,7 +30,9 @@ from src.tables.classify import (
     is_note_banner_row,
     is_section_row,
     looks_like_abbreviation_section,
+    looks_like_non_contrast_banner,
     looks_like_note_section,
+    strip_lettered_peer_prefix,
 )
 from src.tables.coords import extract_all_xyz_from_cells, find_xyz_column_groups
 
@@ -37,7 +42,8 @@ _VALID_MODES = {m.value for m in TableMode}
 
 _BAD_COMPARISON_HEADER = re.compile(
     r"(?i)\b(region|hemisphere|area|ba|brodmann|voxel|voxels|"
-    r"coordinate|[xyz]|p-?value|t-?value|z-?value|cluster|size)\b"
+    r"coordinate|[xyz]|p-?value|t-?value|z-?value|cluster|size|"
+    r"l/?r|laterality|side)\b"
 )
 
 _SYSTEM_PROMPT = (
@@ -50,33 +56,54 @@ Infer table layout from this preview.
 
 Mode (pick exactly one):
 - contrast_spans_col: contrast identity is a FULL-WIDTH BANNER row (large colspan). \
-comparison_col must be null. Peer banners (e.g. "depressed > controls" then \
+comparison_cols must be []. Peer banners (e.g. "depressed > controls" then \
 "regression PHQ-9") are BOTH outer — this is NOT two_level.
-- contrast_spans_row: contrast lives in ONE body column, carried by rowspan or \
-empty cells (e.g. a "Contrast" / "Comparison" column). Not Region/Hemisphere.
-- two_level: ONLY when there is a real nested inner label under an outer group \
-(e.g. "Controls > ASD" then "Dev > Sta", or "(i)" subsections). Two peer banners \
-are contrast_spans_col, not two_level.
-- headers_contrast: leaf identity comes from header parents of each xyz group.
-- single_contrast: whole table is one contrast; no banners, no contrast column.
+- contrast_spans_row: contrast lives in ONE or TWO body columns, carried by rowspan, \
+empty cells, or comparison_labels. Two <td>s that jointly form one contrast \
+(e.g. task | Pre > Post) are comparison_cols [i, j] and one merged label. \
+Not Region/Hemisphere/L/R/BA.
+- two_level: ONLY when BOTH levels are statistical contrasts \
+(e.g. "Controls > ASD" then "Dev > Sta", or "(i)" subsections). \
+Network names, participant ids, and anatomy lobes are NOT outer labels.
+- headers_contrast: leaf identity comes from header parents of each xyz group. \
+section_rows must be empty. comparison_cols must be [].
+- single_contrast: whole table is one contrast; no banners, no contrast column. \
+Resting-state network maps with no A>B contrast are single_contrast.
 
-comparison_col: 0-based body column with contrast labels, or null.
-NEVER Region, Hemisphere, BA, anatomy, or X/Y/Z. Anatomy rowspan is not a contrast column.
+comparison_cols: list of 0-based body columns that jointly form the contrast, \
+or []. Use [0] for a single contrast column. NEVER Region, Hemisphere, L/R, BA, \
+anatomy, or X/Y/Z. Anatomy rowspan is not a contrast column.
+
+comparison_labels: {row, label} for contrast_spans_row (and two_level with a \
+contrast column). These are DATA rows that still have xyz — do NOT put them in \
+section_rows. List only rows where the contrast starts or changes; later region-only \
+rows inherit the previous label. Labels must be cleaned contrasts, not anatomy \
+(e.g. "1-back Pre > Post", not "1-back Pre > Post Middle temporal gyrus"). \
+Empty for banner modes.
 
 xyz_groups: list of [x_col, y_col, z_col] (0-based). Prefer MNI/Talairach/coordinates. \
-Include every distinct xyz triplet (e.g. both hands).
+Include every distinct xyz triplet (e.g. both hands). Do not include redundant xyz groups.
 
-section_rows: {row, role, label} for full-width banners that HAVE peak rows under them.
+section_rows: {row, role, label} for full-width contrast banners that HAVE peak rows under them.
+Required fields by mode:
+- two_level: >=1 outer AND >=1 inner; comparison_cols [] unless a real contrast column exists
+- contrast_spans_col: >=1 outer, no inner; comparison_cols always []; comparison_labels []
+- contrast_spans_row: usually empty section_rows; comparison_cols is 1 or 2 real contrast columns; \
+prefer comparison_labels at each contrast change
+- headers_contrast: section_rows empty; comparison_cols []; comparison_labels []
+- single_contrast: section_rows empty; comparison_cols []; comparison_labels []
 - outer: a contrast/condition banner with xyz rows before the next banner
 - inner: nested contrast under the current outer (two_level only)
 - alias: short parenthetical of the PREVIOUS banner only, e.g. "(SF-W>AF-W)"
 Do NOT emit:
+- network / participant / subject / lobe banners (aDMN, PARTICIPANT 1, Frontal)
 - "None" / n.s. / n/a / "no activations" / blank spacer rows (these are not labels)
 - a contrast banner that has no x,y,z rows under it
 - note rows
 
-Return JSON matching keys: mode, comparison_col, xyz_groups, section_rows.
+Return JSON matching keys: mode, comparison_cols, xyz_groups, section_rows, comparison_labels.
 section_rows items: {row (int), role (outer|inner|alias|note), label (string)}.
+comparison_labels items: {row (int), label (string)}.
 """
 
 
@@ -137,6 +164,40 @@ def _clean_section_rows(raw_rows: list[Any]) -> list[TableSectionHint]:
     return section_rows
 
 
+def _parse_comparison_cols(raw: Any) -> list[int]:
+    cols: list[int] = []
+    if not isinstance(raw, (list, tuple)):
+        return cols
+    seen: set[int] = set()
+    for item in raw:
+        try:
+            column_index = int(item)
+        except (TypeError, ValueError):
+            continue
+        if column_index < 0 or column_index in seen:
+            continue
+        seen.add(column_index)
+        cols.append(column_index)
+    return cols
+
+
+def _parse_comparison_labels(raw_rows: list[Any]) -> list[ComparisonLabelHint]:
+    labels: list[ComparisonLabelHint] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            row_index = int(row.get("row"))
+        except (TypeError, ValueError, KeyError):
+            continue
+        label = str(row.get("label") or "").strip()
+        if not label:
+            continue
+        labels.append(ComparisonLabelHint(row=row_index, label=label))
+    labels.sort(key=lambda item: item.row)
+    return labels
+
+
 def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
     """Convert raw LLM JSON into a ``TableStructureHint`` (soft / partial parse).
 
@@ -153,14 +214,12 @@ def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
     if isinstance(raw_mode, str) and raw_mode in _VALID_MODES:
         mode = TableMode(raw_mode)
 
-    comparison_col = None
-    has_comparison_col = "comparison_col" in data
-    if has_comparison_col and data.get("comparison_col") is not None:
-        try:
-            comparison_col = int(data.get("comparison_col"))
-        except (TypeError, ValueError):
-            comparison_col = None
-            has_comparison_col = False
+    has_comparison_cols = "comparison_cols" in data
+    comparison_cols = (
+        _parse_comparison_cols(data.get("comparison_cols"))
+        if has_comparison_cols
+        else []
+    )
 
     xyz_groups: list[tuple[int, int, int]] = []
     for group in data.get("xyz_groups") or []:
@@ -171,20 +230,23 @@ def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
                 continue
 
     section_rows = _clean_section_rows(data.get("section_rows") or [])
+    comparison_labels = _parse_comparison_labels(data.get("comparison_labels") or [])
 
     if (
         mode is None
-        and not has_comparison_col
+        and not has_comparison_cols
         and not xyz_groups
         and not section_rows
+        and not comparison_labels
     ):
         return None
     return TableStructureHint(
         mode=mode,
-        comparison_col=comparison_col,
-        has_comparison_col=has_comparison_col,
+        comparison_cols=comparison_cols,
+        has_comparison_cols=has_comparison_cols,
         xyz_groups=xyz_groups,
         section_rows=section_rows,
+        comparison_labels=comparison_labels,
         source="llm",
     )
 
@@ -193,6 +255,16 @@ def _comparison_col_is_anatomy(headers: list[str], column_index: int | None) -> 
     if column_index is None or column_index < 0 or column_index >= len(headers):
         return column_index is not None
     return bool(_BAD_COMPARISON_HEADER.search(headers[column_index] or ""))
+
+
+def _drop_anatomy_comparison_cols(
+    headers: list[str], column_indices: list[int]
+) -> list[int]:
+    return [
+        column_index
+        for column_index in column_indices
+        if not _comparison_col_is_anatomy(headers, column_index)
+    ]
 
 
 def _row_has_xyz(
@@ -238,6 +310,29 @@ def _keep_banners_with_peaks(
     return kept
 
 
+def _drop_grouping_chrome_rows(
+    section_rows: list[TableSectionHint],
+) -> list[TableSectionHint]:
+    kept: list[TableSectionHint] = []
+    for section in section_rows:
+        if looks_like_non_contrast_banner(section.label):
+            continue
+        label = strip_lettered_peer_prefix(section.label) or section.label
+        kept.append(section.model_copy(update={"label": label}))
+    return kept
+
+
+def _promote_inners_to_outers(
+    section_rows: list[TableSectionHint],
+) -> list[TableSectionHint]:
+    return [
+        TableSectionHint(row=section.row, role=TableSectionRole.OUTER, label=section.label)
+        if section.role == TableSectionRole.INNER
+        else section
+        for section in section_rows
+    ]
+
+
 def _coerce_mode(hint: TableStructureHint) -> TableMode | None:
     mode = hint.mode
     has_inner = any(s.role == TableSectionRole.INNER for s in hint.section_rows)
@@ -246,12 +341,22 @@ def _coerce_mode(hint: TableStructureHint) -> TableMode | None:
         if has_outer:
             return TableMode.CONTRAST_SPANS_COL
         return TableMode.SINGLE_CONTRAST
+    if mode == TableMode.TWO_LEVEL and has_inner and not has_outer:
+        return TableMode.CONTRAST_SPANS_COL
     if (
         mode == TableMode.CONTRAST_SPANS_ROW
-        and hint.comparison_col is None
+        and not hint.comparison_cols
         and has_outer
     ):
         return TableMode.CONTRAST_SPANS_COL
+    if (
+        mode == TableMode.CONTRAST_SPANS_ROW
+        and not hint.comparison_cols
+        and not has_outer
+    ):
+        return TableMode.SINGLE_CONTRAST
+    if mode == TableMode.CONTRAST_SPANS_COL and not has_outer:
+        return TableMode.SINGLE_CONTRAST
     return mode
 
 
@@ -277,32 +382,101 @@ def sanitize_structure_hint(
         if section.role != TableSectionRole.NOTE
         and not looks_like_note_section(section.label)
     ]
+    section_rows = _drop_grouping_chrome_rows(section_rows)
 
-    comparison_col = hint.comparison_col
-    has_comparison_col = hint.has_comparison_col
+    comparison_cols = list(hint.comparison_cols)
+    has_comparison_cols = hint.has_comparison_cols
+    comparison_labels = list(hint.comparison_labels)
+    mode = hint.mode
     headers: list[str] = []
     if table_element is not None:
         headers = get_headers(table_element)
         section_rows = _keep_banners_with_peaks(
             section_rows, table_element, list(hint.xyz_groups)
         )
-        if comparison_col is not None and _comparison_col_is_anatomy(
-            headers, comparison_col
-        ):
-            comparison_col = None
-            has_comparison_col = True
+        if comparison_cols:
+            comparison_cols = _drop_anatomy_comparison_cols(headers, comparison_cols)
+            has_comparison_cols = True
+
+    if mode == TableMode.HEADERS_CONTRAST:
+        section_rows = []
+        comparison_cols = []
+        comparison_labels = []
+        has_comparison_cols = True
+    elif mode == TableMode.SINGLE_CONTRAST:
+        section_rows = []
+        comparison_cols = []
+        comparison_labels = []
+        has_comparison_cols = True
+    elif mode == TableMode.CONTRAST_SPANS_COL:
+        comparison_cols = []
+        comparison_labels = []
+        has_comparison_cols = True
+        section_rows = _promote_inners_to_outers(section_rows)
+
+    has_inner = any(s.role == TableSectionRole.INNER for s in section_rows)
+    has_outer = any(s.role == TableSectionRole.OUTER for s in section_rows)
+    if mode == TableMode.TWO_LEVEL and has_inner and not has_outer:
+        section_rows = _promote_inners_to_outers(section_rows)
+        mode = TableMode.CONTRAST_SPANS_COL
+        comparison_cols = []
+        comparison_labels = []
+        has_comparison_cols = True
 
     cleaned = hint.model_copy(
         update={
+            "mode": mode,
             "section_rows": section_rows,
-            "comparison_col": comparison_col,
-            "has_comparison_col": has_comparison_col,
+            "comparison_cols": comparison_cols,
+            "has_comparison_cols": has_comparison_cols,
+            "comparison_labels": comparison_labels,
         }
     )
     coerced = _coerce_mode(cleaned)
     if coerced is not None:
         cleaned = cleaned.model_copy(update={"mode": coerced})
+        if coerced in (TableMode.SINGLE_CONTRAST, TableMode.HEADERS_CONTRAST):
+            cleaned = cleaned.model_copy(
+                update={
+                    "section_rows": []
+                    if coerced == TableMode.SINGLE_CONTRAST
+                    else cleaned.section_rows,
+                    "comparison_cols": [],
+                    "comparison_labels": [],
+                    "has_comparison_cols": True,
+                }
+            )
+        if coerced == TableMode.CONTRAST_SPANS_COL:
+            cleaned = cleaned.model_copy(
+                update={
+                    "comparison_cols": [],
+                    "comparison_labels": [],
+                    "has_comparison_cols": True,
+                    "section_rows": _promote_inners_to_outers(cleaned.section_rows),
+                }
+            )
     return cleaned
+
+
+def should_ask_structure_llm(
+    *,
+    status: str,
+    xyz_groups: list[Any] | tuple[Any, ...],
+    cache_key: str,
+    misses: list[str] | set[str],
+) -> bool:
+    """True when the structure LLM may still recover coordinates.
+
+    Skip when peaks already match, no xyz columns were found, or this table
+    already missed under the current fingerprint.
+    """
+    if status == ValidationStatus.EXACT_MATCH.value:
+        return False
+    if not xyz_groups:
+        return False
+    if cache_key in misses:
+        return False
+    return True
 
 
 def extract_table_structure(
@@ -356,69 +530,90 @@ def structure_cache_fingerprint(*, model: str) -> str:
 def hint_to_cache_entry(hint: TableStructureHint) -> dict[str, Any]:
     return {
         "mode": hint.mode.value if hint.mode is not None else None,
-        "comparison_col": hint.comparison_col,
-        "has_comparison_col": hint.has_comparison_col,
+        "comparison_cols": list(hint.comparison_cols),
+        "has_comparison_cols": hint.has_comparison_cols,
         "xyz_groups": [list(group) for group in hint.xyz_groups],
         "section_rows": [
             {"row": section.row, "role": section.role.value, "label": section.label}
             for section in hint.section_rows
+        ],
+        "comparison_labels": [
+            {"row": item.row, "label": item.label}
+            for item in hint.comparison_labels
         ],
         "source": hint.source,
     }
 
 
 def hint_from_cache_entry(entry: dict[str, Any]) -> TableStructureHint | None:
-    """Rebuild a hint from a cache row, preserving ``has_comparison_col``."""
+    """Rebuild a hint from a cache row, preserving ``has_comparison_cols``."""
     if not isinstance(entry, dict):
         return None
     data = {
         "mode": entry.get("mode"),
         "xyz_groups": entry.get("xyz_groups") or [],
         "section_rows": entry.get("section_rows") or [],
+        "comparison_labels": entry.get("comparison_labels") or [],
     }
-    if "comparison_col" in entry:
-        data["comparison_col"] = entry.get("comparison_col")
+    if "comparison_cols" in entry:
+        data["comparison_cols"] = entry.get("comparison_cols")
+    elif "comparison_col" in entry:
+        raw_col = entry.get("comparison_col")
+        data["comparison_cols"] = [] if raw_col is None else [raw_col]
     hint = hint_from_llm_json(data)
     if hint is None:
         return None
     updates: dict[str, Any] = {}
-    if "has_comparison_col" in entry:
-        updates["has_comparison_col"] = bool(entry["has_comparison_col"])
+    if "has_comparison_cols" in entry:
+        updates["has_comparison_cols"] = bool(entry["has_comparison_cols"])
+    elif "has_comparison_col" in entry:
+        updates["has_comparison_cols"] = bool(entry["has_comparison_col"])
     if entry.get("source"):
         updates["source"] = str(entry["source"])
     return hint.model_copy(update=updates) if updates else hint
+
+
+@dataclass
+class StructureCache:
+    tables: dict[str, dict[str, Any]] = field(default_factory=dict)
+    misses: list[str] = field(default_factory=list)
 
 
 def load_structure_cache(
     path: Path | str,
     *,
     fingerprint: str,
-) -> dict[str, dict[str, Any]]:
-    """Load Option A cache; return empty tables map if missing or fingerprint mismatch."""
+) -> StructureCache:
+    """Load Option A cache; empty tables and misses if missing or fingerprint mismatch."""
     cache_path = Path(path)
     if not cache_path.exists():
-        return {}
+        return StructureCache()
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         logger.warning("Could not read LLM structure cache %s; starting empty", cache_path)
-        return {}
+        return StructureCache()
     if not isinstance(payload, dict):
-        return {}
+        return StructureCache()
     if payload.get("fingerprint") != fingerprint:
         logger.info(
-            "LLM structure cache fingerprint mismatch (%s); ignoring stale cache",
+            "LLM table-structure cache fingerprint mismatch (%s); ignoring stale cache",
             cache_path,
         )
-        return {}
+        return StructureCache()
     tables = payload.get("tables") or {}
     if not isinstance(tables, dict):
-        return {}
-    return {
-        str(key): value
-        for key, value in tables.items()
-        if isinstance(value, dict)
-    }
+        tables = {}
+    raw_misses = payload.get("misses") or []
+    misses = [str(key) for key in raw_misses] if isinstance(raw_misses, list) else []
+    return StructureCache(
+        tables={
+            str(key): value
+            for key, value in tables.items()
+            if isinstance(value, dict)
+        },
+        misses=misses,
+    )
 
 
 def save_structure_cache(
@@ -427,14 +622,16 @@ def save_structure_cache(
     fingerprint: str,
     model: str,
     tables: dict[str, dict[str, Any]],
+    misses: list[str] | None = None,
 ) -> Path:
-    """Write one fingerprint + tables map."""
+    """Write one fingerprint + tables map + miss ids."""
     cache_path = Path(path)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "fingerprint": fingerprint,
         "model": model,
         "tables": tables,
+        "misses": list(misses or []),
     }
     cache_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",

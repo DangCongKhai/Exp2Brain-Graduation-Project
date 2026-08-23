@@ -156,6 +156,8 @@ def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
             return False
         if looks_like_note_section(text):
             return False
+        if looks_like_non_contrast_banner(text):
+            return False
         if colspan >= max(n_cols - 1, 1) or (n_cols >= 4 and colspan >= n_cols - 1):
             return True
         if colspan >= 6:
@@ -229,22 +231,87 @@ def has_nested_section_rows(table_element: etree._Element, n_cols: int) -> bool:
             tds = table_row.findall("./td")
             if tds and any(cell_text(td) for td in tds):
                 if is_note_banner_row(table_row, n_cols):
+                    prev_section = False
                     continue
                 prev_section = False
     return False
 
 
 _CONTRAST_LIKE = re.compile(
-    r"(?:>|≥|<=|≥|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
+    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
 )
 _SUBSECTION_LIKE = re.compile(r"^\(\s*([ivxlcdm]+|\d+)\s*\)", re.I)
 # Whole banner is a short parenthetical alias, e.g. "(SF-W>AF-W)"
 _ABBREV_SECTION = re.compile(r"^\([^)]{1,40}\)$")
+_PARTICIPANT_BANNER = re.compile(
+    r"(?i)^\(?\s*(participant|subject|patient|sub)\s*[:.]?\s*\d+"
+)
+_LOBE_BANNER = re.compile(
+    r"(?i)^\(?\s*(frontal|parietal|temporal|occipital|limbic|"
+    r"cerebellum|subcortical)\s*\)?$"
+)
+_NETWORK_BANNER = re.compile(
+    r"(?i)\b("
+    r"networks?|admn|ipdmn|spdmn|lvcen|rvcen|"
+    r"default[\s-]*mode|salience\s+network|central\s+executive"
+    r")\b"
+)
+_EMBEDDED_CONTRAST = re.compile(
+    r"(?i)^(.+?\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b)\s*\S+)"
+    r"(?:\s+(.+))?$"
+)
+_ANATOMY_IN_CELL = re.compile(
+    r"(?i)\b(gyrus|cortex|lobe|precuneus|cuneus|insula|putamen|"
+    r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
+    r"temporal|frontal|parietal|occipital|cingulate)\b"
+)
+
+
+_LETTERED_PEER_PREFIX = re.compile(r"^\(\s*[a-h]\s*\)\s*", re.I)
+
+
+def strip_lettered_peer_prefix(text: str) -> str:
+    """Drop '(a)' / '(b)' peer markers; keep roman '(i)' subsection labels."""
+    return _LETTERED_PEER_PREFIX.sub("", normalize_text(text)).strip()
 
 
 def looks_like_contrast_label(text: str) -> bool:
     """Heuristic: task contrast labels usually contain a comparison operator."""
     return bool(_CONTRAST_LIKE.search(normalize_text(text)))
+
+
+def looks_like_non_contrast_banner(text: str) -> bool:
+    """True for network / participant / lobe banners that are not contrast labels."""
+    t = normalize_text(text)
+    if not t:
+        return False
+    if looks_like_abbreviation_section(t) or looks_like_inner_section(t):
+        return False
+    if _PARTICIPANT_BANNER.search(t) or _LOBE_BANNER.match(t):
+        return True
+    return bool(_NETWORK_BANNER.search(t))
+
+
+def extract_cell_contrast_label(text: str) -> str | None:
+    """Contrast prefix in a mixed anatomy cell, or None if the cell is not a contrast.
+
+    Args:
+        text (str): Body cell, often a contrast plus a region name.
+
+    Returns:
+        str | None: Contrast label to carry forward, or None to keep the previous label.
+    """
+    t = normalize_text(text)
+    if not t:
+        return None
+    if looks_like_contrast_label(t):
+        matched = _EMBEDDED_CONTRAST.match(t)
+        if matched is None:
+            return t
+        return normalize_text(matched.group(1))
+    if _ANATOMY_IN_CELL.search(t):
+        return None
+    return t
 
 
 def looks_like_abbreviation_section(text: str) -> bool:

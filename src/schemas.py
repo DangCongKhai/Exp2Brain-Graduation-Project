@@ -46,25 +46,33 @@ class TableSectionHint(BaseModel):
     label: str = ""
 
 
+class ComparisonLabelHint(BaseModel):
+    """Contrast label that starts at a body row and carries forward."""
+
+    row: int
+    label: str = ""
+
+
 class TableStructureLLMResponse(BaseModel):
     """JSON shape requested from the table-structure LLM (no internal fields)."""
 
     mode: TableMode | None = None
-    comparison_col: int | None = None
+    comparison_cols: list[int] = Field(default_factory=list)
     xyz_groups: list[list[int]] = Field(default_factory=list)
     section_rows: list[TableSectionHint] = Field(default_factory=list)
+    comparison_labels: list[ComparisonLabelHint] = Field(default_factory=list)
 
 
 class TableStructureHint(BaseModel):
     """Optional LLM/heuristic overlay for parse_table_element."""
 
     mode: TableMode | None = None
-    comparison_col: int | None = None
-    has_comparison_col: bool = False
+    comparison_cols: list[int] = Field(default_factory=list)
+    has_comparison_cols: bool = False
     xyz_groups: list[list[int]] = Field(default_factory=list)
     section_rows: list[TableSectionHint] = Field(default_factory=list)
-    source: str = "heuristic"
-
+    comparison_labels: list[ComparisonLabelHint] = Field(default_factory=list)
+    source: str = "heuristic" 
 
 class BlockLabels(BaseModel):
     outer: str | None = None
@@ -85,7 +93,7 @@ class ParsedTable(BaseModel):
     table_label: str | None = None
     caption: str | None = None
     mode: TableMode
-    comparison_col: int | None = None
+    comparison_cols: list[int] = Field(default_factory=list)
     xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
     coordinate_space: str = "unknown"
     blocks: list[LeafBlock] = Field(default_factory=list)
