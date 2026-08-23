@@ -291,9 +291,7 @@ def _keep_banners_with_peaks(
     ordered = sorted(section_rows, key=lambda section: section.row)
     kept: list[TableSectionHint] = []
     for index, section in enumerate(ordered):
-        next_row = (
-            ordered[index + 1].row if index + 1 < len(ordered) else len(body_rows)
-        )
+        next_row = _banner_span_end_row(ordered, index, len(body_rows))
         has_peak = False
         for row_index in range(section.row + 1, next_row):
             if row_index < len(body_rows) and (
@@ -322,56 +320,64 @@ def _drop_grouping_chrome_rows(
     return kept
 
 
-def _promote_inners_to_outers(
+def _banner_span_end_row(
+    ordered: list[TableSectionHint],
+    index: int,
+    n_body_rows: int,
+) -> int:
+    """Last exclusive body row owned by this banner.
+
+    Outer banners own peaks under nested inners until the next outer.
+    """
+    section = ordered[index]
+    if section.role == TableSectionRole.OUTER:
+        for later in ordered[index + 1 :]:
+            if later.role == TableSectionRole.OUTER:
+                return later.row
+        return n_body_rows
+    if index + 1 < len(ordered):
+        return ordered[index + 1].row
+    return n_body_rows
+
+
+def _hint_meets_mode_contract(
+    mode: TableMode | None,
     section_rows: list[TableSectionHint],
-) -> list[TableSectionHint]:
-    return [
-        TableSectionHint(row=section.row, role=TableSectionRole.OUTER, label=section.label)
-        if section.role == TableSectionRole.INNER
-        else section
-        for section in section_rows
-    ]
-
-
-def _coerce_mode(hint: TableStructureHint) -> TableMode | None:
-    mode = hint.mode
-    has_inner = any(s.role == TableSectionRole.INNER for s in hint.section_rows)
-    has_outer = any(s.role == TableSectionRole.OUTER for s in hint.section_rows)
-    if mode == TableMode.TWO_LEVEL and not has_inner:
-        if has_outer:
-            return TableMode.CONTRAST_SPANS_COL
-        return TableMode.SINGLE_CONTRAST
-    if mode == TableMode.TWO_LEVEL and has_inner and not has_outer:
-        return TableMode.CONTRAST_SPANS_COL
-    if (
-        mode == TableMode.CONTRAST_SPANS_ROW
-        and not hint.comparison_cols
-        and has_outer
-    ):
-        return TableMode.CONTRAST_SPANS_COL
-    if (
-        mode == TableMode.CONTRAST_SPANS_ROW
-        and not hint.comparison_cols
-        and not has_outer
-    ):
-        return TableMode.SINGLE_CONTRAST
-    if mode == TableMode.CONTRAST_SPANS_COL and not has_outer:
-        return TableMode.SINGLE_CONTRAST
-    return mode
+    comparison_cols: list[int],
+) -> bool:
+    """True when leftover fields still match the declared mode."""
+    has_inner = any(s.role == TableSectionRole.INNER for s in section_rows)
+    has_outer = any(s.role == TableSectionRole.OUTER for s in section_rows)
+    if mode is None:
+        return True
+    if mode == TableMode.TWO_LEVEL:
+        return has_outer and has_inner
+    if mode == TableMode.CONTRAST_SPANS_COL:
+        return has_outer and not has_inner
+    if mode == TableMode.CONTRAST_SPANS_ROW:
+        return 1 <= len(comparison_cols) <= 2 and not section_rows
+    if mode in (TableMode.HEADERS_CONTRAST, TableMode.SINGLE_CONTRAST):
+        return not section_rows and not comparison_cols
+    return True
 
 
 def sanitize_structure_hint(
     hint: TableStructureHint | None,
     table_element: etree._Element | None = None,
 ) -> TableStructureHint | None:
-    """Drop notes/empty-peak banners; coerce impossible mode+column combinations.
+    """Drop notes, grouping chrome, and empty-peak banners; reject illegal layouts.
+
+    Cleanup never rewrites the declared mode. After dropping unused fields, if
+    ``mode`` no longer matches the leftover ``section_rows`` / ``comparison_cols``,
+    return None so the heuristic parse is used.
 
     Args:
         hint (TableStructureHint | None): Raw LLM or heuristic structure hint.
         table_element (etree._Element | None): Optional table used to validate banners.
 
     Returns:
-        TableStructureHint | None: Cleaned hint, or None if input was None.
+        TableStructureHint | None: Cleaned hint, or None if input is None or
+        the leftover fields violate the mode contract.
     """
     if hint is None:
         return None
@@ -412,18 +418,11 @@ def sanitize_structure_hint(
         comparison_cols = []
         comparison_labels = []
         has_comparison_cols = True
-        section_rows = _promote_inners_to_outers(section_rows)
 
-    has_inner = any(s.role == TableSectionRole.INNER for s in section_rows)
-    has_outer = any(s.role == TableSectionRole.OUTER for s in section_rows)
-    if mode == TableMode.TWO_LEVEL and has_inner and not has_outer:
-        section_rows = _promote_inners_to_outers(section_rows)
-        mode = TableMode.CONTRAST_SPANS_COL
-        comparison_cols = []
-        comparison_labels = []
-        has_comparison_cols = True
+    if not _hint_meets_mode_contract(mode, section_rows, comparison_cols):
+        return None
 
-    cleaned = hint.model_copy(
+    return hint.model_copy(
         update={
             "mode": mode,
             "section_rows": section_rows,
@@ -432,30 +431,6 @@ def sanitize_structure_hint(
             "comparison_labels": comparison_labels,
         }
     )
-    coerced = _coerce_mode(cleaned)
-    if coerced is not None:
-        cleaned = cleaned.model_copy(update={"mode": coerced})
-        if coerced in (TableMode.SINGLE_CONTRAST, TableMode.HEADERS_CONTRAST):
-            cleaned = cleaned.model_copy(
-                update={
-                    "section_rows": []
-                    if coerced == TableMode.SINGLE_CONTRAST
-                    else cleaned.section_rows,
-                    "comparison_cols": [],
-                    "comparison_labels": [],
-                    "has_comparison_cols": True,
-                }
-            )
-        if coerced == TableMode.CONTRAST_SPANS_COL:
-            cleaned = cleaned.model_copy(
-                update={
-                    "comparison_cols": [],
-                    "comparison_labels": [],
-                    "has_comparison_cols": True,
-                    "section_rows": _promote_inners_to_outers(cleaned.section_rows),
-                }
-            )
-    return cleaned
 
 
 def should_ask_structure_llm(
