@@ -95,7 +95,15 @@ def write_quarantine(
     tables_xml: Path | None,
     parsed: ParsedTable | None,
     result: dict[str, Any],
+    cache_key: str | None = None,
+    structure_source: str | None = None,
+    structure_hint: dict[str, Any] | None = None,
 ) -> Path:
+    """Write parse_debug.json, diff.json, and status.txt for a failed table.
+
+    ``structure_hint`` is the serialized LLM overlay used for this parse
+    (or None if the heuristic parse was kept / the LLM returned nothing).
+    """
     out = quarantine_path(quarantine_dir, pmid, table_id)
     if out.exists():
         shutil.rmtree(out)
@@ -103,6 +111,11 @@ def write_quarantine(
 
     if tables_xml and tables_xml.exists():
         shutil.copy2(tables_xml, out / "tables.xml")
+
+    if structure_source is None:
+        structure_source = (
+            parsed.structure_source if parsed is not None else "heuristic"
+        )
 
     parse_debug = {
         "pmid": pmid,
@@ -113,6 +126,9 @@ def write_quarantine(
         "n_blocks": result.get("n_blocks"),
         "blocks": [],
         "row_trace": [],
+        "cache_key": cache_key,
+        "structure_source": structure_source,
+        "structure_hint": structure_hint,
     }
     if parsed is not None:
         parse_debug["blocks"] = [

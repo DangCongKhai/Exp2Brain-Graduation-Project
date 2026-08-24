@@ -129,6 +129,15 @@ def parse_table_element(
     n_cols = infer_n_cols(table_element, headers)
     structure_source = "heuristic"
 
+    print("Headers:", headers)
+    print("Mode:", mode)
+    print("Contrast cols:", contrast_cols)
+    print("XYZ groups:", xyz_groups)
+    print("N cols:", n_cols)
+    print("Structure source:", structure_source)
+    print("Structure hint:", structure_hint)
+    
+
     if structure_hint is not None:
         structure_source = structure_hint.source or "llm"
         if structure_hint.mode is not None:
@@ -180,7 +189,6 @@ def parse_table_element(
     )
 
     group_labels = [xyz_group_stem(headers, group) for group in xyz_groups]
-
     blocks: list[LeafBlock] = []
     row_trace: list[dict[str, Any]] = []
     outer_label: str | None = None
@@ -206,6 +214,7 @@ def parse_table_element(
                 current_coords = []
                 current_key = None
                 return
+
         blocks.append(
             LeafBlock(
                 block_id=block_id,
@@ -213,6 +222,8 @@ def parse_table_element(
                 coordinates=list(current_coords),
             )
         )
+
+        
         current_coords = []
         current_key = None
 

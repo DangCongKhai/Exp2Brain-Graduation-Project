@@ -159,6 +159,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
         parsed = None
         skip_quarantine_rewrite = False
+        debug_cache_key: str | None = None
+        debug_structure_hint: dict | None = None
+        debug_structure_source: str | None = None
         try:
             if tables_xml is None:
                 result = reconcile(None, expected)
@@ -196,18 +199,20 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     and result["status"] != ValidationStatus.EXACT_MATCH.value
                 ):
                     cache_key = structure_cache_key(pmid, table_id)
+                    debug_cache_key = cache_key
                     if not should_ask_structure_llm(
                         status=result["status"],
                         xyz_groups=(parsed.xyz_groups if parsed else []),
                         cache_key=cache_key,
                         misses=structure_cache_misses,
                     ):
-                        if cache_key in structure_cache_misses:
-                            skip_quarantine_rewrite = True
+                        logger.info("Skipping quarantine rewrite for %s %s", pmid, table_id)
+                        skip_quarantine_rewrite = True
                     else:
                         hint = None
                         hint_from_cache = False
                         cached_entry = structure_cache_tables.get(cache_key)
+                        
                         if cached_entry is not None:
                             hint = sanitize_structure_hint(
                                 hint_from_cache_entry(cached_entry),
@@ -216,6 +221,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             hint_from_cache = hint is not None
 
                         if hint is None:
+                            logger.info("Extracting table structure for pmid: %s, table_id: %s", pmid, table_id)
                             hint = extract_table_structure(
                                 matched_table_element,
                                 caption=matched_caption,
@@ -255,7 +261,10 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                     structure_cache_misses.append(cache_key)
                                 structure_cache_dirty = True
                             result["structure_source"] = parsed.structure_source
+                            debug_structure_hint = hint_to_cache_entry(hint)
+                            debug_structure_source = parsed.structure_source
                         elif not hint_from_cache:
+                            debug_structure_source = "llm_none"
                             if cache_key not in structure_cache_misses:
                                 structure_cache_misses.append(cache_key)
                                 structure_cache_dirty = True
@@ -303,6 +312,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     tables_xml=tables_xml,
                     parsed=parsed,
                     result=result,
+                    cache_key=debug_cache_key,
+                    structure_source=debug_structure_source,
+                    structure_hint=debug_structure_hint,
                 )
             quarantine_summary.append(
                 {

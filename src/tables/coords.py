@@ -336,7 +336,6 @@ def extract_all_xyz_from_cells(
 ) -> list[tuple[float, float, float]]:
     """Extract peaks from every xyz column group, with ragged-row padding."""
     cell_list = left_pad_short_row(cells, n_cols)
-
     found: list[tuple[float, float, float]] = []
     seen: set[tuple[float, float, float]] = set()
 
@@ -348,9 +347,6 @@ def extract_all_xyz_from_cells(
 
     for group in xyz_groups:
         _add(extract_xyz_from_cells(cell_list, group))
-
-    for cell in cell_list:
-        _add(split_xyz_triplet(cell))
 
     # Only scan numeric runs when header groups produced nothing
     if not found:

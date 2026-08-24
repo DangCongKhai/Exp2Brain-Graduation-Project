@@ -36,7 +36,6 @@ class GeminiJSONClient:
 
         load_ai_env()
         key = api_key or env_first("GEMINI_API_KEY", "GOOGLE_API_KEY")
-        print(f"API Key used in GEMINI: {key}")
         if not key:
             raise ValueError("Set GEMINI_API_KEY (or GOOGLE_API_KEY) for Gemini.")
         self.model = model or env_first("GEMINI_MODEL") or DEFAULT_MODEL
