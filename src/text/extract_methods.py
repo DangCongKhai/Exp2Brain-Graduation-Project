@@ -16,105 +16,128 @@ _PARADIGM_TITLE = re.compile(
 _DISCUSSION_TITLE = re.compile(r"(?i)\bdiscuss")
 
 
-def _local(tag: str) -> str:
+def _local_tag_name(tag: str) -> str:
     return tag.split("}")[-1] if "}" in tag else tag
 
 
-def _elem_text(el: etree._Element | None, *, max_chars: int | None = None) -> str:
-    if el is None:
+def _element_text(
+    element: etree._Element | None,
+    *,
+    max_chars: int | None = None,
+) -> str:
+    if element is None:
         return ""
-    text = " ".join("".join(el.itertext()).split())
+    text = " ".join("".join(element.itertext()).split())
     if max_chars is not None and len(text) > max_chars:
         return text[:max_chars].rstrip() + "…"
     return text
 
 
-def _sec_title(sec: etree._Element) -> str:
-    for child in sec:
-        if _local(child.tag) == "title":
-            return _elem_text(child)
+def _section_title(section: etree._Element) -> str:
+    for child in section:
+        if _local_tag_name(child.tag) == "title":
+            return _element_text(child)
     return ""
 
 
 def _find_body(root: etree._Element) -> etree._Element | None:
-    for el in root.iter():
-        if _local(el.tag) == "body":
-            return el
+    for element in root.iter():
+        if _local_tag_name(element.tag) == "body":
+            return element
     return None
 
 
-def _child_secs(parent: etree._Element) -> list[etree._Element]:
-    return [c for c in parent if _local(c.tag) == "sec"]
+def _child_sections(parent: etree._Element) -> list[etree._Element]:
+    return [
+        child
+        for child in parent
+        if _local_tag_name(child.tag) == "sec"
+    ]
 
 
 def extract_title_abstract(article_path: Path | str) -> tuple[str, str]:
     tree = etree.parse(str(article_path))
     root = tree.getroot()
     title = ""
-    for el in root.iter():
-        if _local(el.tag) == "article-title":
-            title = _elem_text(el)
+    for element in root.iter():
+        if _local_tag_name(element.tag) == "article-title":
+            title = _element_text(element)
             break
     abstract = ""
-    for el in root.iter():
-        if _local(el.tag) == "abstract":
-            abstract = _elem_text(el, max_chars=1500)
+    for element in root.iter():
+        if _local_tag_name(element.tag) == "abstract":
+            abstract = _element_text(element, max_chars=1500)
             break
     return title, abstract
 
 
 def extract_methods_chunks(article_path: Path | str) -> dict:
+    """Extract title, abstract, and Methods-related text chunks from an article.
+
+    Args:
+        article_path (Path | str): Path to a pubget ``article.xml``.
+
+    Returns:
+        dict: Keys ``title``, ``abstract``, ``methods_chunks``, and a joined
+        ``methods_excerpt`` (truncated) for downstream rewriting.
+    """
     tree = etree.parse(str(article_path))
     root = tree.getroot()
     body = _find_body(root)
 
-    methods_secs: list[etree._Element] = []
+    methods_sections: list[etree._Element] = []
     if body is not None:
         # Top-level and nested methods sections (depth-limited)
-        stack = [(sec, 0) for sec in _child_secs(body)]
+        stack = [(section, 0) for section in _child_sections(body)]
         while stack:
-            sec, depth = stack.pop()
-            sec_type = (sec.get("sec-type") or "").lower()
-            title = _sec_title(sec)
+            section, depth = stack.pop()
+            section_type = (section.get("sec-type") or "").lower()
+            title = _section_title(section)
             if _DISCUSSION_TITLE.search(title):
                 continue
             if (
-                "methods" in sec_type
-                or "materials" in sec_type
+                "methods" in section_type
+                or "materials" in section_type
                 or _METHODS_TITLE.search(title)
             ):
-                methods_secs.append(sec)
+                methods_sections.append(section)
                 continue
             if depth < 2:
-                for child in _child_secs(sec):
+                for child in _child_sections(section):
                     stack.append((child, depth + 1))
 
     chunks: list[dict] = []
-    if methods_secs:
-        for sec in methods_secs:
-            children = _child_secs(sec)
+    if methods_sections:
+        for section in methods_sections:
+            children = _child_sections(section)
             if children:
                 for child in children:
-                    ctitle = _sec_title(child)
+                    child_title = _section_title(child)
                     chunks.append(
                         {
-                            "title": ctitle,
-                            "text": _elem_text(child, max_chars=4000),
+                            "title": child_title,
+                            "text": _element_text(child, max_chars=4000),
                         }
                     )
             else:
                 chunks.append(
                     {
-                        "title": _sec_title(sec),
-                        "text": _elem_text(sec, max_chars=6000),
+                        "title": _section_title(section),
+                        "text": _element_text(section, max_chars=6000),
                     }
                 )
     elif body is not None:
-        chunks.append({"title": "body", "text": _elem_text(body, max_chars=4000)})
+        chunks.append(
+            {"title": "body", "text": _element_text(body, max_chars=4000)}
+        )
 
-    preferred = [c for c in chunks if _PARADIGM_TITLE.search(c.get("title") or "")]
+    preferred = [
+        chunk
+        for chunk in chunks
+        if _PARADIGM_TITLE.search(chunk.get("title") or "")
+    ]
     if preferred:
-        chunks = preferred + [c for c in chunks if c not in preferred]
+        chunks = preferred + [chunk for chunk in chunks if chunk not in preferred]
 
     title, abstract = extract_title_abstract(article_path)
     return {
@@ -122,29 +145,44 @@ def extract_methods_chunks(article_path: Path | str) -> dict:
         "abstract": abstract,
         "methods_chunks": chunks,
         "methods_excerpt": "\n\n".join(
-            f"{c['title']}: {c['text']}" if c.get("title") else c["text"]
-            for c in chunks[:6]
+            (
+                f"{chunk['title']}: {chunk['text']}"
+                if chunk.get("title")
+                else chunk["text"]
+            )
+            for chunk in chunks[:6]
         )[:8000],
     }
 
 
 def extract_results_mentions(
-    article_path: Path | str, table_id: str, *, max_sentences: int = 2
+    article_path: Path | str,
+    table_id: str,
+    *,
+    max_sentences: int = 2,
 ) -> str:
+    """Find result paragraphs that cross-reference a table id.
+
+    Args:
+        article_path (Path | str): Path to ``article.xml``.
+        table_id (str): Table id to match in ``xref/@rid``.
+        max_sentences (int): Maximum paragraphs to concatenate.
+
+    Returns:
+        str: Joined paragraph text mentioning the table (may be empty).
+    """
     tree = etree.parse(str(article_path))
-    # Targeted xpath for paragraphs that xref this table
     hits: list[str] = []
-    # rid may be exact or space-separated list
     for xref in tree.xpath("//*[local-name()='xref']"):
         rid = xref.get("rid") or ""
         if rid != table_id and table_id not in rid.split():
             continue
         parent = xref.getparent()
-        while parent is not None and _local(parent.tag) != "p":
+        while parent is not None and _local_tag_name(parent.tag) != "p":
             parent = parent.getparent()
         if parent is None:
             continue
-        text = _elem_text(parent)
+        text = _element_text(parent)
         if text and text not in hits:
             hits.append(text)
         if len(hits) >= max_sentences:
@@ -157,10 +195,23 @@ def cache_methods(
     cache_dir: Path,
     pmid: int,
 ) -> dict:
+    """Load or write a cached ``extract_methods_chunks`` result for a PMID.
+
+    Args:
+        article_path (Path | str): Path to ``article.xml``.
+        cache_dir (Path): Directory for ``{pmid}.json`` cache files.
+        pmid (int): PubMed ID used as the cache key.
+
+    Returns:
+        dict: Cached or freshly extracted methods payload.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
-    out = cache_dir / f"{pmid}.json"
-    if out.exists():
-        return json.loads(out.read_text(encoding="utf-8"))
+    output_path = cache_dir / f"{pmid}.json"
+    if output_path.exists():
+        return json.loads(output_path.read_text(encoding="utf-8"))
     data = extract_methods_chunks(article_path)
-    out.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    output_path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     return data

@@ -7,11 +7,27 @@ import re
 from pathlib import Path
 from typing import Protocol
 
+from src.ai.base import JSONClient
 from src.schemas import BlockTextBundle, TextStructured
 from src.tables.coords import normalize_text
-from openai import OpenAI
+
 _COORD_TRIPLET = re.compile(
     r"[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?"
+)
+
+_REWRITE_SYSTEM = (
+    "You rewrite neuroimaging paper context into task-level text. "
+    "Return JSON only with keys task_description, contrast_description, "
+    "modalities, and population. No markdown fences or commentary."
+)
+
+_REWRITE_INSTRUCTIONS = (
+    "Write a concise task/contrast description for an fMRI study. "
+    "Do NOT mention brain regions, coordinates, BA, clusters, voxels, "
+    "t-values, or p-values. Do not invent stimuli. Expand abbreviations "
+    "using methods context. "
+    "modalities must be a list of strings (usually [\"fMRI\"]). "
+    "population is a short string (or empty if unknown)."
 )
 
 
@@ -25,6 +41,12 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
     Full NeuroQuery termcategories has ~40k terms and is too large for
     per-document regex scanning. Prefer a curated core set, optionally
     extended with short anatomy-category terms.
+
+    Args:
+        termcategories_csv (Path | None): Optional NeuroQuery categories CSV.
+
+    Returns:
+        set[str]: Lowercase anatomy terms used for leakage detection.
     """
     core = {
         "cortex",
@@ -50,7 +72,6 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
         "striatum",
         "accumbens",
         "cingulate",
-        "precuneus",
         "brainstem",
         "midbrain",
         "pons",
@@ -68,15 +89,15 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
     try:
         import pandas as pd
 
-        df = pd.read_csv(termcategories_csv)
-        if "term" not in df.columns or "category" not in df.columns:
+        dataframe = pd.read_csv(termcategories_csv)
+        if "term" not in dataframe.columns or "category" not in dataframe.columns:
             return core
-        for _, row in df.iterrows():
+        for _, row in dataframe.iterrows():
             term = str(row["term"]).lower().strip()
-            cat = str(row["category"]).lower()
+            category = str(row["category"]).lower()
             if len(term) < 5 or len(term) > 30 or " " in term:
                 continue
-            if any(k in cat for k in ("anat", "region", "structure")):
+            if any(key in category for key in ("anat", "region", "structure")):
                 core.add(term)
             if len(core) > 400:
                 break
@@ -118,7 +139,6 @@ class HeuristicRewriter:
         contrast = " / ".join(parts) if parts else "main experimental contrast"
 
         methods = normalize_text(bundle.methods_excerpt)
-        # Keep first ~400 chars of methods as task context, strip likely region words lightly
         methods_short = methods[:500]
         caption = normalize_text(bundle.caption or "")[:300]
 
@@ -144,46 +164,48 @@ class HeuristicRewriter:
         )
 
 
-class AIWriter:
-    """AI-backed rewriter that connects to LM studio via api_key"""
+class LLMRewriter:
+    """Task/contrast rewrite via Gemini or a local OpenAI-compatible server."""
 
-    def __init__(self, api_key:str,  model: str = "gpt-4o-mini", base_url = "http://localhost:1234/v1"):
-        
-        self.model = model
-        self.base_url = base_url
-        self.api_key = api_key
-    def rewrite(self, bundle: BlockTextBundle) -> TextStructured:
-        
-        client = OpenAI(base_url = self.base_url, api_key=self.api_key)
-        prompt = {
+    def __init__(
+        self,
+        client: JSONClient | None = None,
+        provider: str = "gemini",
+    ) -> None:
+        from src.ai import get_json_client
+
+        self.client = client or get_json_client(provider)
+
+    def rewrite(
+        self,
+        bundle: BlockTextBundle,
+        temperature: float = 1.0,
+    ) -> TextStructured:
+        """Rewrite block context into structured task/contrast JSON.
+
+        Args:
+            bundle (BlockTextBundle): Caption, labels, and paper excerpts.
+            temperature (float): Sampling temperature for the LLM call.
+
+        Returns:
+            TextStructured: Parsed fields; missing keys become empty defaults
+            when the model returns partial JSON (soft fallback).
+        """
+        payload = {
             "caption": bundle.caption,
             "block_labels": bundle.block_labels.model_dump(),
             "methods_excerpt": bundle.methods_excerpt[:4000],
             "results_excerpt": bundle.results_excerpt[:500],
             "title": bundle.title,
             "abstract_excerpt": bundle.abstract_excerpt[:500],
-            "instructions": (
-                "Write a concise task/contrast description for an fMRI study. "
-                "Do NOT mention brain regions, coordinates, BA, clusters, voxels, "
-                "t-values, or p-values. Do not invent stimuli. Expand abbreviations "
-                "using methods context. Return JSON with keys task_description, "
-                "contrast_description, modalities, population."
-            ),
+            "instructions": _REWRITE_INSTRUCTIONS,
         }
-        response = client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You rewrite neuroimaging paper context into task-level text.",
-                },
-                {"role": "user", "content": json.dumps(prompt)},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.2,
+        data = self.client.generate_json(
+            system_prompt=_REWRITE_SYSTEM,
+            user_prompt=json.dumps(payload),
+            temperature=temperature,
+            response_format=TextStructured,
         )
-        content = response.choices[0].message.content or "{}"
-        data = json.loads(content)
         return TextStructured(
             task_description=str(data.get("task_description", "")),
             contrast_description=str(data.get("contrast_description", "")),
@@ -199,6 +221,7 @@ def flatten_text(structured: TextStructured) -> str:
 
 
 def get_rewriter(provider: str = "heuristic") -> TextRewriter:
-    if provider == "openai":
-        return AIWriter()
+    if provider in {"gemini", "locally", "local", "openai"}:
+        mapped = "locally" if provider in {"locally", "local", "openai"} else "gemini"
+        return LLMRewriter(provider=mapped)
     return HeuristicRewriter()

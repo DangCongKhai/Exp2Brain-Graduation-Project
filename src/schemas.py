@@ -9,10 +9,17 @@ from pydantic import BaseModel, Field
 
 
 class TableMode(str, Enum):
+    """How contrast/task labels are laid out in the table HTML."""
+
     SINGLE_CONTRAST = "single_contrast"
-    SECTION_ROWS_ONLY = "section_rows_only"
-    COMPARISON_CARRY_FORWARD = "comparison_carry_forward"
-    MULTI_LEVEL = "multi_level"
+    # Full-width banner rows (large colspan) — formerly section_rows_only
+    CONTRAST_SPANS_COL = "contrast_spans_col"
+    # Label column with rowspan and/or empty-cell carry-forward
+    CONTRAST_SPANS_ROW = "contrast_spans_row"
+    # Outer + inner labels (nested banners, or banner + span column)
+    TWO_LEVEL = "two_level"
+    # Leaf identity comes from header parents of each xyz column group
+    HEADERS_CONTRAST = "headers_contrast"
 
 
 class ValidationStatus(str, Enum):
@@ -25,6 +32,47 @@ class ValidationStatus(str, Enum):
     NO_FULLTEXT = "no_fulltext" # No fulltext
     PARSE_FAILED = "parse_failed"
 
+
+class TableSectionRole(str, Enum):
+    OUTER = "outer"
+    INNER = "inner"
+    ALIAS = "alias"
+    NOTE = "note"
+
+
+class TableSectionHint(BaseModel):
+    row: int
+    role: TableSectionRole
+    label: str = ""
+
+
+class ComparisonLabelHint(BaseModel):
+    """Contrast label that starts at a body row and carries forward."""
+
+    row: int
+    label: str = ""
+
+
+class TableStructureLLMResponse(BaseModel):
+    """JSON shape requested from the table-structure LLM (no internal fields)."""
+
+    mode: TableMode | None = None
+    comparison_cols: list[int] = Field(default_factory=list)
+    xyz_groups: list[list[int]] = Field(default_factory=list)
+    section_rows: list[TableSectionHint] = Field(default_factory=list)
+    comparison_labels: list[ComparisonLabelHint] = Field(default_factory=list)
+
+
+class TableStructureHint(BaseModel):
+    """Optional LLM/heuristic overlay for parse_table_element."""
+
+    mode: TableMode | None = None
+    comparison_cols: list[int] = Field(default_factory=list)
+    has_comparison_cols: bool = False
+    xyz_groups: list[list[int]] = Field(default_factory=list)
+    section_rows: list[TableSectionHint] = Field(default_factory=list)
+    comparison_labels: list[ComparisonLabelHint] = Field(default_factory=list)
+    source: str = "heuristic" 
 
 class BlockLabels(BaseModel):
     outer: str | None = None
@@ -45,11 +93,12 @@ class ParsedTable(BaseModel):
     table_label: str | None = None
     caption: str | None = None
     mode: TableMode
-    comparison_col: int | None = None
-    xyz_cols: tuple[int, int, int] | None = None
+    comparison_cols: list[int] = Field(default_factory=list)
+    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
     coordinate_space: str = "unknown"
     blocks: list[LeafBlock] = Field(default_factory=list)
     row_trace: list[dict[str, Any]] = Field(default_factory=list)
+    structure_source: str = "heuristic"
 
     def union_coords(self) -> set[tuple[float, float, float]]:
         out: set[tuple[float, float, float]] = set()

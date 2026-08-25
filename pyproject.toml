@@ -6,15 +6,19 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.43.6",
+    "ipykernel>=7.3.0",
     "lxml>=5.0.0",
     "matplotlib>=3.11.0",
     "nilearn>=0.13.1",
+    "nimare>=0.20.0",
     "openai>=2.47.0",
+    "google-genai>=1.0.0",
     "pandas>=2.2.0",
     "pubget>=0.0.7",
     "pyarrow>=16.0.0",
     "pydantic>=2.0.0",
     "requests>=2.31.0",
+    "dotenv>=0.9.9",
 ]
 
 [project.optional-dependencies]

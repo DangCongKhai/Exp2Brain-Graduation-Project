@@ -1,0 +1,801 @@
+"""CLI orchestration for the experiment-block dataset pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import random
+import shutil
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import pandas as pd
+from tqdm import tqdm
+
+from src.ids import load_pmcid_paths, resolve_article_paths
+from src.inventory import (
+    build_inventory,
+    coords_index_from_df,
+    load_neuroquery_coords,
+    read_jsonl,
+    write_jsonl,
+)
+from src.schemas import BlockTextBundle, ExperimentBlockRecord, ValidationStatus
+from src.tables.llm_structure import (
+    extract_table_structure,
+    hint_from_cache_entry,
+    hint_to_cache_entry,
+    load_structure_cache,
+    sanitize_structure_hint,
+    save_structure_cache,
+    should_ask_structure_llm,
+    structure_cache_fingerprint,
+    structure_cache_key,
+)
+from src.tables.parse_blocks import (
+    iter_extracted_tables,
+    parse_table_element,
+)
+from src.tables.regression import compare_parse_inventories, write_parse_diff
+from src.tables.validate import (
+    clear_quarantine_entry,
+    reconcile,
+    write_quarantine,
+)
+from src.text.extract_methods import cache_methods, extract_results_mentions
+from src.text.llm_rewrite import flatten_text, get_rewriter, load_anatomy_lexicon, quality_ok
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_llm_provider(args: argparse.Namespace) -> str:
+    explicit = getattr(args, "llm_provider", None)
+    if explicit:
+        return explicit
+    rewriter = getattr(args, "rewriter", "heuristic")
+    if rewriter in {"gemini", "locally"}:
+        return rewriter
+    if rewriter in {"openai", "local"}:
+        return "locally"
+    return "gemini"
+
+DEFAULT_REPO = Path(__file__).resolve().parents[1]
+DEFAULT_ARTICLES = (
+    DEFAULT_REPO
+    / "pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050/articles"
+)
+DEFAULT_NQ = (
+    DEFAULT_REPO
+    / "neuroquery_data/data/data-neuroquery_version-1_coordinates.tsv"
+)
+
+
+def step_inventory(args: argparse.Namespace) -> None:
+    summary = build_inventory(
+        repo_root=Path(args.repo_root),
+        neuroquery_tsv=Path(args.neuroquery_tsv),
+        articles_root=Path(args.articles_root),
+        force_refresh_mapping=args.force_refresh_mapping,
+        skip_api=args.skip_api,
+    )
+    logger.info("Inventory complete: %s", summary)
+    print(json.dumps(summary, indent=2))
+
+
+def step_parse_validate(args: argparse.Namespace) -> None:
+    logger.info("Starting parse and validate step")
+    t1 = time.time()
+    repo = Path(args.repo_root)
+    work_queue = read_jsonl(repo / "data/processed/work_queue.jsonl")
+    coords_df = load_neuroquery_coords(args.neuroquery_tsv)
+    expected_index = coords_index_from_df(coords_df)
+    path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
+    quarantine_dir = repo / "data/quarantine"
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+
+    inventory = []
+    quarantine_summary = []
+    parsed_blocks_path = repo / "data/processed/parsed_blocks.jsonl"
+    parsed_records = []
+
+    ready = [item for item in work_queue if item.get("status") == "ready"]
+    if args.limit:
+        ready = ready[: args.limit]
+
+    status_counts: Counter[str] = Counter()
+    mode_counts: Counter[str] = Counter()
+    n_llm_structure = 0
+    n_llm_structure_exact = 0
+    n_llm_structure_cache_hits = 0
+
+    llm_client = None
+    structure_cache_tables: dict[str, dict] = {}
+    structure_cache_misses: list[str] = []
+    structure_cache_path = repo / "data/processed/llm_structure_cache.json"
+    structure_fingerprint = ""
+    structure_cache_dirty = False
+    if getattr(args, "llm_structure", False):
+        try:
+            from src.ai import get_json_client
+
+            provider = _resolve_llm_provider(args)
+            llm_client = get_json_client(provider)
+            structure_fingerprint = structure_cache_fingerprint(
+                model=llm_client.model
+            )
+            cache_arg = getattr(args, "llm_structure_cache", None)
+            if cache_arg:
+                structure_cache_path = Path(cache_arg)
+                if not structure_cache_path.is_absolute():
+                    structure_cache_path = repo / structure_cache_path
+            loaded_cache = load_structure_cache(
+                structure_cache_path,
+                fingerprint=structure_fingerprint,
+            )
+            structure_cache_tables = loaded_cache.tables
+            structure_cache_misses = list(loaded_cache.misses)
+            logger.info(
+                "LLM table-structure fallback enabled (%s / %s); cache=%s (%d entries, %d misses)",
+                provider,
+                llm_client.model,
+                structure_cache_path,
+                len(structure_cache_tables),
+                len(structure_cache_misses),
+            )
+        except Exception as exc:
+            logger.warning("LLM structure disabled: %s", exc)
+            llm_client = None
+
+    for item in tqdm(ready, desc="Processing paper"):
+        pmid = int(item["pmid"])
+        pmcid = int(item["pmcid"])
+        table_id = str(item["table_id"])
+        _article, tables_xml = resolve_article_paths(
+            pmcid, path_index, repo_root=repo
+        )
+        expected = expected_index.get((pmid, table_id), set())
+
+        parsed = None
+        skip_quarantine_rewrite = False
+        debug_cache_key: str | None = None
+        debug_structure_hint: dict | None = None
+        debug_structure_source: str | None = None
+        try:
+            if tables_xml is None:
+                result = reconcile(None, expected)
+                result["status"] = ValidationStatus.NO_TABLE_IN_XML.value
+            else:
+                matched_table_element = None
+                matched_table_id = table_id
+                matched_table_label = None
+                matched_caption = None
+                for candidate in iter_extracted_tables(tables_xml):
+                    candidate_table_element = candidate["table_element"]
+                    candidate_table_id = candidate["table_id"]
+                    candidate_table_label = candidate["table_label"]
+                    candidate_caption = candidate["caption"]
+
+                    label = (candidate_table_label or "").lower().replace(".", "")
+                    name = (item.get("table_name") or "").lower().replace(".", "")
+                    if candidate_table_id == table_id or (name and name in label):
+                        matched_table_element = candidate_table_element
+                        matched_table_id = candidate_table_id
+                        matched_table_label = candidate_table_label
+                        matched_caption = candidate_caption
+                        parsed = parse_table_element(
+                            matched_table_element,
+                            table_id=matched_table_id,
+                            table_label=matched_table_label,
+                            caption=matched_caption,
+                        )
+                        break
+
+                result = reconcile(parsed, expected)
+                if (
+                    llm_client is not None
+                    and matched_table_element is not None
+                    and result["status"] != ValidationStatus.EXACT_MATCH.value
+                ):
+                    cache_key = structure_cache_key(pmid, table_id)
+                    debug_cache_key = cache_key
+                    if not should_ask_structure_llm(
+                        status=result["status"],
+                        xyz_groups=(parsed.xyz_groups if parsed else []),
+                        cache_key=cache_key,
+                        misses=structure_cache_misses,
+                    ):
+                        logger.info("Skipping quarantine rewrite for %s %s", pmid, table_id)
+                        skip_quarantine_rewrite = True
+                    else:
+                        hint = None
+                        hint_from_cache = False
+                        cached_entry = structure_cache_tables.get(cache_key)
+                        
+                        if cached_entry is not None:
+                            # Build hint from cached entry
+                            hint = sanitize_structure_hint(
+                                hint_from_cache_entry(cached_entry),
+                                matched_table_element,
+                            )
+                            hint_from_cache = hint is not None
+
+                        if hint is None:
+                            logger.info("Extracting table structure for pmid: %s, table_id: %s", pmid, table_id)
+                            # Extract table structure from LLM
+                            hint = extract_table_structure(
+                                matched_table_element,
+                                caption=matched_caption,
+                                client=llm_client,
+                            )
+                            hint_from_cache = False
+
+                        if hint is not None:
+                            if hint_from_cache:
+                                n_llm_structure_cache_hits += 1
+                            else:
+                                n_llm_structure += 1
+                            parsed = parse_table_element(
+                                matched_table_element,
+                                table_id=matched_table_id,
+                                table_label=matched_table_label,
+                                caption=matched_caption,
+                                structure_hint=hint,
+                            )
+                            result = reconcile(parsed, expected)
+                            if (
+                                result["status"]
+                                == ValidationStatus.EXACT_MATCH.value
+                            ):
+                                n_llm_structure_exact += 1
+                                if not hint_from_cache:
+                                    structure_cache_tables[cache_key] = (
+                                        hint_to_cache_entry(hint)
+                                    )
+                                    structure_cache_dirty = True
+                                if cache_key in structure_cache_misses:
+                                    structure_cache_misses.remove(cache_key)
+                                    structure_cache_dirty = True
+                            else:
+                                structure_cache_tables.pop(cache_key, None)
+                                if cache_key not in structure_cache_misses:
+                                    structure_cache_misses.append(cache_key)
+                                structure_cache_dirty = True
+                            result["structure_source"] = parsed.structure_source
+                            debug_structure_hint = hint_to_cache_entry(hint)
+                            debug_structure_source = parsed.structure_source
+                        else:
+                            # Both cache miss and hint extraction from LLM failed
+                            debug_structure_source = "llm_none"
+                            if cache_key not in structure_cache_misses:
+                                structure_cache_misses.append(cache_key)
+                                structure_cache_dirty = True
+
+        except Exception as exc:
+            logger.exception("Parse failed for %s %s", pmid, table_id)
+            result = {
+                "status": ValidationStatus.PARSE_FAILED.value,
+                "parsed": set(),
+                "expected": expected,
+                "missing": sorted(expected),
+                "extra": [],
+                "n_blocks": 0,
+                "mode": None,
+                "error": str(exc),
+            }
+
+        status_counts[result["status"]] += 1
+        if result.get("mode"):
+            mode_counts[result["mode"]] += 1
+
+        inv_row = {
+            "pmid": pmid,
+            "pmcid": pmcid,
+            "table_id": table_id,
+            "table_name": item.get("table_name"),
+            "validation_status": result["status"],
+            "table_mode": result.get("mode"),
+            "n_blocks": result.get("n_blocks", 0),
+            "n_expected": len(expected),
+            "n_parsed": len(result.get("parsed") or []),
+            "n_missing": len(result.get("missing") or []),
+            "n_extra": len(result.get("extra") or []),
+            "comparison_cols": result.get("comparison_cols"),
+            "xyz_groups": result.get("xyz_groups"),
+        }
+        inventory.append(inv_row)
+
+        if result["status"] != ValidationStatus.EXACT_MATCH.value:
+            if not skip_quarantine_rewrite:
+                write_quarantine(
+                    quarantine_dir,
+                    pmid=pmid,
+                    table_id=table_id,
+                    tables_xml=tables_xml,
+                    parsed=parsed,
+                    result=result,
+                    cache_key=debug_cache_key,
+                    structure_source=debug_structure_source,
+                    structure_hint=debug_structure_hint,
+                )
+            quarantine_summary.append(
+                {
+                    **inv_row,
+                    "failure_reason": result["status"],
+                }
+            )
+            # Table-level NeuroQuery fallback for training (still quarantined)
+            if expected:
+                coords = [list(coordinate) for coordinate in sorted(expected)]
+                parsed_records.append(
+                    {
+                        "pmid": pmid,
+                        "pmcid": pmcid,
+                        "table_id": table_id,
+                        "table_name": item.get("table_name")
+                        or (parsed.table_label if parsed else None),
+                        "block_id": "nq_table_fallback",
+                        "table_mode": (parsed.mode.value if parsed else None),
+                        "block_labels": {"outer": None, "inner": None},
+                        "coordinates": coords,
+                        "n_coordinates": len(coords),
+                        "coordinate_space": (
+                            parsed.coordinate_space if parsed else "unknown"
+                        ),
+                        "caption": parsed.caption if parsed else None,
+                        "validation_status": result["status"],
+                        "granularity": "table",
+                    }
+                )
+            continue
+
+        clear_quarantine_entry(
+            quarantine_dir, pmid=pmid, table_id=table_id
+        )
+        assert parsed is not None
+        for block in parsed.blocks:
+            parsed_records.append(
+                {
+                    "pmid": pmid,
+                    "pmcid": pmcid,
+                    "table_id": table_id,
+                    "table_name": item.get("table_name") or parsed.table_label,
+                    "block_id": block.block_id,
+                    "table_mode": parsed.mode.value,
+                    "block_labels": block.labels.model_dump(),
+                    "coordinates": [list(coordinate) for coordinate in block.coordinates],
+                    "n_coordinates": len(block.coordinates),
+                    "coordinate_space": parsed.coordinate_space,
+                    "caption": parsed.caption,
+                    "validation_status": ValidationStatus.EXACT_MATCH.value,
+                    "granularity": "contrast",
+                }
+            )
+
+    inventory_path = repo / "data/processed/table_inventory.jsonl"
+    write_jsonl(inventory, inventory_path)
+    write_jsonl(
+        quarantine_summary, repo / "data/processed/quarantine_summary.jsonl"
+    )
+    write_jsonl(parsed_records, parsed_blocks_path)
+
+    if llm_client is not None and structure_fingerprint and structure_cache_dirty:
+        save_structure_cache(
+            structure_cache_path,
+            fingerprint=structure_fingerprint,
+            model=llm_client.model,
+            tables=structure_cache_tables,
+            misses=structure_cache_misses,
+        )
+        logger.info(
+            "Wrote LLM structure cache → %s (%d entries, %d misses)",
+            structure_cache_path,
+            len(structure_cache_tables),
+            len(structure_cache_misses),
+        )
+
+    snapshot = getattr(args, "snapshot_inventory", None)
+    if snapshot:
+        snapshot = Path(snapshot)
+        if not snapshot.is_absolute():
+            snapshot = repo / snapshot
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(inventory_path, snapshot)
+        logger.info("Snapshot inventory → %s", snapshot)
+
+    compare_baseline = getattr(args, "compare_baseline", None)
+    if compare_baseline:
+        baseline = Path(compare_baseline)
+        if not baseline.is_absolute():
+            baseline = repo / baseline
+        if baseline.exists():
+            diff_out = getattr(args, "parse_diff_out", None) or (
+                repo / "data/processed/parse_diff.json"
+            )
+            diff_out = Path(diff_out)
+            if not diff_out.is_absolute():
+                diff_out = repo / diff_out
+            report = compare_parse_inventories(
+                baseline,
+                inventory_path,
+                baseline_label="before",
+                current_label="after",
+            )
+            write_parse_diff(report, diff_out)
+            logger.info(
+                "Parse diff → %s (regressed=%s improved=%s)",
+                diff_out,
+                report["summary"]["regressed"],
+                report["summary"]["improved"],
+            )
+            print(json.dumps(report["summary"], indent=2))
+        else:
+            logger.warning("compare-baseline not found: %s", baseline)
+
+    n_exact = status_counts.get(ValidationStatus.EXACT_MATCH.value, 0)
+    n_total = sum(status_counts.values()) or 1
+
+    t2 = time.time()
+    logger.info("Parse and validate step completed in %s seconds", t2 - t1)
+    metrics = {
+        "n_tables": n_total,
+        "n_exact_match": n_exact,
+        "n_tables_failed": n_total - n_exact,
+        "reconciliation_rate": round(n_exact / n_total, 4),
+        "status_counts": dict(status_counts),
+        "mode_counts": dict(mode_counts),
+        "n_parsed_blocks": len(parsed_records),
+        "n_llm_structure": n_llm_structure,
+        "n_llm_structure_exact": n_llm_structure_exact,
+        "n_llm_structure_cache_hits": n_llm_structure_cache_hits,
+        "parse_time": f"{t2 - t1:.2f} seconds",
+    }
+    (repo / "data/processed/parse_metrics.json").write_text(
+        json.dumps(metrics, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(metrics, indent=2))
+
+
+def step_text(args: argparse.Namespace) -> None:
+    logger.info("Starting text step")
+    repo = Path(args.repo_root)
+    path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
+    parsed_blocks = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
+    if args.limit:
+        parsed_blocks = parsed_blocks[: args.limit]
+
+    cache_dir = repo / "data/processed/methods_cache"
+    lexicon_path = (
+        repo
+        / "neuroquery_data/data/data-neuroquery_version-1_termcategories.csv"
+    )
+    lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
+    rewriter = get_rewriter(args.rewriter)
+
+    # Prefetch methods once per PMID
+    methods_by_pmid: dict[int, dict] = {}
+    results_by_key: dict[tuple[int, str], str] = {}
+    unique_pmids = {
+        int(block["pmid"]): int(block["pmcid"]) for block in parsed_blocks
+    }
+    tables_by_pmid: dict[int, set[str]] = defaultdict(set)
+    for block in parsed_blocks:
+        tables_by_pmid[int(block["pmid"])].add(str(block["table_id"]))
+
+    for index, (pmid, pmcid) in enumerate(unique_pmids.items()):
+        article_xml, _tables = resolve_article_paths(
+            pmcid, path_index, repo_root=repo
+        )
+        if article_xml is None:
+            methods_by_pmid[pmid] = {
+                "title": "",
+                "abstract": "",
+                "methods_excerpt": "",
+            }
+            for table_id in tables_by_pmid[pmid]:
+                results_by_key[(pmid, table_id)] = ""
+            continue
+        methods_by_pmid[pmid] = cache_methods(article_xml, cache_dir, pmid)
+        # Skip per-table results xref scan by default (slow on large JATS);
+        # captions + methods + block labels are the primary text sources.
+        for table_id in tables_by_pmid[pmid]:
+            results_by_key[(pmid, table_id)] = ""
+        if getattr(args, "include_results", False):
+            for table_id in tables_by_pmid[pmid]:
+                results_by_key[(pmid, table_id)] = extract_results_mentions(
+                    article_xml, table_id
+                )
+        if index and index % 200 == 0:
+            logger.info(
+                "Cached methods for %d / %d PMIDs",
+                index,
+                len(unique_pmids),
+            )
+
+    out_records = []
+    rejected = []
+    for row in parsed_blocks:
+        pmid = int(row["pmid"])
+        pmcid = int(row["pmcid"])
+        methods = methods_by_pmid.get(
+            pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
+        )
+        results_excerpt = results_by_key.get((pmid, str(row["table_id"])), "")
+
+        labels = row.get("block_labels") or {}
+        from src.schemas import BlockLabels
+
+        bundle = BlockTextBundle(
+            pmid=pmid,
+            pmcid=pmcid,
+            table_id=str(row["table_id"]),
+            block_id=str(row["block_id"]),
+            block_labels=BlockLabels(
+                outer=labels.get("outer"), inner=labels.get("inner")
+            ),
+            caption=row.get("caption"),
+            methods_excerpt=methods.get("methods_excerpt", ""),
+            results_excerpt=results_excerpt,
+            title=methods.get("title", ""),
+            abstract_excerpt=(methods.get("abstract") or "")[:400],
+        )
+        structured = rewriter.rewrite(bundle)
+        text = flatten_text(structured)
+        ok, reason = quality_ok(text, lexicon)
+        if not ok and reason == "region_leakage":
+            structured.task_description = (
+                f"fMRI experiment examining the contrast "
+                f"{structured.contrast_description}."
+            )
+            text = flatten_text(structured)
+            ok, reason = quality_ok(text, lexicon)
+
+        record = {
+            **row,
+            "text": text,
+            "text_structured": structured.model_dump(),
+            "text_sources": {
+                "caption": bundle.caption,
+                "methods_excerpt": bundle.methods_excerpt[:500],
+                "results_excerpt": results_excerpt,
+                "title": bundle.title,
+                "abstract_excerpt": bundle.abstract_excerpt,
+            },
+            "granularity": "contrast",
+            "text_quality": reason,
+        }
+        if ok:
+            out_records.append(record)
+        else:
+            rejected.append({**record, "reject_reason": reason})
+
+    write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
+    write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
+    print(
+        json.dumps(
+            {"n_kept": len(out_records), "n_rejected": len(rejected)},
+            indent=2,
+        )
+    )
+
+
+def assign_splits(
+    records: list[dict],
+    *,
+    seed: int = 42,
+    ratios: tuple[float, float, float] = (0.8, 0.1, 0.1),
+) -> list[dict]:
+    """Assign train/val/test splits by PMID (all blocks of a paper stay together).
+
+    Args:
+        records (list[dict]): Experiment-block records to split.
+        seed (int): RNG seed for reproducible shuffling.
+        ratios (tuple[float, float, float]): Train, validation, test fractions.
+
+    Returns:
+        list[dict]: Copies of records with a ``split`` field set.
+    """
+    by_pmid: dict[int, list[dict]] = defaultdict(list)
+    for record in records:
+        by_pmid[int(record["pmid"])].append(record)
+
+    pmids = sorted(by_pmid.keys())
+    rng = random.Random(seed)
+    rng.shuffle(pmids)
+
+    # Stratify lightly by block count buckets
+    pmids.sort(key=lambda pmid: len(by_pmid[pmid]))
+    # re-shuffle within terciles
+    n = len(pmids)
+    chunks = [pmids[: n // 3], pmids[n // 3 : 2 * n // 3], pmids[2 * n // 3 :]]
+    ordered = []
+    for chunk in chunks:
+        rng.shuffle(chunk)
+        ordered.extend(chunk)
+
+    n_train = int(len(ordered) * ratios[0])
+    n_val = int(len(ordered) * ratios[1])
+    split_of = {}
+    for index, pmid in enumerate(ordered):
+        if index < n_train:
+            split_of[pmid] = "train"
+        elif index < n_train + n_val:
+            split_of[pmid] = "val"
+        else:
+            split_of[pmid] = "test"
+
+    out = []
+    for pmid, pmid_records in by_pmid.items():
+        split = split_of.get(pmid, "train")
+        for record in pmid_records:
+            record = dict(record)
+            record["split"] = split
+            out.append(record)
+    return out
+
+
+def step_export(args: argparse.Namespace) -> None:
+    repo = Path(args.repo_root)
+    records = read_jsonl(repo / "data/processed/blocks_with_text.jsonl")
+    if not records:
+        # Allow export from parsed blocks without text during early runs
+        records = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
+        for record in records:
+            record.setdefault("text", "")
+            record.setdefault("text_structured", {})
+            record.setdefault("text_sources", {})
+            record.setdefault("granularity", "contrast")
+
+    records = assign_splits(records, seed=args.seed)
+    # Normalize to ExperimentBlockRecord fields
+    final = []
+    for record in records:
+        final.append(
+            ExperimentBlockRecord(
+                pmid=int(record["pmid"]),
+                pmcid=int(record["pmcid"]),
+                table_id=str(record["table_id"]),
+                table_name=record.get("table_name"),
+                block_id=str(record["block_id"]),
+                table_mode=record["table_mode"],
+                block_labels=record.get("block_labels") or {},
+                n_coordinates=int(
+                    record.get("n_coordinates")
+                    or len(record.get("coordinates") or [])
+                ),
+                coordinates=record.get("coordinates") or [],
+                coordinate_space=record.get("coordinate_space") or "unknown",
+                text=record.get("text") or "",
+                text_structured=record.get("text_structured") or {},
+                text_sources=record.get("text_sources") or {},
+                validation_status=record.get("validation_status")
+                or ValidationStatus.EXACT_MATCH.value,
+                granularity=record.get("granularity") or "contrast",
+                split=record.get("split") or "train",
+            ).model_dump()
+        )
+
+    jsonl_path = repo / "data/processed/experiment_blocks.jsonl"
+    write_jsonl(final, jsonl_path)
+
+    # Derive Parquet from JSONL
+    df = pd.DataFrame(final)
+    for col in ("block_labels", "coordinates", "text_structured", "text_sources"):
+        if col in df.columns:
+            df[col] = df[col].apply(lambda x: json.dumps(x, ensure_ascii=False))
+    parquet_path = repo / "data/processed/experiment_blocks.parquet"
+    df.to_parquet(parquet_path, index=False)
+
+    summary = {
+        "n_blocks": len(final),
+        "n_pmids": df["pmid"].nunique() if len(df) else 0,
+        "splits": df["split"].value_counts().to_dict() if len(df) else {},
+        "jsonl": str(jsonl_path),
+        "parquet": str(parquet_path),
+    }
+    print(json.dumps(summary, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Experiment-block dataset pipeline")
+    p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
+    p.add_argument("--neuroquery-tsv", type=Path, default=DEFAULT_NQ)
+    p.add_argument("--articles-root", type=Path, default=DEFAULT_ARTICLES)
+    p.add_argument(
+        "--step",
+        choices=["inventory", "parse", "text", "export", "all"],
+        required=True,
+    )
+    p.add_argument("--skip-api", action="store_true", help="Do not call NCBI ID API")
+    p.add_argument("--force-refresh-mapping", action="store_true")
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument(
+        "--rewriter",
+        choices=["heuristic", "gemini", "locally", "openai"],
+        default="heuristic",
+        help=(
+            "Text rewrite backend. gemini = Gemini API; locally = LM Studio / "
+            "OpenAI-compatible endpoint; openai is an alias for locally."
+        ),
+    )
+    p.add_argument(
+        "--llm-structure",
+        action="store_true",
+        help=(
+            "If heuristic parse ≠ exact_match, ask an LLM for a layout plan "
+            "and re-parse (coords still come from XML). Skips tables with no "
+            "xyz columns and tables listed in the cache misses list."
+        ),
+    )
+    p.add_argument(
+        "--llm-structure-cache",
+        type=Path,
+        default=None,
+        help=(
+            "JSON cache for successful LLM structure hints and miss ids "
+            "(default: data/processed/llm_structure_cache.json). "
+            "Delete this file after changing llm_structure prompts."
+        ),
+    )
+    p.add_argument(
+        "--llm-provider",
+        choices=["gemini", "locally"],
+        default=None,
+        help=(
+            "Provider for --llm-structure. Defaults to --rewriter when that is "
+            "gemini/locally, otherwise gemini."
+        ),
+    )
+    p.add_argument(
+        "--include-results",
+        action="store_true",
+        help="Include Results paragraphs that xref the table (slower)",
+    )
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--snapshot-inventory",
+        type=Path,
+        default=None,
+        help=(
+            "After parse, copy table_inventory.jsonl to this path "
+            "(e.g. data/processed/baselines/table_inventory_before.jsonl)"
+        ),
+    )
+    p.add_argument(
+        "--compare-baseline",
+        type=Path,
+        default=None,
+        help=(
+            "After parse, diff current inventory against this baseline "
+            "and write parse_diff.json"
+        ),
+    )
+    p.add_argument(
+        "--parse-diff-out",
+        type=Path,
+        default=None,
+        help="Output path for --compare-baseline (default: data/processed/parse_diff.json)",
+    )
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    if args.step in {"inventory", "all"}:
+        step_inventory(args)
+    if args.step in {"parse", "all"}:
+        step_parse_validate(args)
+    if args.step in {"text", "all"}:
+        step_text(args)
+    if args.step in {"export", "all"}:
+        step_export(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -17,13 +17,22 @@ def round_coord(coord: tuple[float, float, float]) -> tuple[float, float, float]
 def as_coord_set(
     coords: list[tuple[float, float, float]] | set[tuple[float, float, float]],
 ) -> set[tuple[float, float, float]]:
-    return {round_coord(c) for c in coords}
+    return {round_coord(coordinate) for coordinate in coords}
 
 
 def reconcile(
     parsed: ParsedTable | None,
     expected: set[tuple[float, float, float]],
 ) -> dict[str, Any]:
+    """Compare parsed peak coordinates against NeuroQuery expected peaks.
+
+    Args:
+        parsed (ParsedTable | None): Parsed table, or None if missing from XML.
+        expected (set[tuple[float, float, float]]): Ground-truth coordinate set.
+
+    Returns:
+        dict[str, Any]: Status plus parsed/expected/missing/extra peak sets.
+    """
     expected = as_coord_set(expected)
     if parsed is None:
         return {
@@ -59,10 +68,23 @@ def reconcile(
         "extra": sorted(extra),
         "n_blocks": len(parsed.blocks),
         "mode": parsed.mode.value,
-        "xyz_cols": parsed.xyz_cols,
         "xyz_groups": parsed.xyz_groups,
-        "comparison_col": parsed.comparison_col,
+        "comparison_cols": parsed.comparison_cols,
     }
+
+
+def quarantine_path(quarantine_dir: Path, pmid: int, table_id: str) -> Path:
+    safe_tid = table_id.replace("/", "_")
+    return quarantine_dir / f"{pmid}_{safe_tid}"
+
+
+def clear_quarantine_entry(
+    quarantine_dir: Path, *, pmid: int, table_id: str
+) -> None:
+    """Remove a table's quarantine folder (e.g. after it becomes exact_match)."""
+    out = quarantine_path(quarantine_dir, pmid, table_id)
+    if out.exists():
+        shutil.rmtree(out)
 
 
 def write_quarantine(
@@ -73,34 +95,50 @@ def write_quarantine(
     tables_xml: Path | None,
     parsed: ParsedTable | None,
     result: dict[str, Any],
+    cache_key: str | None = None,
+    structure_source: str | None = None,
+    structure_hint: dict[str, Any] | None = None,
 ) -> Path:
-    safe_tid = table_id.replace("/", "_")
-    out = quarantine_dir / f"{pmid}_{safe_tid}"
+    """Write parse_debug.json, diff.json, and status.txt for a failed table.
+
+    ``structure_hint`` is the serialized LLM overlay used for this parse
+    (or None if the heuristic parse was kept / the LLM returned nothing).
+    """
+    out = quarantine_path(quarantine_dir, pmid, table_id)
+    if out.exists():
+        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
     if tables_xml and tables_xml.exists():
         shutil.copy2(tables_xml, out / "tables.xml")
 
+    if structure_source is None:
+        structure_source = (
+            parsed.structure_source if parsed is not None else "heuristic"
+        )
+
     parse_debug = {
         "pmid": pmid,
         "table_id": table_id,
         "mode": result.get("mode"),
-        "xyz_cols": result.get("xyz_cols"),
         "xyz_groups": result.get("xyz_groups"),
-        "comparison_col": result.get("comparison_col"),
+        "comparison_cols": result.get("comparison_cols"),
         "n_blocks": result.get("n_blocks"),
         "blocks": [],
         "row_trace": [],
+        "cache_key": cache_key,
+        "structure_source": structure_source,
+        "structure_hint": structure_hint,
     }
     if parsed is not None:
         parse_debug["blocks"] = [
             {
-                "block_id": b.block_id,
-                "labels": b.labels.model_dump(),
-                "n_coordinates": len(b.coordinates),
-                "coordinates": [list(c) for c in b.coordinates],
+                "block_id": block.block_id,
+                "labels": block.labels.model_dump(),
+                "n_coordinates": len(block.coordinates),
+                "coordinates": [list(coordinate) for coordinate in block.coordinates],
             }
-            for b in parsed.blocks
+            for block in parsed.blocks
         ]
         parse_debug["row_trace"] = parsed.row_trace
 
@@ -111,8 +149,8 @@ def write_quarantine(
         json.dumps(
             {
                 "status": result["status"],
-                "missing": [list(c) for c in result["missing"]],
-                "extra": [list(c) for c in result["extra"]],
+                "missing": [list(coordinate) for coordinate in result["missing"]],
+                "extra": [list(coordinate) for coordinate in result["extra"]],
                 "n_expected": len(result["expected"]),
                 "n_parsed": len(result["parsed"]),
             },

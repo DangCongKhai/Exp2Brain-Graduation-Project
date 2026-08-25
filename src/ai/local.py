@@ -1,0 +1,118 @@
+"""OpenAI-compatible JSON client (LM Studio, local vLLM, etc.)."""
+
+from __future__ import annotations
+
+from typing import Any, Type
+
+from pydantic import BaseModel
+
+from src.ai.base import (
+    DEFAULT_TEMPERATURE,
+    call_with_rate_limit_retry,
+    coerce_to_response_format,
+    env_first,
+    is_rate_limit_error,
+    load_ai_env,
+    parse_json_object,
+)
+
+DEFAULT_BASE_URL = "http://localhost:1234/v1"
+DEFAULT_MODEL = "local-model"
+
+
+class LocalJSONClient:
+    """Call a local OpenAI-compatible endpoint and parse JSON."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ) -> None:
+        try:
+            from openai import OpenAI
+        except ImportError as exc:
+            raise ImportError(
+                "Install openai to use a local endpoint (pip install openai)."
+            ) from exc
+
+        load_ai_env()
+        self.base_url = (
+            base_url
+            or env_first("OPENAI_BASE_URL", "LOCAL_BASE_URL")
+            or DEFAULT_BASE_URL
+        )
+        self.api_key = (
+            api_key
+            or env_first("OPENAI_API_KEY", "LOCAL_API_KEY")
+            or "lm-studio"
+        )
+        self.model = (
+            model
+            or env_first("LOCAL_MODEL", "OPENAI_MODEL")
+            or DEFAULT_MODEL
+        )
+        self._client = OpenAI(base_url=self.base_url, api_key=self.api_key)
+
+    def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = DEFAULT_TEMPERATURE,
+        response_format: Type[BaseModel] | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+        }
+
+        format_candidates: list[dict[str, Any] | None] = []
+        if response_format is not None:
+            format_candidates.append(
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": response_format.__name__,
+                        "schema": response_format.model_json_schema(),
+                    },
+                }
+            )
+        format_candidates.append({"type": "json_object"})
+        format_candidates.append(None)
+
+        response = None
+        last_error: Exception | None = None
+        for openai_response_format in format_candidates:
+            try:
+                call_kwargs = dict(kwargs)
+                if openai_response_format is not None:
+                    call_kwargs["response_format"] = openai_response_format
+
+                def _request(
+                    request_kwargs: dict[str, Any] = call_kwargs,
+                ) -> Any:
+                    return self._client.chat.completions.create(**request_kwargs)
+
+                response = call_with_rate_limit_retry(_request)
+                break
+            except Exception as exc:
+                # Exhausted rate-limit retries → fail closed; other errors try
+                # the next response_format fallback.
+                if is_rate_limit_error(exc):
+                    raise
+                last_error = exc
+                continue
+        if response is None:
+            raise RuntimeError(
+                f"Local JSON client failed after format fallbacks: {last_error}"
+            )
+
+        content = response.choices[0].message.content
+        data = parse_json_object(content)
+        return coerce_to_response_format(data, response_format)
