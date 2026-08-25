@@ -129,14 +129,6 @@ def parse_table_element(
     n_cols = infer_n_cols(table_element, headers)
     structure_source = "heuristic"
 
-    print("Headers:", headers)
-    print("Mode:", mode)
-    print("Contrast cols:", contrast_cols)
-    print("XYZ groups:", xyz_groups)
-    print("N cols:", n_cols)
-    print("Structure source:", structure_source)
-    print("Structure hint:", structure_hint)
-    
 
     if structure_hint is not None:
         structure_source = structure_hint.source or "llm"

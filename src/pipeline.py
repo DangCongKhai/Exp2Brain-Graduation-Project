@@ -214,6 +214,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                         cached_entry = structure_cache_tables.get(cache_key)
                         
                         if cached_entry is not None:
+                            # Build hint from cached entry
                             hint = sanitize_structure_hint(
                                 hint_from_cache_entry(cached_entry),
                                 matched_table_element,
@@ -222,6 +223,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
                         if hint is None:
                             logger.info("Extracting table structure for pmid: %s, table_id: %s", pmid, table_id)
+                            # Extract table structure from LLM
                             hint = extract_table_structure(
                                 matched_table_element,
                                 caption=matched_caption,
@@ -263,7 +265,8 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             result["structure_source"] = parsed.structure_source
                             debug_structure_hint = hint_to_cache_entry(hint)
                             debug_structure_source = parsed.structure_source
-                        elif not hint_from_cache:
+                        else:
+                            # Both cache miss and hint extraction from LLM failed
                             debug_structure_source = "llm_none"
                             if cache_key not in structure_cache_misses:
                                 structure_cache_misses.append(cache_key)

@@ -31,7 +31,7 @@ def test_compare_parse_inventories(tmp_path: Path):
                 "n_parsed": 5,
                 "n_missing": 0,
                 "n_extra": 0,
-                "comparison_col": 0,
+                "comparison_cols": [0],
                 "xyz_groups": [[1, 2, 3]],
             },
             {
@@ -45,7 +45,7 @@ def test_compare_parse_inventories(tmp_path: Path):
                 "n_parsed": 1,
                 "n_missing": 2,
                 "n_extra": 0,
-                "comparison_col": None,
+                "comparison_cols": [],
                 "xyz_groups": [[0, 1, 2]],
             },
             {
@@ -59,7 +59,7 @@ def test_compare_parse_inventories(tmp_path: Path):
                 "n_parsed": 8,
                 "n_missing": 0,
                 "n_extra": 0,
-                "comparison_col": None,
+                "comparison_cols": [],
                 "xyz_groups": [[2, 3, 4]],
             },
         ],
@@ -78,7 +78,7 @@ def test_compare_parse_inventories(tmp_path: Path):
                 "n_parsed": 4,
                 "n_missing": 1,
                 "n_extra": 0,
-                "comparison_col": None,
+                "comparison_cols": [],
                 "xyz_groups": [[1, 2, 3]],
             },
             {
@@ -92,7 +92,7 @@ def test_compare_parse_inventories(tmp_path: Path):
                 "n_parsed": 3,
                 "n_missing": 0,
                 "n_extra": 0,
-                "comparison_col": None,
+                "comparison_cols": [],
                 "xyz_groups": [[0, 1, 2]],
             },
             {
@@ -106,7 +106,7 @@ def test_compare_parse_inventories(tmp_path: Path):
                 "n_parsed": 8,
                 "n_missing": 0,
                 "n_extra": 0,
-                "comparison_col": None,
+                "comparison_cols": [],
                 "xyz_groups": [[2, 3, 4]],
             },
         ],
@@ -117,7 +117,7 @@ def test_compare_parse_inventories(tmp_path: Path):
     assert report["summary"]["improved"] == 1
     assert report["summary"]["mode_changed_still_exact"] == 1
     assert report["regressed"][0]["pmid"] == 1
-    assert report["regressed"][0]["likely_cause"] == "comparison_col_lost"
+    assert report["regressed"][0]["likely_cause"] == "comparison_cols_lost"
     assert report["improved"][0]["pmid"] == 2
     assert report["mode_changed_still_exact"][0]["pmid"] == 3
 

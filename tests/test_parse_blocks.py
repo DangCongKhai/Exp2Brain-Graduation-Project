@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from src.ids import resolve_tables_xml
-from src.schemas import TableMode
-from src.tables.parse_blocks import parse_table_by_id
+from lxml import etree
+
+from src.schemas import ComparisonLabelHint, TableMode, TableStructureHint
+from src.tables.parse_blocks import parse_table_by_id, parse_table_element
 from src.tables.validate import as_coord_set, reconcile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -143,7 +145,7 @@ def test_rowspan_contrast_28577338():
     parsed = _parse(28577338, "Tab2")
     assert parsed is not None
     assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
-    assert parsed.comparison_col == 0
+    assert parsed.comparison_cols == [0]
     by_inner = {b.labels.inner: b for b in parsed.blocks}
     assert "CONV > WPHF" in by_inner
     assert "WPHF > CONV" in by_inner
@@ -185,7 +187,7 @@ def test_abbreviation_banners_18682729():
     parsed = _parse(18682729, "pone-0002868-t001")
     assert parsed is not None
     assert parsed.mode == TableMode.CONTRAST_SPANS_COL
-    assert parsed.comparison_col is None
+    assert parsed.comparison_cols == []
     outers = {b.labels.outer for b in parsed.blocks}
     assert any(o and "Won>Lost" == o for o in outers)
     assert any(o and "SF-W>AF-W" in o and "Smiling" in o for o in outers)
@@ -209,3 +211,165 @@ def test_left_pad_talairach_17764976():
         assert abs(z) < 100  # T-values as z were ~3–5 with shifted x/y
     result = reconcile(parsed, _nq_index()[(17764976, "tbl3")])
     assert result["status"] == "exact_match"
+
+
+_NETWORK_CONTRAST_TABLE = """
+<table>
+  <thead>
+    <tr>
+      <th>Anatomical region</th><th>L/R/Bi</th><th>cluster</th>
+      <th>z-Score</th><th>p-Value</th><th>MNI (x,y,z)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td colspan="6">(A) ANTERIOR DEFAULT MODE NETWORK (aDMN)</td></tr>
+    <tr><td colspan="6">(a) SR &gt; HC</td></tr>
+    <tr><td colspan="6">—</td></tr>
+    <tr><td colspan="6">(b) SR &lt; HC</td></tr>
+    <tr><td>Anterior cingulate cortex</td><td>R</td><td>12</td><td>5.71</td>
+      <td>&lt;0.001</td><td>9, 42, -3</td></tr>
+    <tr><td colspan="6">(B) INFERIOR-POSTERIOR DEFAULT MODE NETWORK (ipDMN)</td></tr>
+    <tr><td colspan="6">(b) SR &lt; HC</td></tr>
+    <tr><td>Precuneus</td><td>R</td><td>20</td><td>4.20</td>
+      <td>&lt;0.001</td><td>6, -54, 30</td></tr>
+  </tbody>
+</table>
+"""
+
+
+def test_network_banners_are_not_two_level_and_same_contrast_merges():
+    """Network chrome is ignored; repeated SR < HC peaks share one leaf."""
+    table = etree.fromstring(_NETWORK_CONTRAST_TABLE)
+    parsed = parse_table_element(table, table_id="T4")
+    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert len(parsed.blocks) == 1
+    block = parsed.blocks[0]
+    assert block.labels.outer == "SR < HC"
+    assert block.labels.inner is None
+    assert (9.0, 42.0, -3.0) in block.coordinates
+    assert (6.0, -54.0, 30.0) in block.coordinates
+
+
+def test_network_only_table_is_single_contrast():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Anatomical region</th><th>L/R/Bi</th><th>MNI (x,y,z)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="3">(A) ANTERIOR DEFAULT MODE NETWORK (aDMN)</td></tr>
+            <tr><td>Medial prefrontal cortex</td><td>Bi</td><td>-6, 45, 0</td></tr>
+            <tr><td colspan="3">(B) SALIENCE NETWORK (SN)</td></tr>
+            <tr><td>Insula lobe</td><td>R</td><td>36, 18, 0</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T3")
+    assert parsed.mode == TableMode.SINGLE_CONTRAST
+    assert len(parsed.blocks) == 1
+    assert parsed.blocks[0].block_id == "default"
+    assert len(parsed.blocks[0].coordinates) == 2
+
+
+def test_embedded_contrast_prefix_carries_forward():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Brain regions</th><th>L/R</th><th>BA</th>
+              <th>x</th><th>y</th><th>z</th><th>T</th><th>voxel</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="8">PARTICIPANT 1</td></tr>
+            <tr>
+              <td>1-back Pre &gt; Post Middle temporal gyrus</td>
+              <td>R</td><td>37</td><td>66</td><td>-52</td><td>-4</td>
+              <td>3.78</td><td>162</td>
+            </tr>
+            <tr>
+              <td>Inferior parietal lobe</td>
+              <td>L</td><td>40</td><td>-40</td><td>-50</td><td>48</td>
+              <td>4.10</td><td>96</td>
+            </tr>
+            <tr>
+              <td>Post &gt; Pre Inferior frontal gyrus</td>
+              <td>L</td><td>45</td><td>-48</td><td>20</td><td>8</td>
+              <td>5.00</td><td>80</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(
+        table,
+        table_id="T2",
+        structure_hint=TableStructureHint(
+            mode=TableMode.CONTRAST_SPANS_ROW,
+            comparison_cols=[0],
+            has_comparison_cols=True,
+            xyz_groups=[(3, 4, 5)],
+            comparison_labels=[
+                ComparisonLabelHint(row=1, label="1-back Pre > Post"),
+                ComparisonLabelHint(row=3, label="Post > Pre"),
+            ],
+            source="llm",
+        ),
+    )
+    assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert set(by_inner) == {"1-back Pre > Post", "Post > Pre"}
+    assert (66.0, -52.0, -4.0) in by_inner["1-back Pre > Post"].coordinates
+    assert (-40.0, -50.0, 48.0) in by_inner["1-back Pre > Post"].coordinates
+    assert (-48.0, 20.0, 8.0) in by_inner["Post > Pre"].coordinates
+    assert all(block.labels.outer is None for block in parsed.blocks)
+
+
+def test_two_comparison_cols_are_joined_into_one_label():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Task</th><th>Contrast</th><th>Region</th>
+              <th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td rowspan="2">1-back</td><td rowspan="2">Pre &gt; Post</td>
+              <td>Middle temporal gyrus</td><td>66</td><td>-52</td><td>-4</td>
+            </tr>
+            <tr>
+              <td>Inferior parietal lobe</td><td>-40</td><td>-50</td><td>48</td>
+            </tr>
+            <tr>
+              <td>2-back</td><td>Pre &gt; Post</td>
+              <td>Inferior frontal gyrus</td><td>-48</td><td>20</td><td>8</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(
+        table,
+        table_id="T2cols",
+        structure_hint=TableStructureHint(
+            mode=TableMode.CONTRAST_SPANS_ROW,
+            comparison_cols=[0, 1],
+            has_comparison_cols=True,
+            xyz_groups=[(3, 4, 5)],
+            source="llm",
+        ),
+    )
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert set(by_inner) == {"1-back Pre > Post", "2-back Pre > Post"}
+    assert (66.0, -52.0, -4.0) in by_inner["1-back Pre > Post"].coordinates
+    assert (-40.0, -50.0, 48.0) in by_inner["1-back Pre > Post"].coordinates
+    assert (-48.0, 20.0, 8.0) in by_inner["2-back Pre > Post"].coordinates
+
