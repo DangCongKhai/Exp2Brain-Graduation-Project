@@ -19,3 +19,9 @@ sandbox.ipynb
 # Pipeline outputs
 data/
 nilearn_cache/
+
+# Ignore .env file
+.env    
+
+# Ignore local files
+.cursor/*
