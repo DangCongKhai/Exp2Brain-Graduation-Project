@@ -120,11 +120,25 @@ class BlockTextBundle(BaseModel):
     abstract_excerpt: str = ""
 
 
+class PaperTextBundle(BaseModel):
+    """One paper's methods plus the cleaned blocks to write text for."""
+
+    pmid: int
+    pmcid: int
+    title: str = ""
+    abstract_excerpt: str = ""
+    methods_excerpt: str = ""
+    results_excerpt: str = ""
+    blocks: list[BlockTextBundle] = Field(default_factory=list)
+
+
 class TextStructured(BaseModel):
-    task_description: str
-    contrast_description: str
+    task: str = ""
+    subjects: str = ""
+    stimuli: str = ""
+    experimental_contrast: str = ""
+    group_comparison: str = ""
     modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
-    population: str = ""
 
 
 class ExperimentBlockRecord(BaseModel):
