@@ -15,6 +15,7 @@ from src.schemas import (
     TableSectionRole,
     TableStructureHint,
 )
+from src.tables.chrome import BannerKind, classify_banner_label, resolve_leaf_label
 from src.tables.classify import (
     cell_text,
     classify_table,
@@ -43,7 +44,9 @@ from src.tables.coords import (
 
 def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
     if mode == TableMode.TWO_LEVEL:
-        return slugify(f"{outer or 'section'}__{inner or 'contrast'}")
+        if outer and inner:
+            return slugify(f"{outer}__{inner}")
+        return slugify(outer or inner)
     if mode == TableMode.HEADERS_CONTRAST:
         if outer and inner:
             return slugify(f"{outer}__{inner}")
@@ -215,21 +218,30 @@ def parse_table_element(
             )
         )
 
-        
         current_coords = []
         current_key = None
 
     def set_key(key: tuple[str | None, str | None]) -> None:
         nonlocal current_key
-        if key[0] is None and key[1] is None and mode != TableMode.SINGLE_CONTRAST:
-            return
-        if mode == TableMode.CONTRAST_SPANS_ROW and key[1] is None:
-            return
-        if mode == TableMode.CONTRAST_SPANS_COL and key[0] is None:
-            return
-        if mode == TableMode.TWO_LEVEL and (key[0] is None or key[1] is None):
-            return
-        if mode == TableMode.HEADERS_CONTRAST and key[0] is None and key[1] is None:
+        outer, inner = key
+        if mode == TableMode.SINGLE_CONTRAST:
+            key = (None, None)
+        elif mode == TableMode.CONTRAST_SPANS_COL:
+            key = (outer, None) if outer else (None, None)
+        elif mode == TableMode.CONTRAST_SPANS_ROW:
+            if inner is None:
+                return
+            key = (outer, inner)
+        elif mode == TableMode.TWO_LEVEL:
+            if outer is None and inner is None:
+                key = (None, None)
+            else:
+                key = (outer, inner)
+        elif mode == TableMode.HEADERS_CONTRAST:
+            if outer is None and inner is None:
+                return
+            key = (outer, inner)
+        else:
             return
 
         if current_key is None:
@@ -259,17 +271,34 @@ def parse_table_element(
             last_was_section = True
             return
 
+        kind = classify_banner_label(label)
+        if kind == BannerKind.LETTERED:
+            resolved = resolve_leaf_label(label, caption)
+            if resolved is None:
+                last_was_section = False
+                return
+            flush()
+            outer_label = resolved
+            inner_label = None
+            last_was_section = True
+            return
+
+        resolved = resolve_leaf_label(label, caption)
+        if resolved is None:
+            last_was_section = False
+            return
+
         flush()
         if nested_banner_mode:
             if last_was_section:
-                inner_label = label
-            elif outer_label is not None and looks_like_inner_section(label):
-                inner_label = label
+                inner_label = resolved
+            elif outer_label is not None and looks_like_inner_section(resolved):
+                inner_label = resolved
             else:
-                outer_label = label
+                outer_label = resolved
                 inner_label = None
         else:
-            outer_label = label
+            outer_label = resolved
             inner_label = None
         last_was_section = True
 
@@ -332,8 +361,20 @@ def parse_table_element(
                 )
                 continue
             if hinted.role == TableSectionRole.INNER:
+                resolved = resolve_leaf_label(label, caption)
+                if resolved is None:
+                    last_was_section = False
+                    row_trace.append(
+                        {
+                            "row": row_index,
+                            "type": "section",
+                            "outer": outer_label,
+                            "inner": inner_label,
+                        }
+                    )
+                    continue
                 flush()
-                inner_label = label
+                inner_label = resolved
                 last_was_section = True
                 row_trace.append(
                     {
@@ -398,6 +439,8 @@ def parse_table_element(
                 contrast_label = None
             elif contrast_cols:
                 contrast_label = _join_comparison_cells(cells, contrast_cols) or None
+            if contrast_label:
+                contrast_label = resolve_leaf_label(contrast_label, caption)
             if contrast_label and contrast_label != inner_label:
                 flush()
                 inner_label = contrast_label
