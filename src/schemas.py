@@ -114,21 +114,16 @@ class BlockTextBundle(BaseModel):
     block_id: str
     block_labels: BlockLabels
     caption: str | None = None
-    methods_excerpt: str = ""
-    results_excerpt: str = ""
-    title: str = ""
-    abstract_excerpt: str = ""
 
 
 class PaperTextBundle(BaseModel):
-    """One paper's methods plus the cleaned blocks to write text for."""
+    """Shared paper context plus the blocks to write text for."""
 
     pmid: int
     pmcid: int
     title: str = ""
     abstract_excerpt: str = ""
     methods_excerpt: str = ""
-    results_excerpt: str = ""
     blocks: list[BlockTextBundle] = Field(default_factory=list)
 
 

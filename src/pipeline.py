@@ -22,7 +22,13 @@ from src.inventory import (
     read_jsonl,
     write_jsonl,
 )
-from src.schemas import BlockTextBundle, ExperimentBlockRecord, ValidationStatus
+from src.schemas import (
+    BlockLabels,
+    BlockTextBundle,
+    ExperimentBlockRecord,
+    PaperTextBundle,
+    ValidationStatus,
+)
 from src.tables.llm_structure import (
     extract_table_structure,
     hint_from_cache_entry,
@@ -45,8 +51,14 @@ from src.tables.validate import (
     write_quarantine,
 )
 from src.text.extract_methods import cache_methods, extract_results_mentions
-from src.text.llm_rewrite import flatten_text, get_rewriter, load_anatomy_lexicon, quality_ok
-
+from src.text.llm_rewrite import (
+    block_text_key,
+    flatten_text,
+    get_rewriter,
+    has_region_leakage,
+    load_anatomy_lexicon,
+    quality_ok,
+)
 logger = logging.getLogger(__name__)
 
 
@@ -457,8 +469,36 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     print(json.dumps(metrics, indent=2))
 
 
+def _salvage_region_leakage(structured, lexicon: set[str]):
+    """Drop leaking fields; keep a contrast line only when it is clean.
+
+    Args:
+        structured: Current structured text that failed the leakage check.
+        lexicon (set[str]): Anatomy terms used by ``has_region_leakage``.
+
+    Returns:
+        The same object, with leaking slots cleared or replaced.
+    """
+    contrast = structured.experimental_contrast or structured.group_comparison
+    if contrast and not has_region_leakage(contrast, lexicon):
+        structured.task = f"fMRI experiment examining the contrast {contrast}."
+        structured.stimuli = ""
+        structured.subjects = (
+            structured.subjects
+            if structured.subjects and not has_region_leakage(structured.subjects, lexicon)
+            else ""
+        )
+        return structured
+    structured.task = "fMRI experiment."
+    structured.stimuli = ""
+    structured.experimental_contrast = ""
+    structured.group_comparison = ""
+    structured.subjects = ""
+    return structured
+
+
 def step_text(args: argparse.Namespace) -> None:
-    logger.info("Starting text step")
+    logger.info("Starting constructing text for experiment blocks")
     repo = Path(args.repo_root)
     path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
     parsed_blocks = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
@@ -480,8 +520,11 @@ def step_text(args: argparse.Namespace) -> None:
         int(block["pmid"]): int(block["pmcid"]) for block in parsed_blocks
     }
     tables_by_pmid: dict[int, set[str]] = defaultdict(set)
+    rows_by_pmid: dict[int, list[dict]] = defaultdict(list)
     for block in parsed_blocks:
-        tables_by_pmid[int(block["pmid"])].add(str(block["table_id"]))
+        pmid = int(block["pmid"])
+        tables_by_pmid[pmid].add(str(block["table_id"]))
+        rows_by_pmid[pmid].append(block)
 
     for index, (pmid, pmcid) in enumerate(unique_pmids.items()):
         article_xml, _tables = resolve_article_paths(
@@ -513,54 +556,70 @@ def step_text(args: argparse.Namespace) -> None:
                 len(unique_pmids),
             )
 
+    structured_by_key: dict[tuple[int, str, str], object] = {}
+    for pmid, rows in rows_by_pmid.items():
+        methods = methods_by_pmid.get(
+            pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
+        )
+        pmcid = int(rows[0]["pmcid"])
+        paper_blocks = []
+        for row in rows:
+            labels = row.get("block_labels") or {}
+            paper_blocks.append(
+                BlockTextBundle(
+                    pmid=pmid,
+                    pmcid=pmcid,
+                    table_id=str(row["table_id"]),
+                    block_id=str(row["block_id"]),
+                    block_labels=BlockLabels(
+                        outer=labels.get("outer"), inner=labels.get("inner")
+                    ),
+                    caption=row.get("caption"),
+                )
+            )
+        paper = PaperTextBundle(
+            pmid=pmid,
+            pmcid=pmcid,
+            title=methods.get("title", ""),
+            abstract_excerpt=(methods.get("abstract") or "")[:400],
+            methods_excerpt=methods.get("methods_excerpt", ""),
+            blocks=paper_blocks,
+        )
+        rewritten = rewriter.rewrite_paper(paper)
+        for row in rows:
+            key = block_text_key(str(row["table_id"]), str(row["block_id"]))
+            structured_by_key[(pmid, str(row["table_id"]), str(row["block_id"]))] = (
+                rewritten[key]
+            )
+
     out_records = []
     rejected = []
     for row in parsed_blocks:
         pmid = int(row["pmid"])
-        pmcid = int(row["pmcid"])
+        structured = structured_by_key[
+            (pmid, str(row["table_id"]), str(row["block_id"]))
+        ]
+        text = flatten_text(structured)
+        ok, reason = quality_ok(text, lexicon)
+        if not ok and reason == "region_leakage":
+            structured = _salvage_region_leakage(structured, lexicon)
+            text = flatten_text(structured)
+            ok, reason = quality_ok(text, lexicon)
+
         methods = methods_by_pmid.get(
             pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
         )
         results_excerpt = results_by_key.get((pmid, str(row["table_id"])), "")
-
-        labels = row.get("block_labels") or {}
-        from src.schemas import BlockLabels
-
-        bundle = BlockTextBundle(
-            pmid=pmid,
-            pmcid=pmcid,
-            table_id=str(row["table_id"]),
-            block_id=str(row["block_id"]),
-            block_labels=BlockLabels(
-                outer=labels.get("outer"), inner=labels.get("inner")
-            ),
-            caption=row.get("caption"),
-            methods_excerpt=methods.get("methods_excerpt", ""),
-            results_excerpt=results_excerpt,
-            title=methods.get("title", ""),
-            abstract_excerpt=(methods.get("abstract") or "")[:400],
-        )
-        structured = rewriter.rewrite(bundle)
-        text = flatten_text(structured)
-        ok, reason = quality_ok(text, lexicon)
-        if not ok and reason == "region_leakage":
-            structured.task_description = (
-                f"fMRI experiment examining the contrast "
-                f"{structured.contrast_description}."
-            )
-            text = flatten_text(structured)
-            ok, reason = quality_ok(text, lexicon)
-
         record = {
             **row,
             "text": text,
             "text_structured": structured.model_dump(),
             "text_sources": {
-                "caption": bundle.caption,
-                "methods_excerpt": bundle.methods_excerpt[:500],
+                "caption": row.get("caption"),
+                "methods_excerpt": (methods.get("methods_excerpt") or "")[:500],
                 "results_excerpt": results_excerpt,
-                "title": bundle.title,
-                "abstract_excerpt": bundle.abstract_excerpt,
+                "title": methods.get("title", ""),
+                "abstract_excerpt": (methods.get("abstract") or "")[:400],
             },
             "granularity": "contrast",
             "text_quality": reason,

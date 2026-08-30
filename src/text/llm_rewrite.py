@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Protocol
 
 from src.ai.base import JSONClient
-from src.schemas import BlockTextBundle, TextStructured
+from src.schemas import BlockTextBundle, PaperTextBundle, TextStructured
+from src.tables.chrome import is_chrome_label
 from src.tables.coords import normalize_text
 
 _COORD_TRIPLET = re.compile(
@@ -17,22 +18,30 @@ _COORD_TRIPLET = re.compile(
 
 _REWRITE_SYSTEM = (
     "You rewrite neuroimaging paper context into task-level text. "
-    "Return JSON only with keys task_description, contrast_description, "
-    "modalities, and population. No markdown fences or commentary."
+    "Return JSON only. No markdown fences or commentary."
 )
 
 _REWRITE_INSTRUCTIONS = (
-    "Write a concise task/contrast description for an fMRI study. "
+    "Write structured text for an fMRI study. "
     "Do NOT mention brain regions, coordinates, BA, clusters, voxels, "
     "t-values, or p-values. Do not invent stimuli. Expand abbreviations "
     "using methods context. "
-    "modalities must be a list of strings (usually [\"fMRI\"]). "
-    "population is a short string (or empty if unknown)."
+    "task, subjects, and stimuli are shared across the paper. "
+    "experimental_contrast is the task/condition comparison for that block. "
+    "group_comparison is a patient/control or similar grouping if present, "
+    "else empty. Leave a field empty rather than guessing. "
+    "modalities must be a list of strings (usually [\"fMRI\"])."
 )
 
 
 class TextRewriter(Protocol):
     def rewrite(self, bundle: BlockTextBundle) -> TextStructured: ...
+
+    def rewrite_paper(self, paper: PaperTextBundle) -> dict[str, TextStructured]: ...
+
+
+def block_text_key(table_id: str, block_id: str) -> str:
+    return f"{table_id}::{block_id}"
 
 
 def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
@@ -126,42 +135,59 @@ def quality_ok(text: str, lexicon: set[str]) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _contrast_from_bundle(bundle: BlockTextBundle) -> str:
+    labels = bundle.block_labels
+    parts: list[str] = []
+    if labels.outer and not is_chrome_label(labels.outer):
+        parts.append(normalize_text(labels.outer))
+    if labels.inner and not is_chrome_label(labels.inner):
+        parts.append(normalize_text(labels.inner))
+    if parts:
+        return " / ".join(parts)
+    return normalize_text(bundle.caption or "")
+
+
+def _structured_from_mapping(
+    data: dict,
+    *,
+    fallback: TextStructured | None = None,
+) -> TextStructured:
+    fallback = fallback or TextStructured()
+    return TextStructured(
+        task=str(data.get("task") or fallback.task),
+        subjects=str(data.get("subjects") or fallback.subjects),
+        stimuli=str(data.get("stimuli") or fallback.stimuli),
+        experimental_contrast=str(
+            data.get("experimental_contrast") or fallback.experimental_contrast
+        ),
+        group_comparison=str(
+            data.get("group_comparison") or fallback.group_comparison
+        ),
+        modalities=list(data.get("modalities") or fallback.modalities or ["fMRI"]),
+    )
+
+
 class HeuristicRewriter:
     """Deterministic rewriter used when no LLM API is configured."""
 
     def rewrite(self, bundle: BlockTextBundle) -> TextStructured:
-        labels = bundle.block_labels
-        parts = []
-        if labels.outer:
-            parts.append(normalize_text(labels.outer))
-        if labels.inner:
-            parts.append(normalize_text(labels.inner))
-        contrast = " / ".join(parts) if parts else "main experimental contrast"
-
-        methods = normalize_text(bundle.methods_excerpt)
-        methods_short = methods[:500]
-        caption = normalize_text(bundle.caption or "")[:300]
-
-        task_bits = []
-        if bundle.title:
-            task_bits.append(bundle.title.strip())
-        if caption:
-            task_bits.append(caption)
-        if methods_short:
-            task_bits.append(methods_short)
-        task_description = " ".join(task_bits)
-        task_description = re.sub(r"\s+", " ", task_description).strip()
-        if not task_description:
-            task_description = (
-                f"fMRI experiment examining the contrast {contrast}."
-            )
-
         return TextStructured(
-            task_description=task_description[:800],
-            contrast_description=contrast,
+            task="",
+            subjects="",
+            stimuli="",
+            experimental_contrast=_contrast_from_bundle(bundle),
+            group_comparison="",
             modalities=["fMRI"],
-            population="",
         )
+
+    def rewrite_paper(self, paper: PaperTextBundle) -> dict[str, TextStructured]:
+        task = normalize_text(paper.title)
+        out: dict[str, TextStructured] = {}
+        for block in paper.blocks:
+            structured = self.rewrite(block)
+            structured.task = task
+            out[block_text_key(block.table_id, block.block_id)] = structured
+        return out
 
 
 class LLMRewriter:
@@ -175,49 +201,107 @@ class LLMRewriter:
         from src.ai import get_json_client
 
         self.client = client or get_json_client(provider)
+        self._heuristic = HeuristicRewriter()
 
     def rewrite(
         self,
         bundle: BlockTextBundle,
         temperature: float = 1.0,
     ) -> TextStructured:
-        """Rewrite block context into structured task/contrast JSON.
+        """Rewrite one block with empty paper context. Prefer ``rewrite_paper``."""
+        paper = PaperTextBundle(
+            pmid=bundle.pmid,
+            pmcid=bundle.pmcid,
+            blocks=[bundle],
+        )
+        return self.rewrite_paper(paper, temperature=temperature)[
+            block_text_key(bundle.table_id, bundle.block_id)
+        ]
+
+    def rewrite_paper(
+        self,
+        paper: PaperTextBundle,
+        temperature: float = 1.0,
+    ) -> dict[str, TextStructured]:
+        """Rewrite all blocks in one paper with shared task/subjects/stimuli.
 
         Args:
-            bundle (BlockTextBundle): Caption, labels, and paper excerpts.
+            paper (PaperTextBundle): Shared paper text plus block labels/captions.
             temperature (float): Sampling temperature for the LLM call.
 
         Returns:
-            TextStructured: Parsed fields; missing keys become empty defaults
-            when the model returns partial JSON (soft fallback).
+            dict[str, TextStructured]: Values keyed by ``table_id::block_id``.
         """
+        heuristic_by_key = self._heuristic.rewrite_paper(paper)
+        inventory = []
+        for block in paper.blocks:
+            inventory.append(
+                {
+                    "table_id": block.table_id,
+                    "block_id": block.block_id,
+                    "block_labels": block.block_labels.model_dump(),
+                    "caption": block.caption,
+                }
+            )
         payload = {
-            "caption": bundle.caption,
-            "block_labels": bundle.block_labels.model_dump(),
-            "methods_excerpt": bundle.methods_excerpt[:4000],
-            "results_excerpt": bundle.results_excerpt[:500],
-            "title": bundle.title,
-            "abstract_excerpt": bundle.abstract_excerpt[:500],
+            "title": paper.title,
+            "abstract_excerpt": paper.abstract_excerpt[:500],
+            "methods_excerpt": paper.methods_excerpt[:4000],
+            "blocks": inventory,
             "instructions": _REWRITE_INSTRUCTIONS,
         }
         data = self.client.generate_json(
             system_prompt=_REWRITE_SYSTEM,
             user_prompt=json.dumps(payload),
             temperature=temperature,
-            response_format=TextStructured,
         )
-        return TextStructured(
-            task_description=str(data.get("task_description", "")),
-            contrast_description=str(data.get("contrast_description", "")),
-            modalities=list(data.get("modalities") or ["fMRI"]),
-            population=str(data.get("population", "")),
-        )
+        shared = {
+            "task": data.get("task", ""),
+            "subjects": data.get("subjects", ""),
+            "stimuli": data.get("stimuli", ""),
+            "modalities": data.get("modalities") or ["fMRI"],
+        }
+        assigned: dict[str, TextStructured] = {}
+        for item in data.get("blocks") or []:
+            if not isinstance(item, dict):
+                continue
+            table_id = str(item.get("table_id") or "")
+            block_id = str(item.get("block_id") or "")
+            if not table_id or not block_id:
+                continue
+            key = block_text_key(table_id, block_id)
+            assigned[key] = _structured_from_mapping(
+                {**shared, **item},
+                fallback=heuristic_by_key.get(key),
+            )
+
+        out: dict[str, TextStructured] = {}
+        for block in paper.blocks:
+            key = block_text_key(block.table_id, block.block_id)
+            structured = assigned.get(key) or heuristic_by_key[key]
+            if not structured.task:
+                structured.task = str(shared["task"] or heuristic_by_key[key].task)
+            if not structured.subjects:
+                structured.subjects = str(shared["subjects"] or "")
+            if not structured.stimuli:
+                structured.stimuli = str(shared["stimuli"] or "")
+            out[key] = structured
+        return out
 
 
 def flatten_text(structured: TextStructured) -> str:
-    return (
-        f"{structured.task_description} Contrast: {structured.contrast_description}."
-    ).strip()
+    lines: list[str] = []
+    if structured.task:
+        lines.append(f"Task: {structured.task}")
+    if structured.subjects:
+        lines.append(f"Subjects: {structured.subjects}")
+    if structured.stimuli:
+        lines.append(f"Stimuli: {structured.stimuli}")
+    if structured.experimental_contrast:
+        lines.append(f"Experimental contrast: {structured.experimental_contrast}")
+    if structured.group_comparison:
+        lines.append(f"Group comparison: {structured.group_comparison}")
+    return "\n".join(lines).strip()
 
 
 def get_rewriter(provider: str = "heuristic") -> TextRewriter:
