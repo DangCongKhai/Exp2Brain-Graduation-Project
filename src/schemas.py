@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class TableMode(str, Enum):
@@ -137,6 +137,18 @@ class EffectType(str, Enum):
     OTHER = "other"
 
 
+def join_rewrite_text(value: Any) -> str:
+    """Flatten LLM text slots that sometimes arrive as lists."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        parts = [join_rewrite_text(item) for item in value]
+        return ", ".join(part for part in parts if part)
+    return str(value).strip()
+
+
 class TextStructured(BaseModel):
     task: str = ""
     subjects: str = ""
@@ -145,6 +157,59 @@ class TextStructured(BaseModel):
     effect_type: EffectType = EffectType.OTHER
     group_comparison: str = ""
     modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
+
+
+class RewriteBlockLLMResponse(BaseModel):
+    """Per-block fields in the paper-level rewrite JSON."""
+
+    table_id: str = ""
+    block_id: str = ""
+    experimental_effect: str = ""
+    effect_type: EffectType = EffectType.OTHER
+    group_comparison: str = ""
+
+    @field_validator(
+        "experimental_effect", "group_comparison", "table_id", "block_id",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return join_rewrite_text(value)
+
+    @field_validator("effect_type", mode="before")
+    @classmethod
+    def _coerce_effect_type(cls, value: Any) -> EffectType:
+        if isinstance(value, EffectType):
+            return value
+        raw = str(value or "").strip().lower()
+        try:
+            return EffectType(raw) if raw else EffectType.OTHER
+        except ValueError:
+            return EffectType.OTHER
+
+
+class PaperRewriteLLMResponse(BaseModel):
+    """JSON shape requested from the rewrite LLM (shared fields plus blocks)."""
+
+    task: str = ""
+    subjects: str = ""
+    stimuli: str = ""
+    modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
+    blocks: list[RewriteBlockLLMResponse] = Field(default_factory=list)
+
+    @field_validator("task", "subjects", "stimuli", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return join_rewrite_text(value)
+
+    @field_validator("modalities", mode="before")
+    @classmethod
+    def _coerce_modalities(cls, value: Any) -> list[str]:
+        if value is None or value == "":
+            return ["fMRI"]
+        if isinstance(value, str):
+            return [value]
+        return [str(item) for item in value if str(item).strip()] or ["fMRI"]
 
 
 class ExperimentBlockRecord(BaseModel):
