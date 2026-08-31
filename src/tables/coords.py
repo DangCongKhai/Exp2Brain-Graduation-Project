@@ -402,7 +402,7 @@ def split_header_leaf_label(stem: str) -> tuple[str | None, str | None]:
     return None, text
 
 
-def header_group_looks_like_contrast(stem: str) -> bool:
+def header_group_looks_like_label(stem: str) -> bool:
     t = normalize_text(stem)
     if not t:
         return False

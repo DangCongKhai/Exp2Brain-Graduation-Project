@@ -44,8 +44,8 @@ _HEMISPHERE = re.compile(
     r"(?i)^\(?\s*(left|right|l|r)\s+hemispheres?\s*\)?$"
 )
 _SIGN_TAIL = re.compile(
-    r"(?i)^(positive|negative)\s+"
-    r"(correlations?|activations?|deactivations?|effects?|responses?)$"
+    r"(?i)\b(positive|negative)\s+"
+    r"(correlations?|activations?|deactivations?|effects?|responses?)\b"
 )
 _LETTERED = re.compile(r"(?i)^\(?\s*[a-h]\s*\)?\.?$")
 _CLUSTER = re.compile(r"(?i)^clusters?\s*\d+$")
@@ -53,7 +53,6 @@ _LETTER_ID = re.compile(r"(?i)([a-h])")
 _IGNORED_LEAF_KINDS = {
     BannerKind.ANATOMY,
     BannerKind.HEMISPHERE,
-    BannerKind.SIGN_TAIL,
     BannerKind.CLUSTER,
     BannerKind.EMPTY,
 }
@@ -82,14 +81,14 @@ def classify_banner_label(text: str | None) -> BannerKind:
         return BannerKind.LETTERED
     if _HEMISPHERE.match(label):
         return BannerKind.HEMISPHERE
-    if _SIGN_TAIL.match(label):
-        return BannerKind.SIGN_TAIL
     if _CLUSTER.match(label):
         return BannerKind.CLUSTER
 
     without_stats = _strip_stats_clauses(label)
     if _CONTRAST_OPERATOR.search(without_stats):
         return BannerKind.CONTRAST
+    if _SIGN_TAIL.search(label):
+        return BannerKind.SIGN_TAIL
     if _REGION_ABBREV.match(label) or _ANATOMY.search(label):
         return BannerKind.ANATOMY
     return BannerKind.OTHER
@@ -127,7 +126,6 @@ def is_chrome_label(text: str | None) -> bool:
     return classify_banner_label(text) in {
         BannerKind.ANATOMY,
         BannerKind.HEMISPHERE,
-        BannerKind.SIGN_TAIL,
         BannerKind.LETTERED,
         BannerKind.CLUSTER,
         BannerKind.EMPTY,
