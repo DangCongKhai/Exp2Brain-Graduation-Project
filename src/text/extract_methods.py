@@ -14,6 +14,16 @@ _PARADIGM_TITLE = re.compile(
     r"fmri|image\s+acquisition|data\s+analysis|participants|subjects)\b"
 )
 _DISCUSSION_TITLE = re.compile(r"(?i)\bdiscuss")
+_KEYWORD_DENYLIST = {
+    "fmri",
+    "mri",
+    "humans",
+    "adult",
+    "male",
+    "female",
+    "magnetic resonance imaging",
+}
+_MAGNETIC_RESONANCE = re.compile(r"(?i)magnetic resonance")
 
 
 def _local_tag_name(tag: str) -> str:
@@ -53,6 +63,41 @@ def _child_sections(parent: etree._Element) -> list[etree._Element]:
         for child in parent
         if _local_tag_name(child.tag) == "sec"
     ]
+
+
+def extract_keywords(article_path: Path | str) -> list[str]:
+    """Read unique JATS ``<kwd>`` strings from an article.
+
+    Args:
+        article_path (Path | str): Path to ``article.xml``.
+
+    Returns:
+        list[str]: Normalized keywords in document order, de-duplicated.
+    """
+    tree = etree.parse(str(article_path))
+    seen: set[str] = set()
+    keywords: list[str] = []
+    for element in tree.getroot().iter():
+        if _local_tag_name(element.tag) != "kwd":
+            continue
+        text = " ".join(_element_text(element).split()).strip().lower()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        keywords.append(text)
+    return keywords
+
+
+def kept_keywords(keywords: list[str]) -> list[str]:
+    """Drop method-noise keywords used only for split hold-out."""
+    kept: list[str] = []
+    for keyword in keywords:
+        if keyword in _KEYWORD_DENYLIST:
+            continue
+        if _MAGNETIC_RESONANCE.search(keyword):
+            continue
+        kept.append(keyword)
+    return kept
 
 
 def extract_title_abstract(article_path: Path | str) -> tuple[str, str]:

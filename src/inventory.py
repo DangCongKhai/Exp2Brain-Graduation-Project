@@ -13,9 +13,11 @@ from src.ids import (
     build_mapping_from_articles,
     build_pmcid_path_index,
     load_or_build_pmid_pmcid,
+    resolve_article_paths,
     save_pmcid_paths,
 )
 from src.tables.validate import round_coord
+from src.text.extract_methods import extract_keywords, kept_keywords
 import logging
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,7 @@ def build_inventory(
     paths_path: Path | None = None,
     coords_out: Path | None = None,
     work_queue_out: Path | None = None,
+    keywords_out: Path | None = None,
     force_refresh_mapping: bool = False,
     skip_api: bool = False,
 ) -> dict:
@@ -91,6 +94,9 @@ def build_inventory(
     )
     work_queue_out = work_queue_out or (
         repo_root / "data/processed/work_queue.jsonl"
+    )
+    keywords_out = keywords_out or (
+        repo_root / "data/processed/paper_keywords.jsonl"
     )
     logger.info("Loading NeuroQuery coordinates...")
     coords_df = load_neuroquery_coords(neuroquery_tsv)
@@ -168,14 +174,66 @@ def build_inventory(
         )
 
     write_jsonl(records, work_queue_out)
+    keyword_rows = _collect_paper_keywords(
+        records, path_index=path_index, repo_root=repo_root
+    )
+    write_jsonl(keyword_rows, keywords_out)
     n_ready = sum(1 for record in records if record["status"] == "ready")
     return {
         "n_coord_rows": len(coords_df),
         "n_tables": len(records),
         "n_ready": n_ready,
         "n_downloaded_pmcids": len(downloaded_pmcids),
+        "n_papers_with_keywords": sum(
+            1 for row in keyword_rows if row.get("keywords")
+        ),
         "coords_out": str(coords_out),
         "work_queue_out": str(work_queue_out),
+        "keywords_out": str(keywords_out),
         "paths_out": str(paths_path),
         "mapping_out": str(mapping_path),
     }
+
+
+def load_paper_keywords(path: Path | str) -> dict[int, dict]:
+    """Map PMID to a paper_keywords.jsonl row."""
+    by_pmid: dict[int, dict] = {}
+    for row in read_jsonl(Path(path)):
+        by_pmid[int(row["pmid"])] = row
+    return by_pmid
+
+
+def _collect_paper_keywords(
+    records: list[dict],
+    *,
+    path_index: dict[str, dict[str, str]],
+    repo_root: Path,
+) -> list[dict]:
+    seen: set[int] = set()
+    rows: list[dict] = []
+    for record in records:
+        pmid = int(record["pmid"])
+        if pmid in seen:
+            continue
+        seen.add(pmid)
+        pmcid = record.get("pmcid")
+        keywords: list[str] = []
+        if pmcid is not None:
+            article_xml, _tables = resolve_article_paths(
+                pmcid, path_index, repo_root=repo_root
+            )
+            if article_xml is not None:
+                try:
+                    keywords = extract_keywords(article_xml)
+                except Exception:
+                    logger.exception("Keyword extract failed for pmid=%s", pmid)
+                    keywords = []
+        rows.append(
+            {
+                "pmid": pmid,
+                "pmcid": pmcid,
+                "keywords": keywords,
+                "kept_keywords": kept_keywords(keywords),
+            }
+        )
+    return rows
