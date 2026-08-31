@@ -174,6 +174,7 @@ def build_inventory(
         )
 
     write_jsonl(records, work_queue_out)
+    logger.info("Collecting paper keywords")
     keyword_rows = _collect_paper_keywords(
         records, path_index=path_index, repo_root=repo_root
     )
