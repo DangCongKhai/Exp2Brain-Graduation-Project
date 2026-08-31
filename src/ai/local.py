@@ -8,16 +8,18 @@ from pydantic import BaseModel
 
 from src.ai.base import (
     DEFAULT_TEMPERATURE,
+    TokenUsage,
     call_with_rate_limit_retry,
     coerce_to_response_format,
     env_first,
     is_rate_limit_error,
     load_ai_env,
     parse_json_object,
+    token_usage_from_openai_response,
 )
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
-DEFAULT_MODEL = "local-model"
+DEFAULT_MODEL = "google/gemma-3-4b"
 
 
 class LocalJSONClient:
@@ -54,6 +56,7 @@ class LocalJSONClient:
             or DEFAULT_MODEL
         )
         self._client = OpenAI(base_url=self.base_url, api_key=self.api_key)
+        self.last_usage = TokenUsage(model=self.model)
 
     def generate_json(
         self,
@@ -114,5 +117,8 @@ class LocalJSONClient:
             )
 
         content = response.choices[0].message.content
+        self.last_usage = token_usage_from_openai_response(
+            response, model=self.model
+        )
         data = parse_json_object(content)
         return coerce_to_response_format(data, response_format)
