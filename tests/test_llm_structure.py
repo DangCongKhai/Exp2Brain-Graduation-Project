@@ -5,6 +5,7 @@ from lxml import etree
 from src.schemas import (
     BlockLabels,
     BlockTextBundle,
+    PaperTextBundle,
     TableMode,
     TableSectionRole,
     TableStructureHint,
@@ -17,7 +18,7 @@ from src.text.llm_rewrite import LLMRewriter, get_rewriter
 def test_hint_from_llm_json_valid():
     hint = hint_from_llm_json(
         {
-            "mode": "contrast_spans_col",
+            "mode": "label_spans_col",
             "comparison_cols": [],
             "xyz_groups": [[3, 4, 5], [6, 7, 8]],
             "section_rows": [
@@ -28,7 +29,7 @@ def test_hint_from_llm_json_valid():
         }
     )
     assert hint is not None
-    assert hint.mode == TableMode.CONTRAST_SPANS_COL
+    assert hint.mode == TableMode.LABEL_SPANS_COL
     assert hint.has_comparison_cols is True
     assert hint.comparison_cols == []
     assert [tuple(group) for group in hint.xyz_groups] == [(3, 4, 5), (6, 7, 8)]
@@ -60,7 +61,7 @@ def test_structure_cache_option_a_roundtrip(tmp_path):
     assert fingerprint != other_fp
 
     hint = TableStructureHint(
-        mode=TableMode.CONTRAST_SPANS_COL,
+        mode=TableMode.LABEL_SPANS_COL,
         comparison_cols=[],
         has_comparison_cols=True,
         xyz_groups=[(4, 5, 6)],
@@ -80,7 +81,7 @@ def test_structure_cache_option_a_roundtrip(tmp_path):
     assert key in loaded.tables
     restored = hint_from_cache_entry(loaded.tables[key])
     assert restored is not None
-    assert restored.mode == TableMode.CONTRAST_SPANS_COL
+    assert restored.mode == TableMode.LABEL_SPANS_COL
     assert restored.has_comparison_cols is True
     assert restored.comparison_cols == []
     assert [tuple(group) for group in restored.xyz_groups] == [(4, 5, 6)]
@@ -97,21 +98,20 @@ def test_coerce_to_response_format_soft_fallback():
 
     valid = coerce_to_response_format(
         {
-            "task_description": "faces vs shapes",
-            "contrast_description": "faces > shapes",
+            "task": "faces vs shapes",
+            "experimental_effect": "faces > shapes",
             "modalities": ["fMRI"],
-            "population": "adults",
+            "subjects": "adults",
         },
         TextStructured,
     )
-    assert valid["task_description"] == "faces vs shapes"
+    assert valid["task"] == "faces vs shapes"
 
     partial = coerce_to_response_format(
-        {"task_description": "only one field"},
+        {"task": "only one field"},
         TextStructured,
     )
-    # Soft fallback: keep raw dict when validation fails
-    assert partial == {"task_description": "only one field"}
+    assert partial["task"] == "only one field"
 
 
 def test_rate_limit_retry_succeeds_after_transient_429(monkeypatch):
@@ -147,7 +147,7 @@ def test_hint_without_comparison_cols_key_does_not_override():
 def test_hint_from_llm_json_parses_comparison_cols_and_labels():
     hint = hint_from_llm_json(
         {
-            "mode": "contrast_spans_row",
+            "mode": "label_spans_row",
             "comparison_cols": [0, 1],
             "xyz_groups": [[4, 5, 6]],
             "comparison_labels": [
@@ -175,36 +175,45 @@ class _FakeGemini:
         response_format=None,
     ):
         return {
-            "task_description": "Participants judged emotional faces versus shapes.",
-            "contrast_description": "faces > shapes",
+            "task": "Participants judged emotional faces versus shapes.",
+            "subjects": "healthy adults",
+            "stimuli": "faces and shapes",
             "modalities": ["fMRI"],
-            "population": "healthy adults",
+            "blocks": [
+                {
+                    "table_id": "t1",
+                    "block_id": "faces_shapes",
+                    "experimental_effect": "faces > shapes",
+                    "group_comparison": "",
+                }
+            ],
         }
 
 
 def test_llm_rewriter_uses_injected_client():
     rewriter = LLMRewriter(client=_FakeGemini())
-    structured = rewriter.rewrite(
-        BlockTextBundle(
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
             pmid=1,
             pmcid=1,
-            table_id="t1",
-            block_id="faces_shapes",
-            block_labels=BlockLabels(outer="faces > shapes"),
-            caption="Peak activations",
-            methods_excerpt="Participants viewed faces and shapes.",
             title="Emotion localizer",
+            methods_excerpt="Participants viewed faces and shapes.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="t1",
+                    block_id="faces_shapes",
+                    block_labels=BlockLabels(outer="faces > shapes"),
+                    caption="Peak activations",
+                )
+            ],
         )
     )
-    assert "faces" in structured.task_description.lower()
-    assert structured.contrast_description == "faces > shapes"
-    assert structured.population == "healthy adults"
-
-
-def test_get_rewriter_heuristic_default():
-    from src.text.llm_rewrite import HeuristicRewriter
-
-    assert isinstance(get_rewriter("heuristic"), HeuristicRewriter)
+    structured = by_key["t1::faces_shapes"]
+    assert "faces" in structured.task.lower()
+    assert structured.experimental_effect == "faces > shapes"
+    assert structured.subjects == "healthy adults"
 
 
 def test_structure_hint_overrides_heuristic_mode():
@@ -220,18 +229,18 @@ def test_structure_hint_overrides_heuristic_mode():
         """
     )
     heuristic = parse_table_element(table, table_id="t1")
-    assert heuristic.mode == TableMode.CONTRAST_SPANS_COL
+    assert heuristic.mode == TableMode.LABEL_SPANS_COL
     hinted = parse_table_element(
         table,
         table_id="t1",
         structure_hint=TableStructureHint(
-            mode=TableMode.SINGLE_CONTRAST,
+            mode=TableMode.SINGLE_MAP,
             has_comparison_cols=True,
             comparison_cols=[],
             source="llm",
         ),
     )
-    assert hinted.mode == TableMode.SINGLE_CONTRAST
+    assert hinted.mode == TableMode.SINGLE_MAP
     assert hinted.structure_source == "llm"
     assert hinted.comparison_cols == []
     assert len(hinted.blocks) == 1
@@ -264,7 +273,7 @@ def test_sanitize_drops_none_and_empty_peak_banners():
     table = etree.fromstring(_PMC5537409_TABLE3)
     raw = hint_from_llm_json(
         {
-            "mode": "contrast_spans_col",
+            "mode": "label_spans_col",
             "comparison_cols": [],
             "xyz_groups": [[2, 3, 4]],
             "section_rows": [
@@ -280,7 +289,7 @@ def test_sanitize_drops_none_and_empty_peak_banners():
     assert raw is not None
     hint = sanitize_structure_hint(raw, table)
     assert hint is not None
-    assert hint.mode == TableMode.CONTRAST_SPANS_COL
+    assert hint.mode == TableMode.LABEL_SPANS_COL
     assert hint.comparison_cols == []
     labels = [s.label for s in hint.section_rows]
     assert labels == [
@@ -322,7 +331,7 @@ def test_sanitize_rejects_region_as_comparison_cols():
     table = etree.fromstring(_PMC5537409_TABLE3)
     raw = hint_from_llm_json(
         {
-            "mode": "contrast_spans_row",
+            "mode": "label_spans_row",
             "comparison_cols": [0],
             "xyz_groups": [[2, 3, 4]],
             "section_rows": [
@@ -424,7 +433,7 @@ def test_sanitize_keeps_valid_two_level():
     ]
 
 
-def test_sanitize_clears_section_rows_for_headers_contrast():
+def test_sanitize_clears_section_rows_for_headers_label():
     table = etree.fromstring(
         """
         <table>
@@ -447,7 +456,7 @@ def test_sanitize_clears_section_rows_for_headers_contrast():
     )
     raw = hint_from_llm_json(
         {
-            "mode": "headers_contrast",
+            "mode": "headers_label",
             "comparison_cols": [],
             "xyz_groups": [[2, 3, 4], [5, 6, 7]],
             "section_rows": [
@@ -457,7 +466,7 @@ def test_sanitize_clears_section_rows_for_headers_contrast():
     )
     hint = sanitize_structure_hint(raw, table)
     assert hint is not None
-    assert hint.mode == TableMode.HEADERS_CONTRAST
+    assert hint.mode == TableMode.HEADERS_LABEL
     assert hint.section_rows == []
     assert hint.comparison_cols == []
 
@@ -479,7 +488,7 @@ def test_sanitize_rejects_laterality_as_comparison_cols():
     )
     raw = hint_from_llm_json(
         {
-            "mode": "contrast_spans_row",
+            "mode": "label_spans_row",
             "comparison_cols": [1],
             "xyz_groups": [[2, 3, 4]],
             "section_rows": [],
@@ -552,7 +561,7 @@ def test_write_quarantine_includes_structure_hint(tmp_path):
 
     hint = hint_from_llm_json(
         {
-            "mode": "contrast_spans_col",
+            "mode": "label_spans_col",
             "comparison_cols": [],
             "xyz_groups": [[4, 5, 6]],
             "section_rows": [
@@ -575,7 +584,7 @@ def test_write_quarantine_includes_structure_hint(tmp_path):
             "extra": [],
             "expected": set(),
             "parsed": set(),
-            "mode": "single_contrast",
+            "mode": "single_map",
             "xyz_groups": [[4, 5, 6]],
             "comparison_cols": [],
             "n_blocks": 1,
@@ -587,7 +596,7 @@ def test_write_quarantine_includes_structure_hint(tmp_path):
     debug = json.loads((out / "parse_debug.json").read_text(encoding="utf-8"))
     assert debug["cache_key"] == "17389911:pone-0000320-t003"
     assert debug["structure_source"] == "llm"
-    assert debug["structure_hint"]["mode"] == "contrast_spans_col"
+    assert debug["structure_hint"]["mode"] == "label_spans_col"
     assert debug["structure_hint"]["xyz_groups"] == [[4, 5, 6]]
     assert debug["structure_hint"]["section_rows"][0]["label"] == "A > B"
     assert debug["structure_hint"]["comparison_labels"][0]["label"] == "Pre > Post"
@@ -610,7 +619,7 @@ def test_write_quarantine_records_missing_structure_hint(tmp_path):
             "extra": [],
             "expected": set(),
             "parsed": set(),
-            "mode": "single_contrast",
+            "mode": "single_map",
             "xyz_groups": [[1, 2, 3]],
             "comparison_cols": [],
             "n_blocks": 0,

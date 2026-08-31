@@ -10,10 +10,10 @@ from src.tables.coords import (
     to_float,
 )
 from src.tables.classify import (
-    extract_cell_contrast_label,
+    extract_cell_map_label,
     looks_like_abbreviation_section,
-    looks_like_contrast_label,
-    looks_like_non_contrast_banner,
+    looks_like_map_label,
+    looks_like_non_map_banner,
     looks_like_inner_section,
 )
 
@@ -111,27 +111,27 @@ def test_inner_section_detection():
     assert not looks_like_inner_section("Autistic traits (ASD group only)")
 
 
-def test_contrast_label_includes_less_than():
-    assert looks_like_contrast_label("SR < HC")
-    assert looks_like_contrast_label("SR > HC")
-    assert not looks_like_contrast_label("ANTERIOR DEFAULT MODE NETWORK (aDMN)")
+def test_map_label_includes_less_than():
+    assert looks_like_map_label("SR < HC")
+    assert looks_like_map_label("SR > HC")
+    assert not looks_like_map_label("ANTERIOR DEFAULT MODE NETWORK (aDMN)")
 
 
 def test_grouping_chrome_networks_participants_lobes():
-    assert looks_like_non_contrast_banner("(A) ANTERIOR DEFAULT MODE NETWORK (aDMN)")
-    assert looks_like_non_contrast_banner("PARTICIPANT 1")
-    assert looks_like_non_contrast_banner("Frontal")
-    assert not looks_like_non_contrast_banner("SR < HC")
-    assert not looks_like_non_contrast_banner("Slow-4 regression PHQ-9")
-    assert not looks_like_non_contrast_banner("Won>Lost")
-    assert not looks_like_non_contrast_banner("(i) Earlier responses")
+    assert looks_like_non_map_banner("(A) ANTERIOR DEFAULT MODE NETWORK (aDMN)")
+    assert looks_like_non_map_banner("PARTICIPANT 1")
+    assert looks_like_non_map_banner("Frontal")
+    assert not looks_like_non_map_banner("SR < HC")
+    assert not looks_like_non_map_banner("Slow-4 regression PHQ-9")
+    assert not looks_like_non_map_banner("Won>Lost")
+    assert not looks_like_non_map_banner("(i) Earlier responses")
 
 
-def test_extract_cell_contrast_label_splits_anatomy_suffix():
+def test_extract_cell_map_label_splits_anatomy_suffix():
     assert (
-        extract_cell_contrast_label("1-back Pre > Post Middle temporal gyrus")
+        extract_cell_map_label("1-back Pre > Post Middle temporal gyrus")
         == "1-back Pre > Post"
     )
-    assert extract_cell_contrast_label("CONV > WPHF") == "CONV > WPHF"
-    assert extract_cell_contrast_label("Inferior parietal lobe") is None
-    assert extract_cell_contrast_label("SR < HC") == "SR < HC"
+    assert extract_cell_map_label("CONV > WPHF") == "CONV > WPHF"
+    assert extract_cell_map_label("Inferior parietal lobe") is None
+    assert extract_cell_map_label("SR < HC") == "SR < HC"
