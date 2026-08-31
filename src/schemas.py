@@ -9,17 +9,17 @@ from pydantic import BaseModel, Field
 
 
 class TableMode(str, Enum):
-    """How contrast/task labels are laid out in the table HTML."""
+    """How map-identity labels are laid out in the table HTML."""
 
-    SINGLE_CONTRAST = "single_contrast"
+    SINGLE_MAP = "single_map"
     # Full-width banner rows (large colspan) — formerly section_rows_only
-    CONTRAST_SPANS_COL = "contrast_spans_col"
+    LABEL_SPANS_COL = "label_spans_col"
     # Label column with rowspan and/or empty-cell carry-forward
-    CONTRAST_SPANS_ROW = "contrast_spans_row"
+    LABEL_SPANS_ROW = "label_spans_row"
     # Outer + inner labels (nested banners, or banner + span column)
     TWO_LEVEL = "two_level"
     # Leaf identity comes from header parents of each xyz column group
-    HEADERS_CONTRAST = "headers_contrast"
+    HEADERS_LABEL = "headers_label"
 
 
 class ValidationStatus(str, Enum):
@@ -127,11 +127,22 @@ class PaperTextBundle(BaseModel):
     blocks: list[BlockTextBundle] = Field(default_factory=list)
 
 
+class EffectType(str, Enum):
+    CONTRAST = "contrast"
+    MAIN_EFFECT = "main_effect"
+    VS_BASELINE = "vs_baseline"
+    INTERACTION = "interaction"
+    PARAMETRIC = "parametric"
+    CONJUNCTION = "conjunction"
+    OTHER = "other"
+
+
 class TextStructured(BaseModel):
     task: str = ""
     subjects: str = ""
     stimuli: str = ""
-    experimental_contrast: str = ""
+    experimental_effect: str = ""
+    effect_type: EffectType = EffectType.OTHER
     group_comparison: str = ""
     modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
 
@@ -151,5 +162,6 @@ class ExperimentBlockRecord(BaseModel):
     text_structured: dict[str, Any] = Field(default_factory=dict)
     text_sources: dict[str, Any] = Field(default_factory=dict)
     validation_status: ValidationStatus = ValidationStatus.EXACT_MATCH
-    granularity: str = "contrast"
+    granularity: str = "effect"
     split: str = "train"
+    keywords: list[str] = Field(default_factory=list)
