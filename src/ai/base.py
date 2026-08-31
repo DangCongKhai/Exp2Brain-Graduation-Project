@@ -14,7 +14,7 @@ from typing import Any, Protocol, Type, TypeVar
 from pydantic import BaseModel, ValidationError
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
-DEFAULT_TEMPERATURE = 1.0
+DEFAULT_TEMPERATURE = 0.0
 
 # Retry when providers throttle (429 / quota). Backoff stays within ~one minute.
 DEFAULT_MAX_RETRIES = 3

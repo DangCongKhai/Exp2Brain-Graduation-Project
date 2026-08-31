@@ -46,50 +46,50 @@ _BAD_COMPARISON_HEADER = re.compile(
     r"l/?r|laterality|side)\b"
 )
 
-_SYSTEM_PROMPT = (
-    "You are an expert in extracting the LAYOUT of an fMRI peak-coordinate table. "
-    "Do not invent x,y,z numbers. Return JSON only."
-)
+_SYSTEM_PROMPT = """\
+You are an expert in extracting the LAYOUT of an fMRI peak-coordinate table.
+Do not invent x,y,z numbers. Return JSON only.
+"""
 
 _INSTRUCTIONS = """\
 Infer table layout from this preview.
 
 Mode (pick exactly one):
-- label_spans_col: map identity is a FULL-WIDTH BANNER row (large colspan). \
-comparison_cols must be []. Peer banners (e.g. "depressed > controls" then \
-"regression PHQ-9") are BOTH outer — this is NOT two_level.
-- label_spans_row: map identity lives in ONE or TWO body columns, carried by rowspan, \
-empty cells, or comparison_labels. Two <td>s that jointly form one label \
-(e.g. task | Pre > Post) are comparison_cols [i, j] and one merged label. \
-Not Region/Hemisphere/L/R/BA.
-- two_level: ONLY when BOTH levels are statistical map labels \
-(e.g. "Controls > ASD" then "Dev > Sta", or "(i)" subsections). \
-Network names, participant ids, and anatomy lobes are NOT outer labels.
-- headers_label: leaf identity comes from header parents of each xyz group. \
-section_rows must be empty. comparison_cols must be [].
-- single_map: whole table is one map; no banners, no identity column. \
-Resting-state network maps with no A>B contrast are single_map.
+- label_spans_col: map identity is a FULL-WIDTH BANNER row (large colspan).
+  comparison_cols must be []. Peer banners (e.g. "depressed > controls" then
+  "regression PHQ-9") are BOTH outer — this is NOT two_level.
+- label_spans_row: map identity lives in ONE or TWO body columns, carried by rowspan,
+  empty cells, or comparison_labels. Two <td>s that jointly form one label
+  (e.g. task | Pre > Post) are comparison_cols [i, j] and one merged label.
+  Not Region/Hemisphere/L/R/BA.
+- two_level: ONLY when BOTH levels are statistical map labels
+  (e.g. "Controls > ASD" then "Dev > Sta", or "(i)" subsections).
+  Network names, participant ids, and anatomy lobes are NOT outer labels.
+- headers_label: leaf identity comes from header parents of each xyz group.
+  section_rows must be empty. comparison_cols must be [].
+- single_map: whole table is one map; no banners, no identity column.
+  Resting-state network maps with no A>B contrast are single_map.
 
-comparison_cols: list of 0-based body columns that jointly form the contrast, \
-or []. Use [0] for a single contrast column. NEVER Region, Hemisphere, L/R, BA, \
+comparison_cols: list of 0-based body columns that jointly form the contrast,
+or []. Use [0] for a single contrast column. NEVER Region, Hemisphere, L/R, BA,
 anatomy, or X/Y/Z. Anatomy rowspan is not a contrast column.
 
-comparison_labels: {row, label} for label_spans_row (and two_level with a \
-contrast column). These are DATA rows that still have xyz — do NOT put them in \
-section_rows. List only rows where the contrast starts or changes; later region-only \
-rows inherit the previous label. Labels must be cleaned contrasts, not anatomy \
-(e.g. "1-back Pre > Post", not "1-back Pre > Post Middle temporal gyrus"). \
+comparison_labels: {row, label} for label_spans_row (and two_level with a
+contrast column). These are DATA rows that still have xyz — do NOT put them in
+section_rows. List only rows where the contrast starts or changes; later region-only
+rows inherit the previous label. Labels must be cleaned contrasts, not anatomy
+(e.g. "1-back Pre > Post", not "1-back Pre > Post Middle temporal gyrus").
 Empty for banner modes.
 
-xyz_groups: list of [x_col, y_col, z_col] (0-based). Prefer MNI/Talairach/coordinates. \
+xyz_groups: list of [x_col, y_col, z_col] (0-based). Prefer MNI/Talairach/coordinates.
 Include every distinct xyz triplet (e.g. both hands). Do not include redundant xyz groups.
 
 section_rows: {row, role, label} for full-width contrast banners that HAVE peak rows under them.
 Required fields by mode:
 - two_level: >=1 outer AND >=1 inner; comparison_cols [] unless a real contrast column exists
 - label_spans_col: >=1 outer, no inner; comparison_cols always []; comparison_labels []
-- label_spans_row: usually empty section_rows; comparison_cols is 1 or 2 real contrast columns; \
-prefer comparison_labels at each contrast change
+- label_spans_row: usually empty section_rows; comparison_cols is 1 or 2 real contrast columns;
+  prefer comparison_labels at each contrast change
 - headers_label: section_rows empty; comparison_cols []; comparison_labels []
 - single_map: section_rows empty; comparison_cols []; comparison_labels []
 - outer: a contrast/condition banner with xyz rows before the next banner
