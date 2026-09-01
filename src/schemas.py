@@ -159,17 +159,55 @@ class TextStructured(BaseModel):
     modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
 
 
-class RewriteBlockLLMResponse(BaseModel):
-    """Per-block fields in the paper-level rewrite JSON."""
+class PaperExperimentLLM(BaseModel):
+    """One paradigm extracted from methods (Call 1)."""
 
-    table_id: str = ""
+    name: str = ""
+    task: str = ""
+    stimuli: str = ""
+
+    @field_validator("name", "task", "stimuli", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return join_rewrite_text(value)
+
+
+class PaperContextLLMResponse(BaseModel):
+    """JSON shape from the paper-level rewrite LLM (no blocks)."""
+
+    subjects: str = ""
+    modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
+    experiments: list[PaperExperimentLLM] = Field(default_factory=list)
+
+    @field_validator("subjects", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return join_rewrite_text(value)
+
+    @field_validator("modalities", mode="before")
+    @classmethod
+    def _coerce_modalities(cls, value: Any) -> list[str]:
+        if value is None or value == "":
+            return ["fMRI"]
+        if isinstance(value, str):
+            return [value]
+        return [str(item) for item in value if str(item).strip()] or ["fMRI"]
+
+
+class TableRewriteBlockLLMResponse(BaseModel):
+    """Per-leaf fields in the table-level rewrite JSON (Call 2)."""
+
     block_id: str = ""
     experimental_effect: str = ""
     effect_type: EffectType = EffectType.OTHER
     group_comparison: str = ""
+    experiment_name: str = ""
 
     @field_validator(
-        "experimental_effect", "group_comparison", "table_id", "block_id",
+        "experimental_effect",
+        "group_comparison",
+        "block_id",
+        "experiment_name",
         mode="before",
     )
     @classmethod
@@ -188,28 +226,16 @@ class RewriteBlockLLMResponse(BaseModel):
             return EffectType.OTHER
 
 
-class PaperRewriteLLMResponse(BaseModel):
-    """JSON shape requested from the rewrite LLM (shared fields plus blocks)."""
+class TableRewriteLLMResponse(BaseModel):
+    """JSON shape from one table-level rewrite LLM call (no task)."""
 
-    task: str = ""
-    subjects: str = ""
-    stimuli: str = ""
-    modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
-    blocks: list[RewriteBlockLLMResponse] = Field(default_factory=list)
+    experiment_name: str = ""
+    blocks: list[TableRewriteBlockLLMResponse] = Field(default_factory=list)
 
-    @field_validator("task", "subjects", "stimuli", mode="before")
+    @field_validator("experiment_name", mode="before")
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return join_rewrite_text(value)
-
-    @field_validator("modalities", mode="before")
-    @classmethod
-    def _coerce_modalities(cls, value: Any) -> list[str]:
-        if value is None or value == "":
-            return ["fMRI"]
-        if isinstance(value, str):
-            return [value]
-        return [str(item) for item in value if str(item).strip()] or ["fMRI"]
 
 
 class ExperimentBlockRecord(BaseModel):

@@ -56,12 +56,14 @@ from src.tables.validate import (
 from src.text.extract_methods import cache_methods, extract_results_mentions
 from src.text.llm_rewrite import (
     block_text_key,
+    cached_rewrite_paper,
     flatten_text,
     get_rewriter,
     has_region_leakage,
     load_anatomy_lexicon,
     quality_ok,
     reject_title_as_task,
+    rewrite_cache_fingerprint,
 )
 logger = logging.getLogger(__name__)
 
@@ -477,30 +479,25 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
 
 def _salvage_region_leakage(structured, lexicon: set[str]):
-    """Drop leaking fields; keep a contrast line only when it is clean.
+    """Clear slots that mention anatomy or coordinates. Do not invent a task.
 
     Args:
         structured: Current structured text that failed the leakage check.
         lexicon (set[str]): Anatomy terms used by ``has_region_leakage``.
 
     Returns:
-        The same object, with leaking slots cleared or replaced.
+        The same object, with leaking slots blanked.
     """
-    effect = structured.experimental_effect or structured.group_comparison
-    if effect and not has_region_leakage(effect, lexicon):
-        structured.task = f"fMRI experiment examining the effect {effect}."
-        structured.stimuli = ""
-        structured.subjects = (
-            structured.subjects
-            if structured.subjects and not has_region_leakage(structured.subjects, lexicon)
-            else ""
-        )
-        return structured
-    structured.task = "fMRI experiment."
-    structured.stimuli = ""
-    structured.experimental_effect = ""
-    structured.group_comparison = ""
-    structured.subjects = ""
+    for field_name in (
+        "task",
+        "subjects",
+        "stimuli",
+        "experimental_effect",
+        "group_comparison",
+    ):
+        value = getattr(structured, field_name)
+        if value and has_region_leakage(value, lexicon):
+            setattr(structured, field_name, "")
     return structured
 
 
@@ -566,8 +563,19 @@ def step_text(args: argparse.Namespace) -> None:
                 len(unique_pmids),
             )
 
+    rewrite_cache_dir = repo / "data/processed/rewrite_cache"
+    rewrite_model = str(
+        getattr(getattr(rewriter, "client", None), "model", "") or ""
+    )
+    rewrite_fingerprint = rewrite_cache_fingerprint(
+        rewriter_kind=args.rewriter,
+        model=rewrite_model,
+    )
+    force_rewrite = bool(getattr(args, "force_rewrite", False))
+    n_rewrite_cache_hits = 0
+
     structured_by_key: dict[tuple[int, str, str], object] = {}
-    for pmid, rows in rows_by_pmid.items():
+    for pmid, rows in tqdm(rows_by_pmid.items(), desc="Rewriting papers"):
         methods = methods_by_pmid.get(
             pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
         )
@@ -595,7 +603,15 @@ def step_text(args: argparse.Namespace) -> None:
             methods_excerpt=methods.get("methods_excerpt", ""),
             blocks=paper_blocks,
         )
-        rewritten = rewriter.rewrite_paper(paper)
+        rewritten, cache_hit = cached_rewrite_paper(
+            rewriter,
+            paper,
+            cache_dir=rewrite_cache_dir,
+            fingerprint=rewrite_fingerprint,
+            force=force_rewrite,
+        )
+        if cache_hit:
+            n_rewrite_cache_hits += 1
         for row in rows:
             key = block_text_key(str(row["table_id"]), str(row["block_id"]))
             structured_by_key[(pmid, str(row["table_id"]), str(row["block_id"]))] = (
@@ -613,12 +629,17 @@ def step_text(args: argparse.Namespace) -> None:
             pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
         )
         text = flatten_text(structured)
-        ok, reason = quality_ok(text, lexicon)
+        require_task = args.rewriter not in {"heuristic"}
+        ok, reason = quality_ok(
+            structured, lexicon, require_task=require_task
+        )
         if not ok and reason == "region_leakage":
             structured = _salvage_region_leakage(structured, lexicon)
             reject_title_as_task(structured, methods.get("title", ""))
             text = flatten_text(structured)
-            ok, reason = quality_ok(text, lexicon)
+            ok, reason = quality_ok(
+                structured, lexicon, require_task=require_task
+            )
 
         results_excerpt = results_by_key.get((pmid, str(row["table_id"])), "")
         record = {
@@ -649,7 +670,14 @@ def step_text(args: argparse.Namespace) -> None:
         "n_task_title_rejected": int(
             getattr(rewriter, "n_task_title_rejected", 0)
         ),
-        "llm_rewrite": rewrite_usage_meter.job("rewrite"),
+        "n_task_retries": int(getattr(rewriter, "n_task_retries", 0)),
+        "n_table_rewrites": int(getattr(rewriter, "n_table_rewrites", 0)),
+        "n_table_name_retries": int(
+            getattr(rewriter, "n_table_name_retries", 0)
+        ),
+        "n_rewrite_cache_hits": n_rewrite_cache_hits,
+        "llm_rewrite_paper": rewrite_usage_meter.job("rewrite_paper"),
+        "llm_rewrite_table": rewrite_usage_meter.job("rewrite_table"),
     }
     (repo / "data/processed/text_metrics.json").write_text(
         json.dumps(text_metrics, indent=2), encoding="utf-8"
@@ -873,6 +901,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--skip-api", action="store_true", help="Do not call NCBI ID API")
     p.add_argument("--force-refresh-mapping", action="store_true")
+    p.add_argument(
+        "--force-rewrite",
+        action="store_true",
+        help=(
+            "Ignore per-PMID rewrite cache and rewrite every paper from scratch."
+        ),
+    )
     p.add_argument("--limit", type=int, default=None)
     p.add_argument(
         "--rewriter",
@@ -975,3 +1010,6 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+

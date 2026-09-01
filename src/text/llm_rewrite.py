@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import Protocol
+
+from pydantic import ValidationError
 
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
     BlockTextBundle,
     EffectType,
-    PaperRewriteLLMResponse,
+    PaperContextLLMResponse,
     PaperTextBundle,
+    TableRewriteLLMResponse,
     TextStructured,
     join_rewrite_text,
 )
 from src.tables.chrome import is_chrome_label
 from src.tables.coords import normalize_text
+
+logger = logging.getLogger(__name__)
 
 _COORD_TRIPLET = re.compile(
     r"[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?"
@@ -28,20 +36,34 @@ You rewrite neuroimaging paper context into task-level text.
 Return JSON only. No markdown fences or commentary.
 """
 
-_REWRITE_INSTRUCTIONS = """\
-Write structured text for an fMRI study.
+_PAPER_INSTRUCTIONS = """\
+Extract the shared experiment context from methods. Return JSON only.
 
 Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
 Do not invent stimuli. Expand abbreviations using methods context.
 
-task:
-- a short paradigm name from methods, not a paper title
-- must not name brain regions
-- never copy article_title into task
+subjects: who was scanned; a plain string, never a JSON array.
+modalities: a list of strings (usually ["fMRI"]).
 
-subjects and stimuli:
-- shared across the paper; use methods only
-- must be plain strings, never JSON arrays
+experiments: a list of paradigms in this paper. Always a list.
+- One paradigm: a single item with name "main".
+- Several paradigms: experiment 1, experiment 2, rest, localizer, as named in methods.
+Each item:
+- name: short id matching how the paper refers to it
+- task: a short paradigm name from methods, not a paper title, must not name brain regions, never copy article_title
+- stimuli: plain string, never a JSON array; empty if unknown
+
+Leave a field empty rather than guessing.
+"""
+
+_TABLE_INSTRUCTIONS = """\
+Rewrite peak-table maps. Return JSON only. Do not write task, subjects, or stimuli.
+
+Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
+
+experiment_name: pick exactly one name from paper_context.experiments.
+If there is only one experiment, use that name.
+Resting-state or localizer tables must pick rest / localizer when those names exist.
 
 experimental_effect is the map being reported:
 - A > B, A vs B
@@ -49,8 +71,10 @@ experimental_effect is the map being reported:
 - vs rest/baseline
 - a correlation, an interaction, or a conjunction
 
-effect_type:
-- Set effect_type yourself from the block labels and caption; do not leave it empty
+If a caption is a prose sentence such as 'Summary of results for the contrast X in Y', extract X only.
+Drop table ids, letters, Z/p/k/FWE.
+
+effect_type: set from the block labels and caption; do not leave it empty
 * `contrast`: Direct comparison between two active conditions. (e.g., A > B, A vs B, A minus B)
 * `vs_baseline`: Active condition compared to a passive state. (e.g., vs rest, baseline, fixation)
 * `main_effect`: Overall impact of a factor, averaging all sub-levels. (e.g., main effect of task)
@@ -59,14 +83,20 @@ effect_type:
 * `conjunction`: Shared voxels active across multiple tests. (e.g., conjunction, intersection, ∩)
 * `other`: Statistical maps that do not fit any category above.
 
-If a caption is a prose sentence such as 'Summary of results for the contrast X in Y', extract X only.
-Drop table ids, letters, Z/p/k/FWE.
-
 group_comparison is who the map is from (patient vs controls) if that is not already fully in subjects; else empty.
 
 Leave a field empty rather than guessing.
+"""
 
-modalities must be a list of strings (usually ["fMRI"]).
+_TASK_RETRY_REMINDER = """\
+task is required. Write a short paradigm name from methods only.
+Never copy article_title into task. Do not leave task empty.
+Each experiments item must have a non-empty task.
+"""
+
+_TABLE_EXPERIMENT_RETRY_REMINDER = """\
+experiment_name is required. Pick exactly one name from paper_context.experiments.
+Do not invent a task string.
 """
 
 
@@ -161,9 +191,27 @@ def has_region_leakage(text: str, lexicon: set[str]) -> bool:
     return False
 
 
-def quality_ok(text: str, lexicon: set[str]) -> tuple[bool, str]:
-    if len(text.strip()) < 20:
-        return False, "too_short"
+def quality_ok(
+    structured: TextStructured,
+    lexicon: set[str],
+    *,
+    require_task: bool = False,
+) -> tuple[bool, str]:
+    """Return whether flattened experiment text is usable.
+
+    Args:
+        structured (TextStructured): Slots that will be flattened for training.
+        lexicon (set[str]): Anatomy terms used for leakage detection.
+        require_task (bool): If True, blank task is rejected (LLM rewrite path).
+
+    Returns:
+        tuple[bool, str]: ``(ok, reason)`` where reason is ``ok`` or a reject code.
+    """
+    if require_task and not structured.task.strip():
+        return False, "missing_task"
+    text = flatten_text(structured)
+    if not text.strip():
+        return False, "empty"
     if len(text.split()) > 512:
         return False, "too_long"
     if has_region_leakage(text, lexicon):
@@ -289,28 +337,50 @@ def _effect_from_bundle(bundle: BlockTextBundle) -> str:
     return clean_contrast_caption(bundle.caption or "")
 
 
-def _structured_from_mapping(
+def _paper_context_from_mapping(
     data: dict,
-    *,
-    fallback: TextStructured | None = None,
-) -> TextStructured:
-    fallback = fallback or TextStructured()
-    effect = join_rewrite_text(
-        data.get("experimental_effect")
-        or data.get("experimental_contrast")
-        or fallback.experimental_effect
-    )
-    return TextStructured(
-        task=join_rewrite_text(data.get("task") or fallback.task),
-        subjects=join_rewrite_text(data.get("subjects") or fallback.subjects),
-        stimuli=join_rewrite_text(data.get("stimuli") or fallback.stimuli),
-        experimental_effect=effect,
-        effect_type=_parse_effect_type(data.get("effect_type"), EffectType.OTHER),
-        group_comparison=join_rewrite_text(
-            data.get("group_comparison") or fallback.group_comparison
-        ),
-        modalities=list(data.get("modalities") or fallback.modalities or ["fMRI"]),
-    )
+) -> tuple[str, list[dict], list[str]]:
+    subjects = join_rewrite_text(data.get("subjects"))
+    modalities = data.get("modalities") or ["fMRI"]
+    if isinstance(modalities, str):
+        modalities = [modalities]
+    else:
+        modalities = [str(item) for item in modalities if str(item).strip()] or [
+            "fMRI"
+        ]
+    experiments: list[dict] = []
+    for item in data.get("experiments") or []:
+        if not isinstance(item, dict):
+            continue
+        experiments.append(
+            {
+                "name": join_rewrite_text(item.get("name")),
+                "task": join_rewrite_text(item.get("task")),
+                "stimuli": join_rewrite_text(item.get("stimuli")),
+            }
+        )
+    return subjects, experiments, list(modalities)
+
+
+def _paper_tasks_missing(experiments: list[dict], title: str) -> bool:
+    if not experiments:
+        return True
+    for experiment in experiments:
+        task = join_rewrite_text(experiment.get("task"))
+        if task and not task_copies_title(task, title):
+            return False
+    return True
+
+
+def _lookup_experiment(experiments: list[dict], name: str) -> dict | None:
+    key = join_rewrite_text(name).lower()
+    if key:
+        for experiment in experiments:
+            if join_rewrite_text(experiment.get("name")).lower() == key:
+                return experiment
+    if len(experiments) == 1:
+        return experiments[0]
+    return None
 
 
 class HeuristicRewriter:
@@ -355,6 +425,9 @@ class LLMRewriter:
         self._heuristic = HeuristicRewriter()
         self.usage_meter: UsageMeter | None = None
         self.n_task_title_rejected = 0
+        self.n_task_retries = 0
+        self.n_table_rewrites = 0
+        self.n_table_name_retries = 0
 
     def rewrite(
         self,
@@ -376,7 +449,7 @@ class LLMRewriter:
         paper: PaperTextBundle,
         temperature: float = 0.0,
     ) -> dict[str, TextStructured]:
-        """Rewrite all blocks in one paper with shared task/subjects/stimuli.
+        """Rewrite all blocks: paper context (Call 1) then one table call each.
 
         Args:
             paper (PaperTextBundle): Shared paper text plus block labels/captions.
@@ -386,65 +459,175 @@ class LLMRewriter:
             dict[str, TextStructured]: Values keyed by ``table_id::block_id``.
         """
         heuristic_by_key = self._heuristic.rewrite_paper(paper)
-        inventory = []
-        for block in paper.blocks:
-            inventory.append(
-                {
-                    "table_id": block.table_id,
-                    "block_id": block.block_id,
-                    "block_labels": block.block_labels.model_dump(),
-                    "caption": block.caption,
-                }
-            )
-        payload = {
+        paper_payload = {
             "article_title": paper.title,
             "abstract_excerpt": paper.abstract_excerpt[:500],
             "methods_excerpt": paper.methods_excerpt[:4000],
-            "blocks": inventory,
-            "instructions": _REWRITE_INSTRUCTIONS,
+            "instructions": _PAPER_INSTRUCTIONS,
         }
+        paper_data = self._generate(
+            paper_payload,
+            temperature=temperature,
+            response_format=PaperContextLLMResponse,
+            job="rewrite_paper",
+        )
+        subjects, experiments, modalities = _paper_context_from_mapping(paper_data)
+        if _paper_tasks_missing(experiments, paper.title):
+            self.n_task_retries += 1
+            retry_payload = {
+                **paper_payload,
+                "instructions": (
+                    _PAPER_INSTRUCTIONS.rstrip()
+                    + "\n\n"
+                    + _TASK_RETRY_REMINDER.strip()
+                    + "\n"
+                ),
+            }
+            paper_data = self._generate(
+                retry_payload,
+                temperature=temperature,
+                response_format=PaperContextLLMResponse,
+                job="rewrite_paper",
+            )
+            subjects, experiments, modalities = _paper_context_from_mapping(
+                paper_data
+            )
+        for experiment in experiments:
+            if task_copies_title(experiment["task"], paper.title):
+                experiment["task"] = ""
+                self.n_task_title_rejected += 1
+
+        paper_context = {
+            "subjects": subjects,
+            "modalities": modalities,
+            "experiments": experiments,
+        }
+        blocks_by_table: dict[str, list[BlockTextBundle]] = defaultdict(list)
+        for block in paper.blocks:
+            blocks_by_table[block.table_id].append(block)
+
+        out: dict[str, TextStructured] = {}
+        for table_id, table_blocks in blocks_by_table.items():
+            table_assigned = self._rewrite_table(
+                paper,
+                table_id,
+                table_blocks,
+                paper_context,
+                heuristic_by_key,
+                temperature=temperature,
+            )
+            out.update(table_assigned)
+        return out
+
+    def _generate(
+        self,
+        payload: dict,
+        *,
+        temperature: float,
+        response_format: type,
+        job: str,
+    ) -> dict:
         data = self.client.generate_json(
             system_prompt=_REWRITE_SYSTEM,
             user_prompt=json.dumps(payload),
             temperature=temperature,
-            response_format=PaperRewriteLLMResponse,
+            response_format=response_format,
         )
         if self.usage_meter is not None:
             self.usage_meter.add(
-                getattr(self.client, "last_usage", None), job="rewrite"
+                getattr(self.client, "last_usage", None), job=job
             )
-        shared = {
-            "task": join_rewrite_text(data.get("task", "")),
-            "subjects": join_rewrite_text(data.get("subjects", "")),
-            "stimuli": join_rewrite_text(data.get("stimuli", "")),
-            "modalities": data.get("modalities") or ["fMRI"],
+        return data if isinstance(data, dict) else {}
+
+    def _rewrite_table(
+        self,
+        paper: PaperTextBundle,
+        table_id: str,
+        table_blocks: list[BlockTextBundle],
+        paper_context: dict,
+        heuristic_by_key: dict[str, TextStructured],
+        *,
+        temperature: float,
+    ) -> dict[str, TextStructured]:
+        caption = next(
+            (block.caption or "" for block in table_blocks if block.caption),
+            table_blocks[0].caption or "" if table_blocks else "",
+        )
+        table_payload = {
+            "table_id": table_id,
+            "caption": caption,
+            "blocks": [
+                {
+                    "block_id": block.block_id,
+                    "block_labels": block.block_labels.model_dump(),
+                }
+                for block in table_blocks
+            ],
+            "paper_context": paper_context,
+            "instructions": _TABLE_INSTRUCTIONS,
         }
-        assigned: dict[str, TextStructured] = {}
-        for item in data.get("blocks") or []:
+        table_data = self._generate(
+            table_payload,
+            temperature=temperature,
+            response_format=TableRewriteLLMResponse,
+            job="rewrite_table",
+        )
+        self.n_table_rewrites += 1
+        experiments = paper_context.get("experiments") or []
+        table_name = join_rewrite_text(table_data.get("experiment_name"))
+        if len(experiments) > 1 and _lookup_experiment(experiments, table_name) is None:
+            self.n_table_name_retries += 1
+            retry_payload = {
+                **table_payload,
+                "instructions": (
+                    _TABLE_INSTRUCTIONS.rstrip()
+                    + "\n\n"
+                    + _TABLE_EXPERIMENT_RETRY_REMINDER.strip()
+                    + "\n"
+                ),
+            }
+            table_data = self._generate(
+                retry_payload,
+                temperature=temperature,
+                response_format=TableRewriteLLMResponse,
+                job="rewrite_table",
+            )
+            self.n_table_rewrites += 1
+            table_name = join_rewrite_text(table_data.get("experiment_name"))
+
+        assigned_items: dict[str, dict] = {}
+        for item in table_data.get("blocks") or []:
             if not isinstance(item, dict):
                 continue
-            table_id = str(item.get("table_id") or "")
             block_id = str(item.get("block_id") or "")
-            if not table_id or not block_id:
+            if not block_id:
                 continue
-            key = block_text_key(table_id, block_id)
-            assigned[key] = _structured_from_mapping(
-                {**shared, **item},
-                fallback=heuristic_by_key.get(key),
-            )
+            assigned_items[block_id] = item
 
         out: dict[str, TextStructured] = {}
-        for block in paper.blocks:
+        subjects = join_rewrite_text(paper_context.get("subjects"))
+        modalities = list(paper_context.get("modalities") or ["fMRI"])
+        for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
-            structured = assigned.get(key) or heuristic_by_key[key]
-            if not structured.task:
-                structured.task = join_rewrite_text(
-                    shared["task"] or heuristic_by_key[key].task
-                )
-            if not structured.subjects:
-                structured.subjects = join_rewrite_text(shared["subjects"] or "")
-            if not structured.stimuli:
-                structured.stimuli = join_rewrite_text(shared["stimuli"] or "")
+            item = assigned_items.get(block.block_id) or {}
+            leaf_name = join_rewrite_text(item.get("experiment_name")) or table_name
+            experiment = _lookup_experiment(experiments, leaf_name)
+            heuristic = heuristic_by_key[key]
+            structured = TextStructured(
+                task=experiment["task"] if experiment else "",
+                subjects=subjects,
+                stimuli=experiment["stimuli"] if experiment else "",
+                experimental_effect=join_rewrite_text(
+                    item.get("experimental_effect") or heuristic.experimental_effect
+                ),
+                effect_type=_parse_effect_type(
+                    item.get("effect_type"), EffectType.OTHER
+                ),
+                group_comparison=join_rewrite_text(
+                    item.get("group_comparison") or heuristic.group_comparison
+                ),
+                modalities=modalities,
+            )
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1
             out[key] = structured
@@ -464,6 +647,153 @@ def flatten_text(structured: TextStructured) -> str:
     if structured.group_comparison:
         lines.append(f"Group comparison: {structured.group_comparison}")
     return "\n".join(lines).strip()
+
+
+def rewrite_cache_fingerprint(*, rewriter_kind: str, model: str = "") -> str:
+    """Hash of rewrite prompts, schema fields, rewriter kind, and model."""
+    schema_fields = ",".join(
+        list(PaperContextLLMResponse.model_fields)
+        + list(TableRewriteLLMResponse.model_fields)
+        + list(TextStructured.model_fields)
+    )
+    payload = "\n".join(
+        [
+            _REWRITE_SYSTEM,
+            _PAPER_INSTRUCTIONS,
+            _TABLE_INSTRUCTIONS,
+            rewriter_kind,
+            model,
+            schema_fields,
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def rewrite_cache_path(cache_dir: Path | str, pmid: int) -> Path:
+    return Path(cache_dir) / f"{int(pmid)}.json"
+
+
+def _paper_rewrite_input_hash(paper: PaperTextBundle) -> str:
+    payload = {
+        "pmid": paper.pmid,
+        "title": paper.title,
+        "abstract_excerpt": paper.abstract_excerpt,
+        "methods_excerpt": paper.methods_excerpt,
+        "blocks": [
+            {
+                "table_id": block.table_id,
+                "block_id": block.block_id,
+                "outer": block.block_labels.outer or "",
+                "inner": block.block_labels.inner or "",
+                "caption": block.caption or "",
+            }
+            for block in paper.blocks
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def load_rewrite_cache(
+    path: Path | str,
+    *,
+    fingerprint: str,
+    input_hash: str,
+) -> dict[str, TextStructured] | None:
+    """Load one paper's rewrite cache, or None if missing/stale/invalid."""
+    cache_path = Path(path)
+    if not cache_path.exists():
+        return None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Could not read rewrite cache %s; ignoring", cache_path)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("fingerprint") != fingerprint:
+        return None
+    if payload.get("input_hash") != input_hash:
+        return None
+    raw_blocks = payload.get("blocks")
+    if not isinstance(raw_blocks, dict) or not raw_blocks:
+        return None
+    out: dict[str, TextStructured] = {}
+    try:
+        for key, value in raw_blocks.items():
+            out[str(key)] = TextStructured.model_validate(value)
+    except ValidationError:
+        logger.warning("Invalid rewrite cache payload %s; ignoring", cache_path)
+        return None
+    return out
+
+
+def save_rewrite_cache(
+    path: Path | str,
+    *,
+    fingerprint: str,
+    input_hash: str,
+    pmid: int,
+    blocks: dict[str, TextStructured],
+) -> Path:
+    """Atomically write one paper's rewritten blocks."""
+    cache_path = Path(path)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "fingerprint": fingerprint,
+        "input_hash": input_hash,
+        "pmid": int(pmid),
+        "blocks": {
+            key: structured.model_dump(mode="json")
+            for key, structured in blocks.items()
+        },
+    }
+    tmp_path = cache_path.with_suffix(".json.tmp")
+    tmp_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    tmp_path.replace(cache_path)
+    return cache_path
+
+
+def cached_rewrite_paper(
+    rewriter: TextRewriter,
+    paper: PaperTextBundle,
+    *,
+    cache_dir: Path | str,
+    fingerprint: str,
+    force: bool = False,
+) -> tuple[dict[str, TextStructured], bool]:
+    """Rewrite one paper, loading from disk unless force or the cache is stale.
+
+    Args:
+        rewriter: Heuristic or LLM rewriter.
+        paper: Paper bundle to rewrite.
+        cache_dir: Directory of per-PMID JSON files.
+        fingerprint: Prompt/schema/model hash from ``rewrite_cache_fingerprint``.
+        force: If True, ignore any existing cache and overwrite it.
+
+    Returns:
+        tuple: (structured by ``table_id::block_id``, cache_hit).
+    """
+    cache_path = rewrite_cache_path(cache_dir, paper.pmid)
+    input_hash = _paper_rewrite_input_hash(paper)
+    if not force:
+        cached = load_rewrite_cache(
+            cache_path, fingerprint=fingerprint, input_hash=input_hash
+        )
+        if cached is not None:
+            return cached, True
+    rewritten = rewriter.rewrite_paper(paper)
+    save_rewrite_cache(
+        cache_path,
+        fingerprint=fingerprint,
+        input_hash=input_hash,
+        pmid=paper.pmid,
+        blocks=rewritten,
+    )
+    return rewritten, False
 
 
 def get_rewriter(provider: str = "heuristic") -> TextRewriter:
