@@ -15,7 +15,7 @@ from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 
-from src.ai.base import UsageMeter
+from src.ai.base import TokenUsage, UsageMeter
 from src.ids import load_pmcid_paths, resolve_article_paths
 from src.inventory import (
     build_inventory,
@@ -56,7 +56,6 @@ from src.tables.validate import (
 from src.text.extract_methods import cache_methods, extract_results_mentions
 from src.text.llm_rewrite import (
     block_text_key,
-    cached_rewrite_paper,
     flatten_text,
     get_rewriter,
     has_region_leakage,
@@ -64,6 +63,7 @@ from src.text.llm_rewrite import (
     quality_ok,
     reject_title_as_task,
     rewrite_cache_fingerprint,
+    rewrite_cached_papers,
 )
 logger = logging.getLogger(__name__)
 
@@ -190,11 +190,13 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 matched_table_id = table_id
                 matched_table_label = None
                 matched_caption = None
+                matched_table_notes = ""
                 for candidate in iter_extracted_tables(tables_xml):
                     candidate_table_element = candidate["table_element"]
                     candidate_table_id = candidate["table_id"]
                     candidate_table_label = candidate["table_label"]
                     candidate_caption = candidate["caption"]
+                    candidate_table_notes = candidate.get("table_notes") or ""
 
                     label = (candidate_table_label or "").lower().replace(".", "")
                     name = (item.get("table_name") or "").lower().replace(".", "")
@@ -203,11 +205,13 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                         matched_table_id = candidate_table_id
                         matched_table_label = candidate_table_label
                         matched_caption = candidate_caption
+                        matched_table_notes = candidate_table_notes
                         parsed = parse_table_element(
                             matched_table_element,
                             table_id=matched_table_id,
                             table_label=matched_table_label,
                             caption=matched_caption,
+                            table_notes=matched_table_notes,
                         )
                         break
 
@@ -261,6 +265,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                 table_id=matched_table_id,
                                 table_label=matched_table_label,
                                 caption=matched_caption,
+                                table_notes=matched_table_notes,
                                 structure_hint=hint,
                             )
                             result = reconcile(parsed, expected)
@@ -364,6 +369,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             parsed.coordinate_space if parsed else "unknown"
                         ),
                         "caption": parsed.caption if parsed else None,
+                        "table_notes": parsed.table_notes if parsed else "",
                         "validation_status": result["status"],
                         "granularity": "table",
                     }
@@ -388,6 +394,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     "n_coordinates": len(block.coordinates),
                     "coordinate_space": parsed.coordinate_space,
                     "caption": parsed.caption,
+                    "table_notes": parsed.table_notes,
                     "validation_status": ValidationStatus.EXACT_MATCH.value,
                     "granularity": "effect",
                 }
@@ -503,6 +510,7 @@ def _salvage_region_leakage(structured, lexicon: set[str]):
 
 def step_text(args: argparse.Namespace) -> None:
     logger.info("Starting constructing text for experiment blocks")
+    t1 = time.time()
     repo = Path(args.repo_root)
     path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
     parsed_blocks = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
@@ -517,8 +525,6 @@ def step_text(args: argparse.Namespace) -> None:
     lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
     rewriter = get_rewriter(args.rewriter)
     rewrite_usage_meter = UsageMeter()
-    if hasattr(rewriter, "usage_meter"):
-        rewriter.usage_meter = rewrite_usage_meter
 
     # Prefetch methods once per PMID
     methods_by_pmid: dict[int, dict] = {}
@@ -572,10 +578,11 @@ def step_text(args: argparse.Namespace) -> None:
         model=rewrite_model,
     )
     force_rewrite = bool(getattr(args, "force_rewrite", False))
-    n_rewrite_cache_hits = 0
+    rewrite_workers = max(1, int(getattr(args, "rewrite_workers", 1) or 1))
 
-    structured_by_key: dict[tuple[int, str, str], object] = {}
-    for pmid, rows in tqdm(rows_by_pmid.items(), desc="Rewriting papers"):
+    papers: list[PaperTextBundle] = []
+    paper_rows: list[tuple[int, list[dict]]] = []
+    for pmid, rows in rows_by_pmid.items():
         methods = methods_by_pmid.get(
             pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
         )
@@ -593,31 +600,70 @@ def step_text(args: argparse.Namespace) -> None:
                         outer=labels.get("outer"), inner=labels.get("inner")
                     ),
                     caption=row.get("caption"),
+                    table_notes=row.get("table_notes") or "",
                 )
             )
-        paper = PaperTextBundle(
-            pmid=pmid,
-            pmcid=pmcid,
-            title=methods.get("title", ""),
-            abstract_excerpt=(methods.get("abstract") or "")[:400],
-            methods_excerpt=methods.get("methods_excerpt", ""),
-            blocks=paper_blocks,
+        papers.append(
+            PaperTextBundle(
+                pmid=pmid,
+                pmcid=pmcid,
+                title=methods.get("title", ""),
+                abstract_excerpt=(methods.get("abstract") or "")[:400],
+                methods_excerpt=methods.get("methods_excerpt", ""),
+                blocks=paper_blocks,
+            )
         )
-        rewritten, cache_hit = cached_rewrite_paper(
-            rewriter,
-            paper,
-            cache_dir=rewrite_cache_dir,
-            fingerprint=rewrite_fingerprint,
-            force=force_rewrite,
-        )
-        if cache_hit:
+        paper_rows.append((pmid, rows))
+
+    rewrite_results = rewrite_cached_papers(
+        papers,
+        rewriter=rewriter,
+        cache_dir=rewrite_cache_dir,
+        fingerprint=rewrite_fingerprint,
+        force=force_rewrite,
+        max_workers=rewrite_workers,
+        show_progress=True,
+    )
+    structured_by_key: dict[tuple[int, str, str], object] = {}
+    n_rewrite_cache_hits = 0
+    n_task_title_rejected = 0
+    n_task_retries = 0
+    n_table_rewrites = 0
+    n_table_name_retries = 0
+    for (pmid, rows), result in zip(paper_rows, rewrite_results):
+        if result.cache_hit:
             n_rewrite_cache_hits += 1
+        n_task_title_rejected += result.n_task_title_rejected
+        n_task_retries += result.n_task_retries
+        n_table_rewrites += result.n_table_rewrites
+        n_table_name_retries += result.n_table_name_retries
+        if result.usage_paper and int(result.usage_paper.get("n_calls") or 0) > 0:
+            rewrite_usage_meter.add(
+                TokenUsage(
+                    **{
+                        key: result.usage_paper[key]
+                        for key in TokenUsage.model_fields
+                        if key in result.usage_paper
+                    }
+                ),
+                job="rewrite_paper",
+            )
+        if result.usage_table and int(result.usage_table.get("n_calls") or 0) > 0:
+            rewrite_usage_meter.add(
+                TokenUsage(
+                    **{
+                        key: result.usage_table[key]
+                        for key in TokenUsage.model_fields
+                        if key in result.usage_table
+                    }
+                ),
+                job="rewrite_table",
+            )
         for row in rows:
             key = block_text_key(str(row["table_id"]), str(row["block_id"]))
             structured_by_key[(pmid, str(row["table_id"]), str(row["block_id"]))] = (
-                rewritten[key]
+                result.blocks[key]
             )
-
     out_records = []
     rejected = []
     for row in parsed_blocks:
@@ -663,21 +709,21 @@ def step_text(args: argparse.Namespace) -> None:
 
     write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
     write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
+    t2 = time.time()
+    logger.info("Text step completed in %s seconds", t2 - t1)
     text_metrics = {
+        "n_workers": rewrite_workers,
         "n_kept": len(out_records),
         "n_rejected": len(rejected),
         "n_papers": len(rows_by_pmid),
-        "n_task_title_rejected": int(
-            getattr(rewriter, "n_task_title_rejected", 0)
-        ),
-        "n_task_retries": int(getattr(rewriter, "n_task_retries", 0)),
-        "n_table_rewrites": int(getattr(rewriter, "n_table_rewrites", 0)),
-        "n_table_name_retries": int(
-            getattr(rewriter, "n_table_name_retries", 0)
-        ),
+        "n_task_title_rejected": n_task_title_rejected,
+        "n_task_retries": n_task_retries,
+        "n_table_rewrites": n_table_rewrites,
+        "n_table_name_retries": n_table_name_retries,
         "n_rewrite_cache_hits": n_rewrite_cache_hits,
         "llm_rewrite_paper": rewrite_usage_meter.job("rewrite_paper"),
         "llm_rewrite_table": rewrite_usage_meter.job("rewrite_table"),
+        "text_step_time": f"{t2 - t1:.2f} seconds",
     }
     (repo / "data/processed/text_metrics.json").write_text(
         json.dumps(text_metrics, indent=2), encoding="utf-8"
@@ -906,6 +952,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Ignore per-PMID rewrite cache and rewrite every paper from scratch."
+        ),
+    )
+    p.add_argument(
+        "--rewrite-workers",
+        type=int,
+        default=1,
+        help=(
+            "Max papers to rewrite in flight. Call 2 stays sequential per paper. "
+            "Use 2 with a local LM Studio slot count of 2–4."
         ),
     )
     p.add_argument("--limit", type=int, default=None)

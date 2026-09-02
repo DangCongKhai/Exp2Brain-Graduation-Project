@@ -41,6 +41,8 @@ from src.tables.coords import (
     xyz_group_stem,
 )
 
+_TABLE_NOTES_MAX_CHARS = 800
+
 
 def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
     if mode == TableMode.TWO_LEVEL:
@@ -112,6 +114,7 @@ def parse_table_element(
     table_id: str,
     table_label: str | None = None,
     caption: str | None = None,
+    table_notes: str = "",
     structure_hint: TableStructureHint | None = None,
 ) -> ParsedTable:
     """Parse one HTML/XML table into leaf experiment blocks with coordinates.
@@ -121,6 +124,7 @@ def parse_table_element(
         table_id (str): Stable table identifier from extracted-tables XML.
         table_label (str | None): Optional human-readable table label.
         caption (str | None): Optional caption text.
+        table_notes (str): Optional ``table-wrap-foot`` legend/abbreviations.
         structure_hint (TableStructureHint | None): Optional LLM/heuristic overlay.
 
     Returns:
@@ -168,6 +172,7 @@ def parse_table_element(
             table_id=table_id,
             table_label=table_label,
             caption=caption,
+            table_notes=table_notes,
             mode=mode,
             comparison_cols=label_cols,
             xyz_groups=[],
@@ -495,6 +500,7 @@ def parse_table_element(
         table_id=table_id,
         table_label=table_label,
         caption=caption,
+        table_notes=table_notes,
         mode=mode,
         comparison_cols=label_cols,
         xyz_groups=list(xyz_groups),
@@ -510,17 +516,52 @@ def load_extracted_tables(tables_xml_path: Path | str) -> list[etree._Element]:
     return list(tree.iterfind(".//extracted-table"))
 
 
+def _local_tag_name(tag: str) -> str:
+    return tag.split("}")[-1] if "}" in tag else tag
+
+
+def extract_table_wrap_notes(extracted: etree._Element) -> str:
+    """Return ``table-wrap-foot`` text from a pubget extracted-table node.
+
+    Args:
+        extracted (etree._Element): One ``<extracted-table>`` element.
+
+    Returns:
+        str: Normalized footnote/legend text, truncated to 800 characters.
+    """
+    wrap = None
+    for element in extracted.iter():
+        if _local_tag_name(element.tag) == "table-wrap":
+            wrap = element
+            break
+    if wrap is None:
+        return ""
+    foot = None
+    for element in wrap.iter():
+        if _local_tag_name(element.tag) == "table-wrap-foot":
+            foot = element
+            break
+    if foot is None:
+        return ""
+    text = " ".join("".join(foot.itertext()).split())
+    if len(text) > _TABLE_NOTES_MAX_CHARS:
+        return text[:_TABLE_NOTES_MAX_CHARS].rstrip() + "…"
+    return text
+
+
 def iter_extracted_tables(
     tables_xml_path: Path | str,
 ) -> Generator[dict[str, Any], None, None]:
     """Yield one dict per extractable ``<table>`` in tables.xml.
 
-    Each item has keys ``table_element``, ``table_id``, ``table_label``, ``caption``.
+    Each item has keys ``table_element``, ``table_id``, ``table_label``,
+    ``caption``, ``table_notes``.
     """
     for extracted in load_extracted_tables(tables_xml_path):
         table_id = extracted.findtext("table-id") or ""
         table_label = extracted.findtext("table-label")
         caption = extracted.findtext("table-caption")
+        table_notes = extract_table_wrap_notes(extracted)
         table_element = extracted.find(".//original-table//{*}table")
         if table_element is None:
             table_element = extracted.find(".//transformed-table//{*}table")
@@ -531,6 +572,7 @@ def iter_extracted_tables(
             "table_id": table_id,
             "table_label": table_label,
             "caption": caption,
+            "table_notes": table_notes,
         }
 
 
@@ -542,6 +584,7 @@ def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:
             table_id=extracted["table_id"],
             table_label=extracted["table_label"],
             caption=extracted["caption"],
+            table_notes=extracted.get("table_notes") or "",
         )
         for extracted in iter_extracted_tables(tables_xml_path)
     ]

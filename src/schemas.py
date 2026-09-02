@@ -92,6 +92,7 @@ class ParsedTable(BaseModel):
     table_id: str
     table_label: str | None = None
     caption: str | None = None
+    table_notes: str = ""
     mode: TableMode
     comparison_cols: list[int] = Field(default_factory=list)
     xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
@@ -114,6 +115,7 @@ class BlockTextBundle(BaseModel):
     block_id: str
     block_labels: BlockLabels
     caption: str | None = None
+    table_notes: str = ""
 
 
 class PaperTextBundle(BaseModel):

@@ -7,6 +7,8 @@ import json
 import logging
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -40,9 +42,14 @@ _PAPER_INSTRUCTIONS = """\
 Extract the shared experiment context from methods. Return JSON only.
 
 Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
-Do not invent stimuli. Expand abbreviations using methods context.
+Do not invent stimuli.
 
-subjects: who was scanned; a plain string, never a JSON array.
+Expand abbreviations using methods context. If you cannot expand an abbreviation, keep the acronym; do not drop the field and do not invent an expansion.
+
+subjects: one short clause (about 20 words or fewer): who was scanned and grouping only.
+Do not copy inclusion criteria, BMI cutoffs, handedness, smoking, medication, or questionnaire scores.
+A plain string, never a JSON array.
+
 modalities: a list of strings (usually ["fMRI"]).
 
 experiments: a list of paradigms in this paper. Always a list.
@@ -53,7 +60,7 @@ Each item:
 - task: a short paradigm name from methods, not a paper title, must not name brain regions, never copy article_title
 - stimuli: plain string, never a JSON array; empty if unknown
 
-Leave a field empty rather than guessing.
+Leave a field empty rather than inventing stimuli or a task. Do not blank a real unexpanded abbreviation.
 """
 
 _TABLE_INSTRUCTIONS = """\
@@ -61,18 +68,23 @@ Rewrite peak-table maps. Return JSON only. Do not write task, subjects, or stimu
 
 Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
 
+Expand abbreviations using paper_context and table_notes when possible. If you cannot expand, keep the acronym (e.g. CPI < HC). Do not blank experimental_effect.
+
 experiment_name: pick exactly one name from paper_context.experiments.
 If there is only one experiment, use that name.
 Resting-state or localizer tables must pick rest / localizer when those names exist.
 
-experimental_effect is the map being reported:
+experimental_effect is the map identity only:
 - A > B, A vs B
 - 'main effect of <factor> (<levels>)'
 - vs rest/baseline
 - a correlation, an interaction, or a conjunction
 
 If a caption is a prose sentence such as 'Summary of results for the contrast X in Y', extract X only.
-Drop table ids, letters, Z/p/k/FWE.
+Drop table ids, letters, Z/p/k/FWE, and caption prose such as 'brain regions with stronger activation'.
+Frequency-band labels such as slow-5 are modifiers, not the effect; keep the group or condition contrast.
+
+table_notes: use for abbreviation expansion only; ignore p/k/FWE and other stats footnotes.
 
 effect_type: set from the block labels and caption; do not leave it empty
 * `contrast`: Direct comparison between two active conditions. (e.g., A > B, A vs B, A minus B)
@@ -85,7 +97,7 @@ effect_type: set from the block labels and caption; do not leave it empty
 
 group_comparison is who the map is from (patient vs controls) if that is not already fully in subjects; else empty.
 
-Leave a field empty rather than guessing.
+Leave a field empty rather than inventing a map. Do not blank a real unexpanded abbreviation.
 """
 
 _TASK_RETRY_REMINDER = """\
@@ -428,6 +440,8 @@ class LLMRewriter:
         self.n_task_retries = 0
         self.n_table_rewrites = 0
         self.n_table_name_retries = 0
+        self.last_call1: dict | None = None
+        self.last_call2_by_table: dict[str, dict] = {}
 
     def rewrite(
         self,
@@ -459,6 +473,8 @@ class LLMRewriter:
             dict[str, TextStructured]: Values keyed by ``table_id::block_id``.
         """
         heuristic_by_key = self._heuristic.rewrite_paper(paper)
+        self.last_call1 = None
+        self.last_call2_by_table = {}
         paper_payload = {
             "article_title": paper.title,
             "abstract_excerpt": paper.abstract_excerpt[:500],
@@ -498,6 +514,11 @@ class LLMRewriter:
                 self.n_task_title_rejected += 1
 
         paper_context = {
+            "subjects": subjects,
+            "modalities": modalities,
+            "experiments": experiments,
+        }
+        self.last_call1 = {
             "subjects": subjects,
             "modalities": modalities,
             "experiments": experiments,
@@ -553,9 +574,14 @@ class LLMRewriter:
             (block.caption or "" for block in table_blocks if block.caption),
             table_blocks[0].caption or "" if table_blocks else "",
         )
+        table_notes = next(
+            (block.table_notes for block in table_blocks if block.table_notes),
+            "",
+        )
         table_payload = {
             "table_id": table_id,
             "caption": caption,
+            "table_notes": table_notes,
             "blocks": [
                 {
                     "block_id": block.block_id,
@@ -594,6 +620,8 @@ class LLMRewriter:
             )
             self.n_table_rewrites += 1
             table_name = join_rewrite_text(table_data.get("experiment_name"))
+
+        self.last_call2_by_table[table_id] = table_data
 
         assigned_items: dict[str, dict] = {}
         for item in table_data.get("blocks") or []:
@@ -686,6 +714,7 @@ def _paper_rewrite_input_hash(paper: PaperTextBundle) -> str:
                 "outer": block.block_labels.outer or "",
                 "inner": block.block_labels.inner or "",
                 "caption": block.caption or "",
+                "table_notes": block.table_notes or "",
             }
             for block in paper.blocks
         ],
@@ -735,14 +764,18 @@ def save_rewrite_cache(
     input_hash: str,
     pmid: int,
     blocks: dict[str, TextStructured],
+    call1: dict | None = None,
+    call2: dict[str, dict] | None = None,
 ) -> Path:
-    """Atomically write one paper's rewritten blocks."""
+    """Atomically write one paper's rewritten blocks and LLM traces."""
     cache_path = Path(path)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "fingerprint": fingerprint,
         "input_hash": input_hash,
         "pmid": int(pmid),
+        "call1": call1,
+        "call2": call2 or {},
         "blocks": {
             key: structured.model_dump(mode="json")
             for key, structured in blocks.items()
@@ -792,8 +825,172 @@ def cached_rewrite_paper(
         input_hash=input_hash,
         pmid=paper.pmid,
         blocks=rewritten,
+        call1=getattr(rewriter, "last_call1", None),
+        call2=getattr(rewriter, "last_call2_by_table", None),
     )
     return rewritten, False
+
+
+@dataclass
+class CachedPaperRewrite:
+    pmid: int
+    blocks: dict[str, TextStructured]
+    cache_hit: bool
+    n_task_title_rejected: int = 0
+    n_task_retries: int = 0
+    n_table_rewrites: int = 0
+    n_table_name_retries: int = 0
+    usage_paper: dict | None = None
+    usage_table: dict | None = None
+
+
+def _rewriter_metrics_snapshot(rewriter: TextRewriter) -> dict:
+    meter = getattr(rewriter, "usage_meter", None)
+    return {
+        "n_task_title_rejected": int(
+            getattr(rewriter, "n_task_title_rejected", 0)
+        ),
+        "n_task_retries": int(getattr(rewriter, "n_task_retries", 0)),
+        "n_table_rewrites": int(getattr(rewriter, "n_table_rewrites", 0)),
+        "n_table_name_retries": int(
+            getattr(rewriter, "n_table_name_retries", 0)
+        ),
+        "usage_paper": dict(meter.job("rewrite_paper")) if meter else {},
+        "usage_table": dict(meter.job("rewrite_table")) if meter else {},
+    }
+
+
+def _metrics_delta(after: dict, before: dict) -> dict:
+    out: dict = {}
+    for key, value in after.items():
+        previous = before.get(key)
+        if isinstance(value, int) and isinstance(previous, int):
+            out[key] = value - previous
+        elif isinstance(value, dict) and isinstance(previous, dict):
+            out[key] = {
+                name: (
+                    int(value.get(name, 0) or 0)
+                    - int(previous.get(name, 0) or 0)
+                    if name != "model"
+                    else value.get(name) or previous.get(name) or ""
+                )
+                for name in set(value) | set(previous)
+            }
+        else:
+            out[key] = value
+    return out
+
+
+def _worker_rewriter(rewriter: TextRewriter) -> TextRewriter:
+    if isinstance(rewriter, LLMRewriter):
+        clone = LLMRewriter(client=rewriter.client)
+        clone.usage_meter = UsageMeter()
+        return clone
+    return rewriter
+
+
+def _rewrite_one_cached_paper(
+    paper: PaperTextBundle,
+    rewriter: TextRewriter,
+    *,
+    cache_dir: Path | str,
+    fingerprint: str,
+    force: bool,
+) -> CachedPaperRewrite:
+    if isinstance(rewriter, LLMRewriter) and rewriter.usage_meter is None:
+        rewriter.usage_meter = UsageMeter()
+    before = _rewriter_metrics_snapshot(rewriter)
+    blocks, cache_hit = cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=cache_dir,
+        fingerprint=fingerprint,
+        force=force,
+    )
+    delta = _metrics_delta(_rewriter_metrics_snapshot(rewriter), before)
+    return CachedPaperRewrite(
+        pmid=paper.pmid,
+        blocks=blocks,
+        cache_hit=cache_hit,
+        n_task_title_rejected=int(delta.get("n_task_title_rejected", 0)),
+        n_task_retries=int(delta.get("n_task_retries", 0)),
+        n_table_rewrites=int(delta.get("n_table_rewrites", 0)),
+        n_table_name_retries=int(delta.get("n_table_name_retries", 0)),
+        usage_paper=delta.get("usage_paper") or {},
+        usage_table=delta.get("usage_table") or {},
+    )
+
+
+def rewrite_cached_papers(
+    papers: list[PaperTextBundle],
+    *,
+    rewriter: TextRewriter,
+    cache_dir: Path | str,
+    fingerprint: str,
+    force: bool = False,
+    max_workers: int = 1,
+    show_progress: bool = False,
+) -> list[CachedPaperRewrite]:
+    """Rewrite papers with a per-PMID cache, optionally a few in flight.
+
+    Args:
+        papers: Paper bundles in input order.
+        rewriter: Shared rewriter; LLM clones share the JSON client.
+        cache_dir: Directory of per-PMID JSON files.
+        fingerprint: Prompt/schema/model hash.
+        force: Ignore existing cache files.
+        max_workers: Maximum papers in flight (Call 2 stays sequential).
+        show_progress: If True, show a tqdm bar.
+
+    Returns:
+        list[CachedPaperRewrite]: One result per input paper, same order.
+    """
+    workers = max(1, int(max_workers))
+    if workers == 1:
+        iterator = papers
+        if show_progress:
+            from tqdm import tqdm
+
+            iterator = tqdm(papers, desc="Rewriting papers")
+        return [
+            _rewrite_one_cached_paper(
+                paper,
+                rewriter,
+                cache_dir=cache_dir,
+                fingerprint=fingerprint,
+                force=force,
+            )
+            for paper in iterator
+        ]
+
+    results: list[CachedPaperRewrite | None] = [None] * len(papers)
+
+    def job(index: int, paper: PaperTextBundle) -> tuple[int, CachedPaperRewrite]:
+        worker = _worker_rewriter(rewriter)
+        return index, _rewrite_one_cached_paper(
+            paper,
+            worker,
+            cache_dir=cache_dir,
+            fingerprint=fingerprint,
+            force=force,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(job, index, paper)
+            for index, paper in enumerate(papers)
+        ]
+        completed = as_completed(futures)
+        if show_progress:
+            from tqdm import tqdm
+
+            completed = tqdm(
+                completed, total=len(futures), desc="Rewriting papers"
+            )
+        for future in completed:
+            index, result = future.result()
+            results[index] = result
+    return [item for item in results if item is not None]
 
 
 def get_rewriter(provider: str = "heuristic") -> TextRewriter:
