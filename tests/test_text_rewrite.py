@@ -7,18 +7,26 @@ from src.schemas import (
     BlockLabels,
     BlockTextBundle,
     EffectType,
-    PaperRewriteLLMResponse,
+    PaperContextLLMResponse,
     PaperTextBundle,
+    TableRewriteLLMResponse,
     TextStructured,
     join_rewrite_text,
 )
+from src.pipeline import _salvage_region_leakage, build_parser
 from src.text.llm_rewrite import (
     HeuristicRewriter,
     LLMRewriter,
+    _PAPER_INSTRUCTIONS,
+    _TABLE_INSTRUCTIONS,
+    cached_rewrite_paper,
     clean_contrast_caption,
     flatten_text,
     get_rewriter,
+    quality_ok,
     reject_title_as_task,
+    rewrite_cache_fingerprint,
+    rewrite_cached_papers,
     task_copies_title,
 )
 
@@ -151,24 +159,32 @@ class _FakePaperClient:
         temperature=0.1,
         response_format=None,
     ):
+        payload = json.loads(user_prompt)
+        if "paper_context" in payload:
+            table_id = payload.get("table_id")
+            effect = (
+                "correlation with certainty in color trials"
+                if table_id == "T2"
+                else "correlation with certainty in motion trials"
+            )
+            return {
+                "experiment_name": "main",
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "experimental_effect": effect,
+                        "group_comparison": "",
+                    }
+                ],
+            }
         return {
-            "task": "Certainty ratings after perceptual decisions",
             "subjects": "healthy adults",
-            "stimuli": "color and motion displays",
-            "modalities": ["fMRI"],
-            "blocks": [
+            "experiments": [
                 {
-                    "table_id": "T2",
-                    "block_id": "default",
-                    "experimental_effect": "correlation with certainty in color trials",
-                    "group_comparison": "",
-                },
-                {
-                    "table_id": "T3",
-                    "block_id": "default",
-                    "experimental_effect": "correlation with certainty in motion trials",
-                    "group_comparison": "",
-                },
+                    "name": "main",
+                    "task": "Certainty ratings after perceptual decisions",
+                    "stimuli": "color and motion displays",
+                }
             ],
         }
 
@@ -215,9 +231,21 @@ def test_join_rewrite_text_flattens_lists():
 
 def test_llm_rewrite_joins_list_subjects_and_stimuli():
     class _ListClient:
-        def generate_json(self, **kwargs):
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "looming > receding",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
             return {
-                "task": "looming-receding",
                 "subjects": [
                     "Patient TN (cortically blind)",
                     "Control participants",
@@ -226,14 +254,14 @@ def test_llm_rewrite_joins_list_subjects_and_stimuli():
                     "Flickering circles (20 Hz)",
                     "Static circles",
                 ],
-                "modalities": ["fMRI"],
-                "blocks": [
+                "experiments": [
                     {
-                        "table_id": "T1",
-                        "block_id": "default",
-                        "experimental_effect": "looming > receding",
-                        "effect_type": "contrast",
-                        "group_comparison": "",
+                        "name": "main",
+                        "task": "looming-receding",
+                        "stimuli": [
+                            "Flickering circles (20 Hz)",
+                            "Static circles",
+                        ],
                     }
                 ],
             }
@@ -270,20 +298,31 @@ def test_llm_payload_includes_article_title():
 
     class _CaptureClient:
         def generate_json(self, *, system_prompt, user_prompt, **kwargs):
-            captured["payload"] = json.loads(user_prompt)
-            captured["response_format"] = kwargs.get("response_format")
+            payload = json.loads(user_prompt)
+            fmt = kwargs.get("response_format")
+            if "paper_context" in payload:
+                captured["table"] = payload
+                captured["table_format"] = fmt
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "looming > receding",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
+            captured["paper"] = payload
+            captured["paper_format"] = fmt
             return {
-                "task": "auditory looming",
                 "subjects": "Patient TN",
-                "stimuli": "looming and receding sounds",
-                "modalities": ["fMRI"],
-                "blocks": [
+                "experiments": [
                     {
-                        "table_id": "T1",
-                        "block_id": "default",
-                        "experimental_effect": "looming > receding",
-                        "effect_type": "contrast",
-                        "group_comparison": "",
+                        "name": "main",
+                        "task": "auditory looming",
+                        "stimuli": "looming and receding sounds",
                     }
                 ],
             }
@@ -307,29 +346,45 @@ def test_llm_payload_includes_article_title():
             ],
         )
     )
-    assert captured["payload"]["article_title"] == _TN_TITLE
-    assert captured["payload"]["methods_excerpt"]
-    assert captured["response_format"] is PaperRewriteLLMResponse
-    instructions = captured["payload"]["instructions"]
-    assert "Set effect_type yourself from the block labels and caption" in instructions
-    assert "parametric modulator" in instructions
+    assert captured["paper"]["article_title"] == _TN_TITLE
+    assert captured["paper"]["methods_excerpt"]
+    assert "blocks" not in captured["paper"]
+    assert captured["paper_format"] is PaperContextLLMResponse
+    assert captured["table_format"] is TableRewriteLLMResponse
+    assert "methods_excerpt" not in captured["table"]
+    assert captured["table"]["caption"] == (
+        "Summary of results for the contrast looming—receding in Patient TN."
+    )
+    assert captured["table"]["paper_context"]["experiments"]
+    assert captured["table"]["table_notes"] == ""
+    table_instructions = captured["table"]["instructions"]
+    assert "correlation, regression, parametric" in table_instructions
+    assert "task" not in captured["table_format"].model_fields
 
 
 def test_llm_keeps_model_effect_type_when_label_looks_like_contrast():
     class _TypedClient:
-        def generate_json(self, **kwargs):
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "faces",
+                            "experimental_effect": "faces > shapes",
+                            "effect_type": "interaction",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
             return {
-                "task": "faces vs shapes",
                 "subjects": "healthy adults",
-                "stimuli": "face and shape blocks",
-                "modalities": ["fMRI"],
-                "blocks": [
+                "experiments": [
                     {
-                        "table_id": "T1",
-                        "block_id": "faces",
-                        "experimental_effect": "faces > shapes",
-                        "effect_type": "interaction",
-                        "group_comparison": "",
+                        "name": "main",
+                        "task": "faces vs shapes",
+                        "stimuli": "face and shape blocks",
                     }
                 ],
             }
@@ -358,18 +413,26 @@ def test_llm_keeps_model_effect_type_when_label_looks_like_contrast():
 
 def test_llm_omitted_effect_type_is_other_not_heuristic():
     class _NoTypeClient:
-        def generate_json(self, **kwargs):
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "faces",
+                            "experimental_effect": "faces > shapes",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
             return {
-                "task": "faces vs shapes",
                 "subjects": "healthy adults",
-                "stimuli": "face and shape blocks",
-                "modalities": ["fMRI"],
-                "blocks": [
+                "experiments": [
                     {
-                        "table_id": "T1",
-                        "block_id": "faces",
-                        "experimental_effect": "faces > shapes",
-                        "group_comparison": "",
+                        "name": "main",
+                        "task": "faces vs shapes",
+                        "stimuli": "face and shape blocks",
                     }
                 ],
             }
@@ -402,19 +465,23 @@ def test_llm_task_equal_to_title_is_cleared():
             prompt_tokens=4, completion_tokens=2, total_tokens=6, n_calls=1, model="m"
         )
 
-        def generate_json(self, **kwargs):
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "looming > receding",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
             return {
-                "task": _TN_TITLE,
                 "subjects": "",
-                "stimuli": "",
-                "modalities": ["fMRI"],
-                "blocks": [
-                    {
-                        "table_id": "T1",
-                        "block_id": "default",
-                        "experimental_effect": "looming > receding",
-                        "group_comparison": "",
-                    }
+                "experiments": [
+                    {"name": "main", "task": _TN_TITLE, "stimuli": ""}
                 ],
             }
 
@@ -441,8 +508,351 @@ def test_llm_task_equal_to_title_is_cleared():
     )
     assert by_key["T1::default"].task == ""
     assert rewriter.n_task_title_rejected == 1
-    assert meter.job("rewrite")["n_calls"] == 1
-    assert meter.job("rewrite")["prompt_tokens"] == 4
+    assert rewriter.n_task_retries == 1
+    assert meter.job("rewrite_paper")["n_calls"] == 2
+    assert meter.job("rewrite_paper")["prompt_tokens"] == 8
+    assert meter.job("rewrite_table")["n_calls"] == 1
+
+
+def test_llm_retries_when_task_is_empty_then_fills_it():
+    class _EmptyThenTaskClient:
+        paper_calls = 0
+        last_paper_instructions = ""
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "looming > receding",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
+            self.paper_calls += 1
+            self.last_paper_instructions = payload["instructions"]
+            task = "" if self.paper_calls == 1 else "looming-receding"
+            return {
+                "subjects": "Patient TN",
+                "experiments": [
+                    {
+                        "name": "main",
+                        "task": task,
+                        "stimuli": "looming and receding sounds",
+                    }
+                ],
+            }
+
+    client = _EmptyThenTaskClient()
+    rewriter = LLMRewriter(client=client)
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming and receding sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                    caption="looming > receding",
+                )
+            ],
+        )
+    )
+    assert client.paper_calls == 2
+    assert rewriter.n_task_retries == 1
+    assert by_key["T1::default"].task == "looming-receding"
+    assert "task is required" in client.last_paper_instructions.lower()
+
+
+def test_llm_retries_when_task_copies_title_then_fills_paradigm():
+    class _TitleThenParadigmClient:
+        paper_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "looming > receding",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
+            self.paper_calls += 1
+            task = _TN_TITLE if self.paper_calls == 1 else "auditory looming"
+            return {
+                "subjects": "Patient TN",
+                "experiments": [
+                    {"name": "main", "task": task, "stimuli": "looming sounds"}
+                ],
+            }
+
+    rewriter = LLMRewriter(client=_TitleThenParadigmClient())
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                    caption="looming > receding",
+                )
+            ],
+        )
+    )
+    assert by_key["T1::default"].task == "auditory looming"
+    assert rewriter.n_task_retries == 1
+    assert rewriter.n_task_title_rejected == 0
+
+
+def test_llm_two_experiments_table_picks_experiment_two():
+    class _TwoExpClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "subjects": "24 healthy adults",
+                    "experiments": [
+                        {
+                            "name": "experiment 1",
+                            "task": "mental rotation",
+                            "stimuli": "3D figures",
+                        },
+                        {
+                            "name": "experiment 2",
+                            "task": "n-back",
+                            "stimuli": "letter sequences",
+                        },
+                    ],
+                }
+            return {
+                "experiment_name": "experiment 2",
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
+                    }
+                ],
+            }
+
+    by_key = LLMRewriter(client=_TwoExpClient()).rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title="Two experiments",
+            methods_excerpt="Experiment 1 mental rotation. Experiment 2 n-back.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T3",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                    caption="2-back vs 0-back, Experiment 2",
+                )
+            ],
+        )
+    )
+    structured = by_key["T3::default"]
+    assert structured.task == "n-back"
+    assert structured.stimuli == "letter sequences"
+    assert structured.experimental_effect == "2-back > 0-back"
+    assert "mental rotation" not in structured.task
+
+
+def test_llm_one_experiment_omitted_name_inherits():
+    class _OmitNameClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "subjects": "adults",
+                    "experiments": [
+                        {"name": "main", "task": "n-back", "stimuli": "letters"}
+                    ],
+                }
+            return {
+                "experiment_name": "",
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
+                    }
+                ],
+            }
+
+    by_key = LLMRewriter(client=_OmitNameClient()).rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title="Working memory",
+            methods_excerpt="n-back.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                    caption="2-back > 0-back",
+                )
+            ],
+        )
+    )
+    assert by_key["T1::default"].task == "n-back"
+
+
+def test_llm_two_experiments_missing_name_leaves_task_empty():
+    class _MissingNameClient:
+        table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "subjects": "adults",
+                    "experiments": [
+                        {
+                            "name": "experiment 1",
+                            "task": "mental rotation",
+                            "stimuli": "",
+                        },
+                        {"name": "experiment 2", "task": "n-back", "stimuli": ""},
+                    ],
+                }
+            self.table_calls += 1
+            return {
+                "experiment_name": "",
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
+                    }
+                ],
+            }
+
+    client = _MissingNameClient()
+    rewriter = LLMRewriter(client=client)
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title="Two experiments",
+            methods_excerpt="Two tasks.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T3",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                    caption="Experiment 2",
+                )
+            ],
+        )
+    )
+    assert client.table_calls == 2
+    assert rewriter.n_table_name_retries == 1
+    assert by_key["T3::default"].task == ""
+    assert by_key["T3::default"].experimental_effect == "2-back > 0-back"
+
+
+def test_llm_same_table_two_blocks_one_table_call_caption_once():
+    class _SameTableClient:
+        table_calls = 0
+        table_payload = None
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "subjects": "adults",
+                    "experiments": [
+                        {"name": "main", "task": "n-back", "stimuli": ""}
+                    ],
+                }
+            self.table_calls += 1
+            self.table_payload = payload
+            return {
+                "experiment_name": "main",
+                "blocks": [
+                    {
+                        "block_id": "a",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
+                    },
+                    {
+                        "block_id": "b",
+                        "experimental_effect": "1-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
+                    },
+                ],
+            }
+
+    client = _SameTableClient()
+    caption = "Working memory contrasts, full caption kept"
+    rewriter = LLMRewriter(client=client)
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title="WM",
+            methods_excerpt="n-back.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="a",
+                    block_labels=BlockLabels(outer="2-back > 0-back"),
+                    caption=caption,
+                ),
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="b",
+                    block_labels=BlockLabels(outer="1-back > 0-back"),
+                    caption=caption,
+                ),
+            ],
+        )
+    )
+    assert client.table_calls == 1
+    assert rewriter.n_table_rewrites == 1
+    assert client.table_payload["caption"] == caption
+    assert json.dumps(client.table_payload).count(caption) == 1
+    assert len(client.table_payload["blocks"]) == 2
+    assert "caption" not in client.table_payload["blocks"][0]
+    assert by_key["T1::a"].experimental_effect == "2-back > 0-back"
+    assert by_key["T1::b"].experimental_effect == "1-back > 0-back"
+    assert by_key["T1::a"].task == "n-back"
 
 
 def test_task_copies_title_does_not_blank_short_task_inside_title():
@@ -563,3 +973,459 @@ def test_chrome_stripped_labels_flatten_from_caption():
     assert "All movement conditions versus Rest" in text
     assert "Task:" not in text
     assert "Motor study" not in text
+
+
+def test_quality_ok_rejects_missing_task_when_required():
+    structured = TextStructured(
+        task="",
+        experimental_effect="faces > shapes",
+    )
+    ok, reason = quality_ok(structured, set(), require_task=True)
+    assert ok is False
+    assert reason == "missing_task"
+
+
+def test_quality_ok_keeps_effect_only_when_task_not_required():
+    structured = TextStructured(
+        task="",
+        experimental_effect="faces > shapes",
+    )
+    ok, reason = quality_ok(structured, set(), require_task=False)
+    assert ok is True
+    assert reason == "ok"
+
+
+def test_quality_ok_accepts_short_paradigm_name():
+    structured = TextStructured(
+        task="n-back",
+        experimental_effect="2-back > 0-back",
+    )
+    ok, reason = quality_ok(structured, set(), require_task=True)
+    assert ok is True
+    assert reason == "ok"
+
+
+def test_quality_ok_rejects_empty_flatten():
+    ok, reason = quality_ok(TextStructured(), set(), require_task=False)
+    assert ok is False
+    assert reason == "empty"
+
+
+def test_quality_ok_rejects_region_leakage():
+    structured = TextStructured(
+        task="n-back",
+        experimental_effect="faces > shapes in amygdala",
+    )
+    ok, reason = quality_ok(structured, {"amygdala"}, require_task=True)
+    assert ok is False
+    assert reason == "region_leakage"
+
+
+def test_salvage_clears_leaking_slots_without_inventing_task():
+    structured = TextStructured(
+        task="faces in the amygdala",
+        subjects="healthy adults",
+        stimuli="faces shown in the amygdala localizer",
+        experimental_effect="faces > shapes",
+    )
+    salvaged = _salvage_region_leakage(structured, {"amygdala"})
+    assert salvaged.task == ""
+    assert salvaged.stimuli == ""
+    assert salvaged.subjects == "healthy adults"
+    assert salvaged.experimental_effect == "faces > shapes"
+    assert "fMRI experiment" not in salvaged.task
+
+
+def _certainty_paper() -> PaperTextBundle:
+    return PaperTextBundle(
+        pmid=1,
+        pmcid=1,
+        title="Certainty",
+        methods_excerpt="Participants rated certainty.",
+        blocks=[
+            BlockTextBundle(
+                pmid=1,
+                pmcid=1,
+                table_id="T2",
+                block_id="default",
+                block_labels=BlockLabels(),
+                caption="color trials",
+            ),
+            BlockTextBundle(
+                pmid=1,
+                pmcid=1,
+                table_id="T3",
+                block_id="default",
+                block_labels=BlockLabels(),
+                caption="motion trials",
+            ),
+        ],
+    )
+
+
+class _CountingPaperClient(_FakePaperClient):
+    def __init__(self) -> None:
+        self.n_calls = 0
+
+    def generate_json(self, **kwargs):
+        self.n_calls += 1
+        return super().generate_json(**kwargs)
+
+
+def test_rewrite_cache_fingerprint_changes_with_model():
+    gemini_a = rewrite_cache_fingerprint(rewriter_kind="gemini", model="a")
+    gemini_b = rewrite_cache_fingerprint(rewriter_kind="gemini", model="b")
+    heuristic = rewrite_cache_fingerprint(rewriter_kind="heuristic", model="")
+    assert gemini_a != gemini_b
+    assert gemini_a != heuristic
+
+
+def test_cached_rewrite_paper_saves_and_resumes(tmp_path):
+    client = _CountingPaperClient()
+    rewriter = LLMRewriter(client=client)
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    first, first_hit = cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    assert first_hit is False
+    assert client.n_calls > 0
+    calls_after_first = client.n_calls
+    second, second_hit = cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    assert second_hit is True
+    assert client.n_calls == calls_after_first
+    assert second["T2::default"].task == first["T2::default"].task
+    assert "color" in second["T2::default"].experimental_effect
+
+
+def test_cached_rewrite_paper_force_skips_cache(tmp_path):
+    client = _CountingPaperClient()
+    rewriter = LLMRewriter(client=client)
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    calls_after_first = client.n_calls
+    rewritten, cache_hit = cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+        force=True,
+    )
+    assert cache_hit is False
+    assert client.n_calls > calls_after_first
+    assert rewritten["T2::default"].task
+
+
+def test_cached_rewrite_paper_fingerprint_mismatch_rewrites(tmp_path):
+    client = _CountingPaperClient()
+    rewriter = LLMRewriter(client=client)
+    paper = _certainty_paper()
+    cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=rewrite_cache_fingerprint(rewriter_kind="locally", model="old"),
+    )
+    calls_after_first = client.n_calls
+    _, cache_hit = cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=rewrite_cache_fingerprint(rewriter_kind="locally", model="new"),
+    )
+    assert cache_hit is False
+    assert client.n_calls > calls_after_first
+
+
+def test_cached_rewrite_paper_input_change_rewrites(tmp_path):
+    client = _CountingPaperClient()
+    rewriter = LLMRewriter(client=client)
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    calls_after_first = client.n_calls
+    changed = paper.model_copy(update={"title": "A different paper title"})
+    _, cache_hit = cached_rewrite_paper(
+        rewriter,
+        changed,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    assert cache_hit is False
+    assert client.n_calls > calls_after_first
+
+
+def test_force_rewrite_flag_on_parser():
+    args = build_parser().parse_args(["--step", "text", "--force-rewrite"])
+    assert args.force_rewrite is True
+    default = build_parser().parse_args(["--step", "text"])
+    assert default.force_rewrite is False
+
+
+def test_paper_instructions_short_subjects_and_keep_acronyms():
+    lowered = _PAPER_INSTRUCTIONS.lower()
+    assert "short clause" in lowered
+    assert "inclusion criteria" in lowered
+    assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
+
+
+def test_table_instructions_clean_effect_and_keep_acronyms():
+    lowered = _TABLE_INSTRUCTIONS.lower()
+    assert "map identity" in lowered
+    assert "slow-5" in lowered or "frequency-band" in lowered
+    assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
+    assert "table_notes" in lowered or "table notes" in lowered
+
+
+def test_long_subjects_are_kept_without_retry():
+    class _VerboseSubjectsClient:
+        def __init__(self) -> None:
+            self.n_paper_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "faces > shapes",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
+            self.n_paper_calls += 1
+            return {
+                "subjects": (
+                    "19 healthy participants with normal weight "
+                    "(BMI 18–25 kg/m2), between 20–40 years old, "
+                    "right-handed, non-smoking, with stable weight "
+                    "and no current alcohol consumption of >28 units "
+                    "per week"
+                ),
+                "experiments": [
+                    {
+                        "name": "main",
+                        "task": "forced choice task",
+                        "stimuli": "food images",
+                    }
+                ],
+            }
+
+    client = _VerboseSubjectsClient()
+    rewriter = LLMRewriter(client=client)
+    paper = PaperTextBundle(
+        pmid=1,
+        pmcid=1,
+        title="Food choice",
+        methods_excerpt="Healthy adults chose between foods.",
+        blocks=[
+            BlockTextBundle(
+                pmid=1,
+                pmcid=1,
+                table_id="T1",
+                block_id="default",
+                block_labels=BlockLabels(),
+                caption="food > non-food",
+            )
+        ],
+    )
+    by_key = rewriter.rewrite_paper(paper)
+    assert client.n_paper_calls == 1
+    assert "right-handed" in by_key["T1::default"].subjects
+
+
+def test_cached_rewrite_paper_stores_call1_and_call2(tmp_path):
+    client = _CountingPaperClient()
+    rewriter = LLMRewriter(client=client)
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    payload = json.loads((tmp_path / "1.json").read_text(encoding="utf-8"))
+    assert payload["call1"]["experiments"][0]["task"]
+    assert "T2" in payload["call2"]
+    assert payload["call2"]["T2"]["blocks"]
+    assert payload["call2"]["T3"]["blocks"]
+    calls_after_first = client.n_calls
+    _, cache_hit = cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    assert cache_hit is True
+    assert client.n_calls == calls_after_first
+
+
+def test_table_payload_includes_table_notes():
+    captured = {}
+
+    class _CaptureClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                captured["table"] = payload
+                return {
+                    "experiment_name": "main",
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "experimental_effect": "CPI < HC",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
+                        }
+                    ],
+                }
+            return {
+                "subjects": "CPI patients and healthy controls",
+                "experiments": [
+                    {
+                        "name": "main",
+                        "task": "resting-state fMRI",
+                        "stimuli": "",
+                    }
+                ],
+            }
+
+    notes = "CPI = chronic primary insomnia; HC = healthy controls."
+    rewriter = LLMRewriter(client=_CaptureClient())
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=2,
+            pmcid=2,
+            title="Insomnia",
+            methods_excerpt="Resting-state ALFF in CPI and HC.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=2,
+                    pmcid=2,
+                    table_id="t0010",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                    caption="ALFF differences",
+                    table_notes=notes,
+                )
+            ],
+        )
+    )
+    assert captured["table"]["table_notes"] == notes
+
+
+def test_cached_rewrite_paper_input_hash_includes_table_notes(tmp_path):
+    client = _CountingPaperClient()
+    rewriter = LLMRewriter(client=client)
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        rewriter,
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    calls_after_first = client.n_calls
+    changed_blocks = [
+        block.model_copy(update={"table_notes": "CPI = chronic primary insomnia"})
+        for block in paper.blocks
+    ]
+    changed = paper.model_copy(update={"blocks": changed_blocks})
+    _, cache_hit = cached_rewrite_paper(
+        rewriter,
+        changed,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    assert cache_hit is False
+    assert client.n_calls > calls_after_first
+
+
+def test_rewrite_workers_flag_on_parser():
+    args = build_parser().parse_args(
+        ["--step", "text", "--rewrite-workers", "2"]
+    )
+    assert args.rewrite_workers == 2
+    default = build_parser().parse_args(["--step", "text"])
+    assert default.rewrite_workers == 1
+
+
+def test_rewrite_cached_papers_caps_inflight_workers(tmp_path):
+    import threading
+    import time
+
+    lock = threading.Lock()
+    inflight = 0
+    max_inflight = 0
+
+    class _SlowRewriter:
+        n_task_title_rejected = 0
+        n_task_retries = 0
+        n_table_rewrites = 0
+        n_table_name_retries = 0
+
+        def rewrite_paper(self, paper):
+            nonlocal inflight, max_inflight
+            with lock:
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+            time.sleep(0.05)
+            with lock:
+                inflight -= 1
+            return {
+                f"{block.table_id}::{block.block_id}": TextStructured(
+                    task="n-back"
+                )
+                for block in paper.blocks
+            }
+
+    papers = [
+        PaperTextBundle(
+            pmid=pmid,
+            pmcid=pmid,
+            blocks=[
+                BlockTextBundle(
+                    pmid=pmid,
+                    pmcid=pmid,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(),
+                )
+            ],
+        )
+        for pmid in (10, 11, 12)
+    ]
+    results = rewrite_cached_papers(
+        papers,
+        rewriter=_SlowRewriter(),
+        cache_dir=tmp_path,
+        fingerprint="test",
+        max_workers=2,
+    )
+    assert len(results) == 3
+    assert max_inflight == 2
+    assert {item.pmid for item in results} == {10, 11, 12}
+

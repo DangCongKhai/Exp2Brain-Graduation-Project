@@ -10,7 +10,12 @@ from src.ids import resolve_tables_xml
 from lxml import etree
 
 from src.schemas import ComparisonLabelHint, TableMode, TableStructureHint
-from src.tables.parse_blocks import parse_table_by_id, parse_table_element
+from src.tables.parse_blocks import (
+    extract_table_wrap_notes,
+    iter_extracted_tables,
+    parse_table_by_id,
+    parse_table_element,
+)
 from src.tables.validate import as_coord_set, reconcile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -503,4 +508,60 @@ def test_lettered_banners_use_caption_clauses():
     outers = [block.labels.outer or "" for block in parsed.blocks]
     assert any("hormone" in outer.lower() for outer in outers)
     assert any("age" in outer.lower() for outer in outers)
+
+
+_TABLES_XML_WITH_FOOT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<extracted-tables-set>
+  <extracted-table>
+    <table-id>t0010</table-id>
+    <table-label>Table 1</table-label>
+    <table-caption>ALFF differences</table-caption>
+    <original-table>
+      <table-wrap id="t0010">
+        <caption><p>ALFF differences</p></caption>
+        <table><tr><td>1</td></tr></table>
+        <table-wrap-foot>
+          <fn><p>CPI = chronic primary insomnia; HC = healthy controls.</p></fn>
+        </table-wrap-foot>
+      </table-wrap>
+    </original-table>
+  </extracted-table>
+  <extracted-table>
+    <table-id>t0015</table-id>
+    <table-label>Table 2</table-label>
+    <table-caption>No footnotes</table-caption>
+    <original-table>
+      <table-wrap id="t0015">
+        <caption><p>No footnotes</p></caption>
+        <table><tr><td>1</td></tr></table>
+      </table-wrap>
+    </original-table>
+  </extracted-table>
+</extracted-tables-set>
+"""
+
+
+def test_iter_extracted_tables_reads_table_wrap_foot(tmp_path):
+    path = tmp_path / "tables.xml"
+    path.write_text(_TABLES_XML_WITH_FOOT, encoding="utf-8")
+    by_id = {item["table_id"]: item for item in iter_extracted_tables(path)}
+    assert "CPI = chronic primary insomnia" in by_id["t0010"]["table_notes"]
+    assert by_id["t0015"]["table_notes"] == ""
+
+
+def test_extract_table_wrap_notes_truncates():
+    from lxml import etree as xml_etree
+
+    long_note = "CPI = chronic primary insomnia. " * 80
+    raw = (
+        "<extracted-table><original-table><table-wrap>"
+        f"<table-wrap-foot><fn><p>{long_note}</p></fn></table-wrap-foot>"
+        "</table-wrap></original-table></extracted-table>"
+    )
+    extracted = xml_etree.fromstring(raw)
+    notes = extract_table_wrap_notes(extracted)
+    assert len(notes) <= 801
+    assert notes.endswith("…")
+
 

@@ -1,5 +1,7 @@
 """Tests for LLM table-structure JSON → parse hint and Gemini rewriter."""
 
+import json
+
 from lxml import etree
 
 from src.schemas import (
@@ -100,7 +102,6 @@ def test_coerce_to_response_format_soft_fallback():
         {
             "task": "faces vs shapes",
             "experimental_effect": "faces > shapes",
-            "modalities": ["fMRI"],
             "subjects": "adults",
         },
         TextStructured,
@@ -174,17 +175,25 @@ class _FakeGemini:
         temperature=0.1,
         response_format=None,
     ):
+        payload = json.loads(user_prompt)
+        if "paper_context" in payload:
+            return {
+                "experiment_name": "main",
+                "blocks": [
+                    {
+                        "block_id": "faces_shapes",
+                        "experimental_effect": "faces > shapes",
+                        "group_comparison": "",
+                    }
+                ],
+            }
         return {
-            "task": "Participants judged emotional faces versus shapes.",
             "subjects": "healthy adults",
-            "stimuli": "faces and shapes",
-            "modalities": ["fMRI"],
-            "blocks": [
+            "experiments": [
                 {
-                    "table_id": "t1",
-                    "block_id": "faces_shapes",
-                    "experimental_effect": "faces > shapes",
-                    "group_comparison": "",
+                    "name": "main",
+                    "task": "Participants judged emotional faces versus shapes.",
+                    "stimuli": "faces and shapes",
                 }
             ],
         }

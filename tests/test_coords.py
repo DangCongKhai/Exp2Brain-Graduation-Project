@@ -3,6 +3,8 @@
 from src.tables.coords import (
     extract_xyz_from_cells,
     find_comparison_column,
+    find_xyz_column_groups,
+    is_coord_header,
     normalize_text,
     score_xyz_groups,
     slugify,
@@ -67,6 +69,31 @@ def test_left_pad_only_when_continuation():
     assert left_pad_short_row(short_side, 7) == ["", "L", "5", "-32", "-1", "15", "3.68"]
     region_row = ["Insula", "R", "5", "34", "26", "12"]
     assert left_pad_short_row(region_row, 7) == region_row
+
+
+def test_is_coord_header_accepts_xyz_sequences():
+    assert is_coord_header("Allocentric x, y, z (mm)")
+    assert is_coord_header("x,y,z")
+    assert is_coord_header("x y z")
+    assert is_coord_header("xyz")
+    assert is_coord_header("Talairach coordinates")
+    assert not is_coord_header("Region")
+    assert not is_coord_header("Right hand x")
+
+
+def test_find_xyz_groups_combined_xyz_header_and_trailing_column():
+    headers = [
+        "Region",
+        "Egocentric coordinates",
+        "t",
+        "Allocentric x, y, z (mm)",
+    ]
+    assert find_xyz_column_groups(headers) == [(1, 1, 1), (3, 3, 3)]
+
+
+def test_find_xyz_groups_still_prefers_separate_xyz_columns():
+    headers = ["Contrast", "x", "y", "z", "t"]
+    assert find_xyz_column_groups(headers) == [(1, 2, 3)]
 
 
 def test_score_keeps_two_real_coord_groups():
