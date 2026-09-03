@@ -246,10 +246,6 @@ _ABBREV_SECTION = re.compile(r"^\([^)]{1,40}\)$")
 _PARTICIPANT_BANNER = re.compile(
     r"(?i)^\(?\s*(participant|subject|patient|sub)\s*[:.]?\s*\d+"
 )
-_LOBE_BANNER = re.compile(
-    r"(?i)^\(?\s*(frontal|parietal|temporal|occipital|limbic|"
-    r"cerebellum|subcortical)\s*\)?$"
-)
 _NETWORK_BANNER = re.compile(
     r"(?i)\b("
     r"networks?|admn|ipdmn|spdmn|lvcen|rvcen|"
@@ -261,11 +257,10 @@ _EMBEDDED_MAP_LABEL = re.compile(
     r"(?:\s+(.+))?$"
 )
 _ANATOMY_IN_CELL = re.compile(
-    r"(?i)\b(gyrus|cortex|lobe|precuneus|cuneus|insula|putamen|"
+    r"(?i)\b(gyrus|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
     r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
-    r"temporal|frontal|parietal|occipital|cingulate)\b"
+    r"temporal|frontal|parietal|occipital|cingulate|limbic|cerebellum)\b"
 )
-
 
 _LETTERED_PEER_PREFIX = re.compile(r"^\(\s*[a-h]\s*\)\s*", re.I)
 
@@ -287,7 +282,7 @@ def looks_like_non_map_banner(text: str) -> bool:
         return False
     if looks_like_abbreviation_section(t) or looks_like_inner_section(t):
         return False
-    if _PARTICIPANT_BANNER.search(t) or _LOBE_BANNER.match(t):
+    if _PARTICIPANT_BANNER.search(t) or _ANATOMY_IN_CELL.match(t):
         return True
     return bool(_NETWORK_BANNER.search(t))
 

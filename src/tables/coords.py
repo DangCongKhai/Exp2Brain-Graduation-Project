@@ -349,16 +349,17 @@ def extract_all_xyz_from_cells(
         _add(extract_xyz_from_cells(cell_list, group))
 
     # Only scan numeric runs when header groups produced nothing
-    if not found:
-        for i in range(len(cell_list) - 2):
-            x = to_float(cell_list[i])
-            y = to_float(cell_list[i + 1])
-            z = to_float(cell_list[i + 2])
-            if x is None or y is None or z is None:
-                continue
-            coord = (x, y, z)
-            if is_plausible_brain_coord(coord):
-                _add(coord)
+    # if not found:
+    #     print("No xyz groups found, scanning numeric runs")
+    #     for i in range(len(cell_list) - 2):
+    #         x = to_float(cell_list[i])
+    #         y = to_float(cell_list[i + 1])
+    #         z = to_float(cell_list[i + 2])
+    #         if x is None or y is None or z is None:
+    #             continue
+    #         coord = (x, y, z)
+    #         if is_plausible_brain_coord(coord):
+    #             _add(coord)
 
     return found
 

@@ -31,7 +31,7 @@ _STATS_CLAUSE = re.compile(
 )
 _ANATOMY = re.compile(
     r"(?i)\b("
-    r"gyrus|gyri|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
+    r"gyrus|gyri|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
     r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
     r"temporal|frontal|parietal|occipital|cingulate|premotor|"
     r"sma|sii|fef"
