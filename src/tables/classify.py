@@ -257,7 +257,7 @@ _EMBEDDED_MAP_LABEL = re.compile(
     r"(?:\s+(.+))?$"
 )
 _ANATOMY_IN_CELL = re.compile(
-    r"(?i)\b(gyrus|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
+    r"(?i)\b(gyrus|cortical|opercularis|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
     r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
     r"temporal|frontal|parietal|occipital|cingulate|limbic|cerebellum)\b"
 )

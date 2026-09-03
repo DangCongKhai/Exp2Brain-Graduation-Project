@@ -50,8 +50,6 @@ subjects: one short clause (about 20 words or fewer): who was scanned and groupi
 Do not copy inclusion criteria, BMI cutoffs, handedness, smoking, medication, or questionnaire scores.
 A plain string, never a JSON array.
 
-modalities: a list of strings (usually ["fMRI"]).
-
 experiments: a list of paradigms in this paper. Always a list.
 - One paradigm: a single item with name "main".
 - Several paradigms: experiment 1, experiment 2, rest, localizer, as named in methods.
@@ -74,11 +72,12 @@ experiment_name: pick exactly one name from paper_context.experiments.
 If there is only one experiment, use that name.
 Resting-state or localizer tables must pick rest / localizer when those names exist.
 
-experimental_effect is the map identity only:
+experimental_effect is the map identity that only contains the following information:
 - A > B, A vs B
 - 'main effect of <factor> (<levels>)'
 - vs rest/baseline
 - a correlation, an interaction, or a conjunction
+- **DO NOT INCLUDE IRRELVANT INFORMATION such as ANOVA, p-values, etc.**
 
 If a caption is a prose sentence such as 'Summary of results for the contrast X in Y', extract X only.
 Drop table ids, letters, Z/p/k/FWE, and caption prose such as 'brain regions with stronger activation'.
@@ -351,15 +350,8 @@ def _effect_from_bundle(bundle: BlockTextBundle) -> str:
 
 def _paper_context_from_mapping(
     data: dict,
-) -> tuple[str, list[dict], list[str]]:
+) -> tuple[str, list[dict]]:
     subjects = join_rewrite_text(data.get("subjects"))
-    modalities = data.get("modalities") or ["fMRI"]
-    if isinstance(modalities, str):
-        modalities = [modalities]
-    else:
-        modalities = [str(item) for item in modalities if str(item).strip()] or [
-            "fMRI"
-        ]
     experiments: list[dict] = []
     for item in data.get("experiments") or []:
         if not isinstance(item, dict):
@@ -371,7 +363,7 @@ def _paper_context_from_mapping(
                 "stimuli": join_rewrite_text(item.get("stimuli")),
             }
         )
-    return subjects, experiments, list(modalities)
+    return subjects, experiments
 
 
 def _paper_tasks_missing(experiments: list[dict], title: str) -> bool:
@@ -410,7 +402,6 @@ class HeuristicRewriter:
             experimental_effect=effect,
             effect_type=infer_effect_type(effect),
             group_comparison="",
-            modalities=["fMRI"],
         )
 
     def rewrite_paper(self, paper: PaperTextBundle) -> dict[str, TextStructured]:
@@ -487,7 +478,7 @@ class LLMRewriter:
             response_format=PaperContextLLMResponse,
             job="rewrite_paper",
         )
-        subjects, experiments, modalities = _paper_context_from_mapping(paper_data)
+        subjects, experiments = _paper_context_from_mapping(paper_data)
         if _paper_tasks_missing(experiments, paper.title):
             self.n_task_retries += 1
             retry_payload = {
@@ -505,9 +496,7 @@ class LLMRewriter:
                 response_format=PaperContextLLMResponse,
                 job="rewrite_paper",
             )
-            subjects, experiments, modalities = _paper_context_from_mapping(
-                paper_data
-            )
+            subjects, experiments = _paper_context_from_mapping(paper_data)
         for experiment in experiments:
             if task_copies_title(experiment["task"], paper.title):
                 experiment["task"] = ""
@@ -515,12 +504,10 @@ class LLMRewriter:
 
         paper_context = {
             "subjects": subjects,
-            "modalities": modalities,
             "experiments": experiments,
         }
         self.last_call1 = {
             "subjects": subjects,
-            "modalities": modalities,
             "experiments": experiments,
         }
         blocks_by_table: dict[str, list[BlockTextBundle]] = defaultdict(list)
@@ -634,7 +621,6 @@ class LLMRewriter:
 
         out: dict[str, TextStructured] = {}
         subjects = join_rewrite_text(paper_context.get("subjects"))
-        modalities = list(paper_context.get("modalities") or ["fMRI"])
         for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
             item = assigned_items.get(block.block_id) or {}
@@ -654,7 +640,6 @@ class LLMRewriter:
                 group_comparison=join_rewrite_text(
                     item.get("group_comparison") or heuristic.group_comparison
                 ),
-                modalities=modalities,
             )
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1

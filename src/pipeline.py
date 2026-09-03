@@ -63,7 +63,7 @@ from src.text.llm_rewrite import (
     quality_ok,
     reject_title_as_task,
     rewrite_cache_fingerprint,
-    rewrite_cached_papers,
+    rewrite_cached_papers
 )
 logger = logging.getLogger(__name__)
 

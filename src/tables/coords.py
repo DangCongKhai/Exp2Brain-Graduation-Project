@@ -23,8 +23,13 @@ _TRIPLET = r"""(?ix)
     [])}}]?
     {postfix}$"""
 
-_COORD_HEAD_TRIPLET = _TRIPLET.format(
-    x_pat="x", y_pat="y", z_pat="z", prefix=".*?", postfix=".*"
+_COORD_HEAD_XYZ = re.compile(
+    r"(?ix)"
+    r"\bxyz\b"
+    r"|"
+    r"\bx\s*,\s*y\s*,\s*z\b"
+    r"|"
+    r"\bx\s+y\s+z\b"
 )
 
 _COORD_HEAD_NAME = r"""(?ix)
@@ -134,9 +139,9 @@ def split_xyz_triplet(cell: str) -> tuple[float, float, float] | None:
 
 def is_coord_header(text: str) -> bool:
     t = normalize_text(text)
-    return bool(
-        re.match(_COORD_HEAD_TRIPLET, t) or re.match(_COORD_HEAD_NAME, t)
-    )
+    if not t:
+        return False
+    return bool(_COORD_HEAD_XYZ.search(t) or re.match(_COORD_HEAD_NAME, t))
 
 
 def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
@@ -162,14 +167,14 @@ def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
 def find_xyz_column_groups(headers: Sequence[str]) -> list[tuple[int, int, int]]:
     found: list[tuple[int, int, int]] = []
     pos = 0
-    while pos < len(headers) - 2:
-        if is_xyz_triplet_headers(headers[pos : pos + 3]):
+    n_headers = len(headers)
+    while pos < n_headers:
+        if pos + 2 < n_headers and is_xyz_triplet_headers(
+            headers[pos : pos + 3]
+        ):
             found.append((pos, pos + 1, pos + 2))
             pos += 3
-        elif is_coord_header(headers[pos]) and not re.search(
-            r"\b[xyz]\b", headers[pos], re.I
-        ):
-            # Combined "coordinates" / Talairach column without separate x/y/z leaves
+        elif is_coord_header(headers[pos]):
             found.append((pos, pos, pos))
             pos += 1
         else:

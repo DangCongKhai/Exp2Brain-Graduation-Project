@@ -55,7 +55,16 @@ class LocalJSONClient:
             or env_first("LOCAL_MODEL", "OPENAI_MODEL")
             or DEFAULT_MODEL
         )
-        self._client = OpenAI(base_url=self.base_url, api_key=self.api_key)
+        # Some environments have an `openai` version that is not compatible
+        # with the installed `httpx` (e.g. `httpx.Client(proxies=...)` kwarg).
+        # We defer failure to `generate_json()` so lightweight uses like
+        # `isinstance(get_rewriter("locally"), ...)` do not crash.
+        try:
+            self._client = OpenAI(base_url=self.base_url, api_key=self.api_key)
+            self._client_init_error: Exception | None = None
+        except TypeError as exc:
+            self._client = None
+            self._client_init_error = exc
         self.last_usage = TokenUsage(model=self.model)
 
     def generate_json(
@@ -66,6 +75,14 @@ class LocalJSONClient:
         temperature: float = DEFAULT_TEMPERATURE,
         response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]:
+        if self._client is None:
+            raise RuntimeError(
+                "LocalJSONClient could not be initialized. "
+                "The installed `openai` / `httpx` versions appear incompatible. "
+                "Original error: "
+                + str(self._client_init_error)
+            )
+
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": [

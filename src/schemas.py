@@ -158,7 +158,6 @@ class TextStructured(BaseModel):
     experimental_effect: str = ""
     effect_type: EffectType = EffectType.OTHER
     group_comparison: str = ""
-    modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
 
 
 class PaperExperimentLLM(BaseModel):
@@ -178,22 +177,12 @@ class PaperContextLLMResponse(BaseModel):
     """JSON shape from the paper-level rewrite LLM (no blocks)."""
 
     subjects: str = ""
-    modalities: list[str] = Field(default_factory=lambda: ["fMRI"])
     experiments: list[PaperExperimentLLM] = Field(default_factory=list)
 
     @field_validator("subjects", mode="before")
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return join_rewrite_text(value)
-
-    @field_validator("modalities", mode="before")
-    @classmethod
-    def _coerce_modalities(cls, value: Any) -> list[str]:
-        if value is None or value == "":
-            return ["fMRI"]
-        if isinstance(value, str):
-            return [value]
-        return [str(item) for item in value if str(item).strip()] or ["fMRI"]
 
 
 class TableRewriteBlockLLMResponse(BaseModel):
