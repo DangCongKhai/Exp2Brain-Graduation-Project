@@ -19,7 +19,7 @@ from src.ai.base import (
 )
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
-DEFAULT_MODEL = "meta-llama-3.1-8b-instruct"
+DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 
 class LocalJSONClient:
