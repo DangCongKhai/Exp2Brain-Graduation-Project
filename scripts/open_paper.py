@@ -21,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.ids import load_pmcid_paths, load_pmid_pmcid_map, resolve_article_paths
 
 
-def _open_in_browser(path: Path) -> None:
-    url = f"file://{os.path.abspath(path)}"
+def _open_in_browser(url: str) -> None:
+    
     try:
         browser = webbrowser.get("firefox")
         browser.open(url)
@@ -52,12 +52,16 @@ def open_paper(pmid: int, repo_root: Path) -> None:
         sys.exit(f"No files found for PMID {pmid} (PMCID {pmcid})")
 
     if article:
-        _open_in_browser(article)
+        paper_url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{pmcid}/"
+        print("Opening paper url: ", paper_url)
+        _open_in_browser(paper_url)
     else:
         print(f"article.xml not found for PMCID {pmcid}")
 
     if tables:
-        _open_in_browser(tables)
+        tables_url = f"file://{os.path.abspath(tables)}"
+        print("Opening table url: ", paper_url)
+        _open_in_browser(tables_url)
     else:
         print(f"tables.xml not found for PMCID {pmcid}")
 
@@ -74,6 +78,7 @@ def main() -> None:
         help="Repo root (default: parent directory of scripts/)",
     )
     args = parser.parse_args()
+    print("Opening paper and table")
     open_paper(args.pmid, args.repo_root)
 
 
