@@ -163,11 +163,10 @@ class TextStructured(BaseModel):
 class PaperExperimentLLM(BaseModel):
     """One paradigm extracted from methods (Call 1)."""
 
-    name: str = ""
     task: str = ""
     stimuli: str = ""
 
-    @field_validator("name", "task", "stimuli", mode="before")
+    @field_validator("task", "stimuli", mode="before")
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return join_rewrite_text(value)
@@ -192,13 +191,13 @@ class TableRewriteBlockLLMResponse(BaseModel):
     experimental_effect: str = ""
     effect_type: EffectType = EffectType.OTHER
     group_comparison: str = ""
-    experiment_name: str = ""
+    experiment_id: str = ""
 
     @field_validator(
         "experimental_effect",
         "group_comparison",
         "block_id",
-        "experiment_name",
+        "experiment_id",
         mode="before",
     )
     @classmethod
@@ -220,10 +219,10 @@ class TableRewriteBlockLLMResponse(BaseModel):
 class TableRewriteLLMResponse(BaseModel):
     """JSON shape from one table-level rewrite LLM call (no task)."""
 
-    experiment_name: str = ""
+    experiment_id: str = ""
     blocks: list[TableRewriteBlockLLMResponse] = Field(default_factory=list)
 
-    @field_validator("experiment_name", mode="before")
+    @field_validator("experiment_id", mode="before")
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return join_rewrite_text(value)

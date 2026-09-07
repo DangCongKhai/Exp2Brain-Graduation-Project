@@ -50,15 +50,18 @@ subjects: one short clause (about 20 words or fewer): who was scanned and groupi
 Do not copy inclusion criteria, BMI cutoffs, handedness, smoking, medication, or questionnaire scores.
 A plain string, never a JSON array.
 
-experiments: a list of paradigms in this paper. Always a list.
-- One paradigm: a single item with name "main".
-- Several paradigms: experiment 1, experiment 2, rest, localizer, as named in methods.
+experiments: a list of paradigms run or synthesized in THIS paper. Always a list.
+Do not copy included-study task lists from a literature-review or ALE catalog table.
+If methods are a meta-analysis, ALE, GingerALE, or "we reviewed N studies", emit exactly one experiment:
+- task: a short umbrella name (e.g. creative cognition ALE meta-analysis)
+- stimuli: empty unless this paper itself presented stimuli
+Peak-table subset names (combination vs generation, verbal vs non-verbal) are map identities, not separate experiments.
+
 Each item:
-- name: short id matching how the paper refers to it
 - task: a short paradigm name from methods, not a paper title, must not name brain regions, never copy article_title
 - stimuli: plain string, never a JSON array; empty if unknown
 
-Leave a field empty rather than inventing stimuli or a task. Do not blank a real unexpanded abbreviation.
+Leave stimuli empty rather than inventing. Do not blank a real unexpanded abbreviation.
 """
 
 _TABLE_INSTRUCTIONS = """\
@@ -68,19 +71,21 @@ Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-
 
 Expand abbreviations using paper_context and table_notes when possible. If you cannot expand, keep the acronym (e.g. CPI < HC). Do not blank experimental_effect.
 
-experiment_name: pick exactly one name from paper_context.experiments.
-If there is only one experiment, use that name.
-Resting-state or localizer tables must pick rest / localizer when those names exist.
+experiment_id: pick exactly one id from paper_context.experiments.
+If there is only one experiment, use that id.
+If the table is resting-state or a localizer, pick the experiment whose task matches rest or localizer.
 
 experimental_effect is the map identity that only contains the following information:
 - A > B, A vs B
 - 'main effect of <factor> (<levels>)'
 - vs rest/baseline
 - a correlation, an interaction, or a conjunction
+- an ALE / meta-analysis subset or contrast (e.g. combination vs baseline, verbal vs non-verbal)
 - **DO NOT INCLUDE IRRELVANT INFORMATION such as ANOVA, p-values, etc.**
 
 If a caption is a prose sentence such as 'Summary of results for the contrast X in Y', extract X only.
-Drop table ids, letters, Z/p/k/FWE, and caption prose such as 'brain regions with stronger activation'.
+Drop table ids, letters, Z/p/k/FWE, and caption prose such as 'brain regions with stronger activation' or 'Locations of clusters with significant ALE values'.
+For ALE / meta-analysis tables, experimental_effect is the subset or contrast, not a source paper's task from an included-studies table.
 Frequency-band labels such as slow-5 are modifiers, not the effect; keep the group or condition contrast.
 
 table_notes: use for abbreviation expansion only; ignore p/k/FWE and other stats footnotes.
@@ -103,10 +108,11 @@ _TASK_RETRY_REMINDER = """\
 task is required. Write a short paradigm name from methods only.
 Never copy article_title into task. Do not leave task empty.
 Each experiments item must have a non-empty task.
+Do not copy included-study task lists. A meta-analysis needs one umbrella task, not one item per source paper.
 """
 
 _TABLE_EXPERIMENT_RETRY_REMINDER = """\
-experiment_name is required. Pick exactly one name from paper_context.experiments.
+experiment_id is required. Pick exactly one id from paper_context.experiments.
 Do not invent a task string.
 """
 
@@ -358,12 +364,31 @@ def _paper_context_from_mapping(
             continue
         experiments.append(
             {
-                "name": join_rewrite_text(item.get("name")),
                 "task": join_rewrite_text(item.get("task")),
                 "stimuli": join_rewrite_text(item.get("stimuli")),
             }
         )
     return subjects, experiments
+
+
+def _assign_experiment_ids(experiments: list[dict]) -> list[dict]:
+    """Drop blank tasks and stamp unique 1..n experiment ids.
+
+    Args:
+        experiments (list[dict]): Call 1 experiment dicts.
+
+    Returns:
+        list[dict]: Kept experiments with experiment_id "1" .. "n".
+    """
+    kept = [
+        experiment
+        for experiment in experiments
+        if join_rewrite_text(experiment.get("task"))
+    ]
+    assigned: list[dict] = []
+    for index, experiment in enumerate(kept, start=1):
+        assigned.append({**experiment, "experiment_id": str(index)})
+    return assigned
 
 
 def _paper_tasks_missing(experiments: list[dict], title: str) -> bool:
@@ -376,11 +401,11 @@ def _paper_tasks_missing(experiments: list[dict], title: str) -> bool:
     return True
 
 
-def _lookup_experiment(experiments: list[dict], name: str) -> dict | None:
-    key = join_rewrite_text(name).lower()
+def _lookup_experiment(experiments: list[dict], experiment_id: str) -> dict | None:
+    key = join_rewrite_text(experiment_id).lower()
     if key:
         for experiment in experiments:
-            if join_rewrite_text(experiment.get("name")).lower() == key:
+            if join_rewrite_text(experiment.get("experiment_id")).lower() == key:
                 return experiment
     if len(experiments) == 1:
         return experiments[0]
@@ -478,6 +503,7 @@ class LLMRewriter:
             response_format=PaperContextLLMResponse,
             job="rewrite_paper",
         )
+        print(f"Paper data for PMID={paper.pmid}: {paper_data}")
         subjects, experiments = _paper_context_from_mapping(paper_data)
         if _paper_tasks_missing(experiments, paper.title):
             self.n_task_retries += 1
@@ -501,6 +527,7 @@ class LLMRewriter:
             if task_copies_title(experiment["task"], paper.title):
                 experiment["task"] = ""
                 self.n_task_title_rejected += 1
+        experiments = _assign_experiment_ids(experiments)
 
         paper_context = {
             "subjects": subjects,
@@ -524,6 +551,7 @@ class LLMRewriter:
                 heuristic_by_key,
                 temperature=temperature,
             )
+            logger.info(f"Table assigned for PMID={paper.pmid}, : {table_assigned}")
             out.update(table_assigned)
         return out
 
@@ -541,6 +569,7 @@ class LLMRewriter:
             temperature=temperature,
             response_format=response_format,
         )
+        print("Data: ", data)
         if self.usage_meter is not None:
             self.usage_meter.add(
                 getattr(self.client, "last_usage", None), job=job
@@ -587,7 +616,7 @@ class LLMRewriter:
         )
         self.n_table_rewrites += 1
         experiments = paper_context.get("experiments") or []
-        table_name = join_rewrite_text(table_data.get("experiment_name"))
+        table_name = join_rewrite_text(table_data.get("experiment_id"))
         if len(experiments) > 1 and _lookup_experiment(experiments, table_name) is None:
             self.n_table_name_retries += 1
             retry_payload = {
@@ -606,7 +635,7 @@ class LLMRewriter:
                 job="rewrite_table",
             )
             self.n_table_rewrites += 1
-            table_name = join_rewrite_text(table_data.get("experiment_name"))
+            table_name = join_rewrite_text(table_data.get("experiment_id"))
 
         self.last_call2_by_table[table_id] = table_data
 
@@ -624,7 +653,7 @@ class LLMRewriter:
         for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
             item = assigned_items.get(block.block_id) or {}
-            leaf_name = join_rewrite_text(item.get("experiment_name")) or table_name
+            leaf_name = join_rewrite_text(item.get("experiment_id")) or table_name
             experiment = _lookup_experiment(experiments, leaf_name)
             heuristic = heuristic_by_key[key]
             structured = TextStructured(
@@ -633,7 +662,7 @@ class LLMRewriter:
                 stimuli=experiment["stimuli"] if experiment else "",
                 experimental_effect=join_rewrite_text(
                     item.get("experimental_effect") or heuristic.experimental_effect
-                ),
+                ), # Labels or captions from heuristic writer as fallback
                 effect_type=_parse_effect_type(
                     item.get("effect_type"), EffectType.OTHER
                 ),
@@ -931,51 +960,67 @@ def rewrite_cached_papers(
         list[CachedPaperRewrite]: One result per input paper, same order.
     """
     workers = max(1, int(max_workers))
-    if workers == 1:
-        iterator = papers
-        if show_progress:
-            from tqdm import tqdm
+    progress = None
+    if show_progress:
+        from tqdm import tqdm
 
-            iterator = tqdm(papers, desc="Rewriting papers")
-        return [
-            _rewrite_one_cached_paper(
+        progress = tqdm(total=len(papers), desc="Rewriting papers")
+
+    def _set_progress_pmid(pmid: int) -> None:
+        if progress is None:
+            return
+        progress.set_postfix(pmid=str(pmid), refresh=True)
+
+    def _advance_progress(pmid: int) -> None:
+        _set_progress_pmid(pmid)
+        if progress is not None:
+            progress.update(1)
+
+    try:
+        if workers == 1:
+            out: list[CachedPaperRewrite] = []
+            for paper in papers:
+                _set_progress_pmid(paper.pmid)
+                out.append(
+                    _rewrite_one_cached_paper(
+                        paper,
+                        rewriter,
+                        cache_dir=cache_dir,
+                        fingerprint=fingerprint,
+                        force=force,
+                    )
+                )
+                _advance_progress(paper.pmid)
+            return out
+
+        results: list[CachedPaperRewrite | None] = [None] * len(papers)
+
+        def job(
+            index: int, paper: PaperTextBundle
+        ) -> tuple[int, CachedPaperRewrite]:
+            _set_progress_pmid(paper.pmid)
+            worker = _worker_rewriter(rewriter)
+            return index, _rewrite_one_cached_paper(
                 paper,
-                rewriter,
+                worker,
                 cache_dir=cache_dir,
                 fingerprint=fingerprint,
                 force=force,
             )
-            for paper in iterator
-        ]
 
-    results: list[CachedPaperRewrite | None] = [None] * len(papers)
-
-    def job(index: int, paper: PaperTextBundle) -> tuple[int, CachedPaperRewrite]:
-        worker = _worker_rewriter(rewriter)
-        return index, _rewrite_one_cached_paper(
-            paper,
-            worker,
-            cache_dir=cache_dir,
-            fingerprint=fingerprint,
-            force=force,
-        )
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(job, index, paper)
-            for index, paper in enumerate(papers)
-        ]
-        completed = as_completed(futures)
-        if show_progress:
-            from tqdm import tqdm
-
-            completed = tqdm(
-                completed, total=len(futures), desc="Rewriting papers"
-            )
-        for future in completed:
-            index, result = future.result()
-            results[index] = result
-    return [item for item in results if item is not None]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(job, index, paper)
+                for index, paper in enumerate(papers)
+            ]
+            for future in as_completed(futures):
+                index, result = future.result()
+                results[index] = result
+                _advance_progress(result.pmid)
+        return [item for item in results if item is not None]
+    finally:
+        if progress is not None:
+            progress.close()
 
 
 def get_rewriter(provider: str = "heuristic") -> TextRewriter:
