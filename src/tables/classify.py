@@ -10,7 +10,7 @@ from src.schemas import TableMode
 from src.tables.coords import (
     find_comparison_column,
     find_xyz_column_groups,
-    header_group_looks_like_contrast,
+    header_group_looks_like_label,
     looks_like_leading_omission,
     normalize_text,
     score_xyz_groups,
@@ -145,7 +145,7 @@ def infer_n_cols(table_element: etree._Element, headers: list[str]) -> int:
 
 
 def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
-    """True for a full-width banner row (contrast_spans_col signal)."""
+    """True for a full-width banner row (label_spans_col signal)."""
     tds = table_row.findall("./td")
     if not tds:
         return False
@@ -156,7 +156,7 @@ def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
             return False
         if looks_like_note_section(text):
             return False
-        if looks_like_non_contrast_banner(text):
+        if looks_like_non_map_banner(text):
             return False
         if colspan >= max(n_cols - 1, 1) or (n_cols >= 4 and colspan >= n_cols - 1):
             return True
@@ -166,7 +166,7 @@ def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
 
 
 def is_note_banner_row(table_row: etree._Element, n_cols: int) -> bool:
-    """Full-width row that only states absence of results (not a contrast)."""
+    """Full-width row that only states absence of results (not a map label)."""
     tds = table_row.findall("./td")
     if len(tds) != 1:
         return False
@@ -211,7 +211,7 @@ def has_section_rows(table_element: etree._Element, n_cols: int) -> bool:
 def has_nested_section_rows(table_element: etree._Element, n_cols: int) -> bool:
     """True if two real section banners appear with no data row between them.
 
-    Abbreviation banners like '(SF-W>AF-W)' do not count as nesting triggers as they are abbreviations of the contrast labels.
+    Abbreviation banners like '(SF-W>AF-W)' do not count as nesting triggers as they are abbreviations of the map labels.
     """
     tbody = table_element.find(".//tbody")
     if tbody is None:
@@ -222,7 +222,7 @@ def has_nested_section_rows(table_element: etree._Element, n_cols: int) -> bool:
             label = cell_text(table_row.find("./td"))
             if looks_like_abbreviation_section(label):
                 continue
-            # Only nest when the second consecutive banner is an inner contrast
+            # Only nest when the second consecutive banner is an inner map label
             # / (i)(ii) subsection — not two peer group banners.
             if prev_section and looks_like_inner_section(label):
                 return True
@@ -237,7 +237,7 @@ def has_nested_section_rows(table_element: etree._Element, n_cols: int) -> bool:
     return False
 
 
-_CONTRAST_LIKE = re.compile(
+_MAP_LABEL_OPERATOR = re.compile(
     r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
 )
 _SUBSECTION_LIKE = re.compile(r"^\(\s*([ivxlcdm]+|\d+)\s*\)", re.I)
@@ -246,26 +246,21 @@ _ABBREV_SECTION = re.compile(r"^\([^)]{1,40}\)$")
 _PARTICIPANT_BANNER = re.compile(
     r"(?i)^\(?\s*(participant|subject|patient|sub)\s*[:.]?\s*\d+"
 )
-_LOBE_BANNER = re.compile(
-    r"(?i)^\(?\s*(frontal|parietal|temporal|occipital|limbic|"
-    r"cerebellum|subcortical)\s*\)?$"
-)
 _NETWORK_BANNER = re.compile(
     r"(?i)\b("
     r"networks?|admn|ipdmn|spdmn|lvcen|rvcen|"
     r"default[\s-]*mode|salience\s+network|central\s+executive"
     r")\b"
 )
-_EMBEDDED_CONTRAST = re.compile(
+_EMBEDDED_MAP_LABEL = re.compile(
     r"(?i)^(.+?\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b)\s*\S+)"
     r"(?:\s+(.+))?$"
 )
 _ANATOMY_IN_CELL = re.compile(
-    r"(?i)\b(gyrus|cortex|lobe|precuneus|cuneus|insula|putamen|"
+    r"(?i)\b(gyrus|cortical|opercularis|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
     r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
-    r"temporal|frontal|parietal|occipital|cingulate)\b"
+    r"temporal|frontal|parietal|occipital|cingulate|limbic|cerebellum)\b"
 )
-
 
 _LETTERED_PEER_PREFIX = re.compile(r"^\(\s*[a-h]\s*\)\s*", re.I)
 
@@ -275,37 +270,37 @@ def strip_lettered_peer_prefix(text: str) -> str:
     return _LETTERED_PEER_PREFIX.sub("", normalize_text(text)).strip()
 
 
-def looks_like_contrast_label(text: str) -> bool:
-    """Heuristic: task contrast labels usually contain a comparison operator."""
-    return bool(_CONTRAST_LIKE.search(normalize_text(text)))
+def looks_like_map_label(text: str) -> bool:
+    """Heuristic: map-identity labels usually contain a comparison operator."""
+    return bool(_MAP_LABEL_OPERATOR.search(normalize_text(text)))
 
 
-def looks_like_non_contrast_banner(text: str) -> bool:
-    """True for network / participant / lobe banners that are not contrast labels."""
+def looks_like_non_map_banner(text: str) -> bool:
+    """True for network / participant / lobe banners that are not map labels."""
     t = normalize_text(text)
     if not t:
         return False
     if looks_like_abbreviation_section(t) or looks_like_inner_section(t):
         return False
-    if _PARTICIPANT_BANNER.search(t) or _LOBE_BANNER.match(t):
+    if _PARTICIPANT_BANNER.search(t) or _ANATOMY_IN_CELL.match(t):
         return True
     return bool(_NETWORK_BANNER.search(t))
 
 
-def extract_cell_contrast_label(text: str) -> str | None:
-    """Contrast prefix in a mixed anatomy cell, or None if the cell is not a contrast.
+def extract_cell_map_label(text: str) -> str | None:
+    """Map-identity prefix in a mixed anatomy cell, or None if the cell is not a label.
 
     Args:
-        text (str): Body cell, often a contrast plus a region name.
+        text (str): Body cell, often a map label plus a region name.
 
     Returns:
-        str | None: Contrast label to carry forward, or None to keep the previous label.
+        str | None: Map label to carry forward, or None to keep the previous label.
     """
     t = normalize_text(text)
     if not t:
         return None
-    if looks_like_contrast_label(t):
-        matched = _EMBEDDED_CONTRAST.match(t)
+    if looks_like_map_label(t):
+        matched = _EMBEDDED_MAP_LABEL.match(t)
         if matched is None:
             return t
         return normalize_text(matched.group(1))
@@ -315,7 +310,7 @@ def extract_cell_contrast_label(text: str) -> str | None:
 
 
 def looks_like_abbreviation_section(text: str) -> bool:
-    """True for alias banners like '(SF-W>AF-W)' after a long contrast title."""
+    """True for alias banners like '(SF-W>AF-W)' after a long map-label title."""
     t = normalize_text(text)
     if not t or not _ABBREV_SECTION.match(t):
         return False
@@ -326,11 +321,11 @@ def looks_like_abbreviation_section(text: str) -> bool:
 
 
 def looks_like_inner_section(text: str) -> bool:
-    """Inner banner under a group: contrast operators or (i)/(ii) subsections."""
+    """Inner banner under a group: map-label operators or (i)/(ii) subsections."""
     t = normalize_text(text)
     if looks_like_abbreviation_section(t):
         return False
-    if looks_like_contrast_label(t):
+    if looks_like_map_label(t):
         return True
     return bool(_SUBSECTION_LIKE.match(t))
 
@@ -412,14 +407,14 @@ def expand_tbody_grid(
     return grid
 
 
-def find_rowspan_contrast_column(
+def find_rowspan_label_column(
     table_element: etree._Element,
     n_cols: int,
     headers: list[str] | None = None,
 ) -> int | None:
-    """Column whose cells use rowspan to label multiple data rows as one contrast.
+    """Column whose cells use rowspan to label multiple data rows as one map.
 
-    Prefers non-numeric, contrast-like labels. Ignores cluster-size style
+    Prefers non-numeric, map-like labels. Ignores cluster-size style
     numeric rowspans. Header keywords (Contrast/Protocols/…) are a boost only.
     """
     tbody = table_element.find(".//tbody")
@@ -450,8 +445,8 @@ def find_rowspan_contrast_column(
                     occupied_row.extend([False] * extra)
                 scores.extend([0.0] * extra)
             if rowspan >= 2 and text and not _looks_numeric_or_ns(text):
-                # Only score contrast-like labels; ignore anatomy rowspans
-                if looks_like_contrast_label(text):
+                # Only score map-like labels; ignore anatomy rowspans
+                if looks_like_map_label(text):
                     scores[column_index] += 2.0 * rowspan
                 elif headers and column_index < len(headers) and find_comparison_column(
                     [headers[column_index]]
@@ -482,13 +477,13 @@ def find_rowspan_contrast_column(
     return None
 
 
-def find_contrast_span_column(
+def find_label_span_column(
     table_element: etree._Element,
     n_cols: int,
     headers: list[str] | None = None,
 ) -> int | None:
-    """Column index for contrast_spans_row: rowspan first, else header keyword."""
-    rowspan_column = find_rowspan_contrast_column(table_element, n_cols, headers=headers)
+    """Column index for label_spans_row: rowspan first, else header keyword."""
+    rowspan_column = find_rowspan_label_column(table_element, n_cols, headers=headers)
     if rowspan_column is not None:
         return rowspan_column
     if headers:
@@ -496,19 +491,19 @@ def find_contrast_span_column(
     return None
 
 
-def is_headers_contrast_layout(
+def is_headers_label_layout(
     headers: list[str],
     xyz_groups: list[tuple[int, int, int]],
 ) -> bool:
-    """True when multiple xyz groups carry distinct contrast/condition headers."""
+    """True when multiple xyz groups carry distinct map-identity headers."""
     if len(xyz_groups) < 2 or not headers:
         return False
     stems = [xyz_group_stem(headers, group) for group in xyz_groups]
     stems = [stem for stem in stems if stem]
     if len(set(stems)) < 2:
         return False
-    contrastish = sum(1 for stem in stems if header_group_looks_like_contrast(stem))
-    return contrastish >= 2
+    labelish = sum(1 for stem in stems if header_group_looks_like_label(stem))
+    return labelish >= 2
 
 
 def classify_table(
@@ -516,7 +511,7 @@ def classify_table(
     *,
     headers: list[str] | None = None,
 ) -> tuple[TableMode, int | None, list[tuple[int, int, int]]]:
-    """Classify table mode and return (mode, contrast_col, xyz_groups)."""
+    """Classify table mode and return (mode, label_col, xyz_groups)."""
     headers = headers if headers is not None else get_headers(table_element)
     n_cols = infer_n_cols(table_element, headers)
     xyz_groups = find_xyz_column_groups(headers) if headers else []
@@ -524,25 +519,25 @@ def classify_table(
 
     sections = has_section_rows(table_element, n_cols)
     nested_sections = has_nested_section_rows(table_element, n_cols) if sections else False
-    contrast_col = find_contrast_span_column(table_element, n_cols, headers=headers)
+    label_col = find_label_span_column(table_element, n_cols, headers=headers)
 
     # Priority (agreed taxonomy):
-    # 1. headers_contrast — only when body does not already define leaves
+    # 1. headers_label — only when body does not already define leaves
     # 2. two_level — nested banners, or banner + span column
-    # 3. contrast_spans_row — rowspan / carry-forward column
-    # 4. contrast_spans_col — flat banner rows
-    # 5. single_contrast
-    headers_contrast = is_headers_contrast_layout(headers, xyz_groups)
+    # 3. label_spans_row — rowspan / carry-forward column
+    # 4. label_spans_col — flat banner rows
+    # 5. single_map
+    headers_label = is_headers_label_layout(headers, xyz_groups)
 
-    if headers_contrast and not sections and contrast_col is None:
-        mode = TableMode.HEADERS_CONTRAST
-    elif nested_sections or (sections and contrast_col is not None):
+    if headers_label and not sections and label_col is None:
+        mode = TableMode.HEADERS_LABEL
+    elif nested_sections or (sections and label_col is not None):
         mode = TableMode.TWO_LEVEL
-    elif contrast_col is not None:
-        mode = TableMode.CONTRAST_SPANS_ROW
+    elif label_col is not None:
+        mode = TableMode.LABEL_SPANS_ROW
     elif sections:
-        mode = TableMode.CONTRAST_SPANS_COL
+        mode = TableMode.LABEL_SPANS_COL
     else:
-        mode = TableMode.SINGLE_CONTRAST
+        mode = TableMode.SINGLE_MAP
 
-    return mode, contrast_col, xyz_groups
+    return mode, label_col, xyz_groups

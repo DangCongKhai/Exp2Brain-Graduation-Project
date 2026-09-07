@@ -10,7 +10,12 @@ from src.ids import resolve_tables_xml
 from lxml import etree
 
 from src.schemas import ComparisonLabelHint, TableMode, TableStructureHint
-from src.tables.parse_blocks import parse_table_by_id, parse_table_element
+from src.tables.parse_blocks import (
+    extract_table_wrap_notes,
+    iter_extracted_tables,
+    parse_table_by_id,
+    parse_table_element,
+)
 from src.tables.validate import as_coord_set, reconcile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -38,10 +43,10 @@ def _nq_index():
 
 
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
-def test_pmc3777707_table1_contrast_spans_row():
+def test_pmc3777707_table1_label_spans_row():
     parsed = _parse(24179785, "t0005")
     assert parsed is not None
-    assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
     assert len(parsed.blocks) == 2
     by_id = {b.block_id: b for b in parsed.blocks}
     assert "dev_sta" in by_id
@@ -65,10 +70,10 @@ def test_pmc3777707_table2_two_level():
 
 
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
-def test_pmc4281542_contrast_spans_col():
+def test_pmc4281542_label_spans_col():
     parsed = _parse(25552613, "BMJOPEN2014006411TB1")
     assert parsed is not None
-    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
     assert len(parsed.blocks) == 4
     outers = {b.labels.outer for b in parsed.blocks}
     assert outers == {
@@ -80,10 +85,10 @@ def test_pmc4281542_contrast_spans_col():
 
 
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
-def test_pmc4018444_single_contrast():
+def test_pmc4018444_single_map():
     parsed = _parse(24821143, "pone-0097502-t001")
     assert parsed is not None
-    assert parsed.mode == TableMode.SINGLE_CONTRAST
+    assert parsed.mode == TableMode.SINGLE_MAP
     assert len(parsed.blocks) == 1
     assert parsed.blocks[0].block_id == "default"
     assert len(parsed.blocks[0].coordinates) >= 1
@@ -93,7 +98,7 @@ def test_pmc4018444_single_contrast():
 def test_pmc2944687_triplet_column():
     parsed = _parse(20660419, "T1")
     assert parsed is not None
-    assert parsed.mode == TableMode.SINGLE_CONTRAST
+    assert parsed.mode == TableMode.SINGLE_MAP
     assert len(parsed.blocks) == 1
     assert parsed.xyz_groups == [(1, 1, 1)]
     assert (-8.0, 38.0, -16.0) in as_coord_set(parsed.union_coords())
@@ -141,10 +146,10 @@ def test_nested_banner_sections_28516421():
 
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
 def test_rowspan_contrast_28577338():
-    """Protocols/Contrasts column uses rowspan — contrast_spans_row."""
+    """Protocols/Contrasts column uses rowspan — label_spans_row."""
     parsed = _parse(28577338, "Tab2")
     assert parsed is not None
-    assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
     assert parsed.comparison_cols == [0]
     by_inner = {b.labels.inner: b for b in parsed.blocks}
     assert "CONV > WPHF" in by_inner
@@ -154,11 +159,11 @@ def test_rowspan_contrast_28577338():
 
 
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
-def test_headers_contrast_17712786():
+def test_headers_label_17712786():
     """Contrasts live in header parents of each xyz group; Tesla splits leaves."""
     parsed = _parse(17712786, "tbl5")
     assert parsed is not None
-    assert parsed.mode == TableMode.HEADERS_CONTRAST
+    assert parsed.mode == TableMode.HEADERS_LABEL
     assert len(parsed.xyz_groups) == 4
     keys = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
     assert any(o and "1.5" in o and i and "Words" in i for o, i in keys)
@@ -172,7 +177,7 @@ def test_skip_note_section_17133385():
     """Note banners must not create fake two_level nesting."""
     parsed = _parse(17133385, "tbl2")
     assert parsed is not None
-    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
     assert len(parsed.blocks) == 1
     assert parsed.blocks[0].labels.outer and "TLE" in parsed.blocks[0].labels.outer
     assert parsed.blocks[0].labels.inner is None
@@ -186,7 +191,7 @@ def test_abbreviation_banners_18682729():
     """'(SF-W>AF-W)' merges into prior banner; BA is not a contrast column."""
     parsed = _parse(18682729, "pone-0002868-t001")
     assert parsed is not None
-    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
     assert parsed.comparison_cols == []
     outers = {b.labels.outer for b in parsed.blocks}
     assert any(o and "Won>Lost" == o for o in outers)
@@ -241,7 +246,7 @@ def test_network_banners_are_not_two_level_and_same_contrast_merges():
     """Network chrome is ignored; repeated SR < HC peaks share one leaf."""
     table = etree.fromstring(_NETWORK_CONTRAST_TABLE)
     parsed = parse_table_element(table, table_id="T4")
-    assert parsed.mode == TableMode.CONTRAST_SPANS_COL
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
     assert len(parsed.blocks) == 1
     block = parsed.blocks[0]
     assert block.labels.outer == "SR < HC"
@@ -250,7 +255,7 @@ def test_network_banners_are_not_two_level_and_same_contrast_merges():
     assert (6.0, -54.0, 30.0) in block.coordinates
 
 
-def test_network_only_table_is_single_contrast():
+def test_network_only_table_is_single_map():
     table = etree.fromstring(
         """
         <table>
@@ -269,7 +274,7 @@ def test_network_only_table_is_single_contrast():
         """
     )
     parsed = parse_table_element(table, table_id="T3")
-    assert parsed.mode == TableMode.SINGLE_CONTRAST
+    assert parsed.mode == TableMode.SINGLE_MAP
     assert len(parsed.blocks) == 1
     assert parsed.blocks[0].block_id == "default"
     assert len(parsed.blocks[0].coordinates) == 2
@@ -310,7 +315,7 @@ def test_embedded_contrast_prefix_carries_forward():
         table,
         table_id="T2",
         structure_hint=TableStructureHint(
-            mode=TableMode.CONTRAST_SPANS_ROW,
+            mode=TableMode.LABEL_SPANS_ROW,
             comparison_cols=[0],
             has_comparison_cols=True,
             xyz_groups=[(3, 4, 5)],
@@ -321,7 +326,7 @@ def test_embedded_contrast_prefix_carries_forward():
             source="llm",
         ),
     )
-    assert parsed.mode == TableMode.CONTRAST_SPANS_ROW
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
     by_inner = {block.labels.inner: block for block in parsed.blocks}
     assert set(by_inner) == {"1-back Pre > Post", "Post > Pre"}
     assert (66.0, -52.0, -4.0) in by_inner["1-back Pre > Post"].coordinates
@@ -360,7 +365,7 @@ def test_two_comparison_cols_are_joined_into_one_label():
         table,
         table_id="T2cols",
         structure_hint=TableStructureHint(
-            mode=TableMode.CONTRAST_SPANS_ROW,
+            mode=TableMode.LABEL_SPANS_ROW,
             comparison_cols=[0, 1],
             has_comparison_cols=True,
             xyz_groups=[(3, 4, 5)],
@@ -372,4 +377,191 @@ def test_two_comparison_cols_are_joined_into_one_label():
     assert (66.0, -52.0, -4.0) in by_inner["1-back Pre > Post"].coordinates
     assert (-40.0, -50.0, 48.0) in by_inner["1-back Pre > Post"].coordinates
     assert (-48.0, 20.0, 8.0) in by_inner["2-back Pre > Post"].coordinates
+
+
+def test_anatomy_inners_do_not_split_a_contrast():
+    """Gyrus banners are chrome; CPH<PPH stays one leaf."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">CPH&lt;PPH</td></tr>
+            <tr><td colspan="4">Inferior Parietal Lobule (IL)</td></tr>
+            <tr><td>IL</td><td>-39</td><td>-39</td><td>45</td></tr>
+            <tr><td colspan="4">Postcentral Gyrus (CL)</td></tr>
+            <tr><td>CL</td><td>54</td><td>-24</td><td>45</td></tr>
+            <tr><td colspan="4">PPH&gt;HC</td></tr>
+            <tr><td colspan="4">Premotor cortex (IL)</td></tr>
+            <tr><td>IL</td><td>-18</td><td>-12</td><td>78</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t002")
+    by_outer = {block.labels.outer: block for block in parsed.blocks}
+    assert set(by_outer) == {"CPH<PPH", "PPH>HC"}
+    assert all(block.labels.inner is None for block in parsed.blocks)
+    assert by_outer["CPH<PPH"].coordinates == [
+        (-39.0, -39.0, 45.0),
+        (54.0, -24.0, 45.0),
+    ]
+    assert by_outer["PPH>HC"].coordinates == [(-18.0, -12.0, 78.0)]
+
+
+def test_region_abbreviation_banners_collapse_to_one_leaf():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">SMA</td></tr>
+            <tr><td>SMA</td><td>-8</td><td>-8</td><td>52</td></tr>
+            <tr><td colspan="4">SII</td></tr>
+            <tr><td>SII</td><td>-48</td><td>-22</td><td>16</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(
+        table,
+        table_id="T1",
+        caption="All movement conditions versus Rest.",
+    )
+    assert len(parsed.blocks) == 1
+    assert parsed.blocks[0].labels.outer is None
+    assert parsed.blocks[0].labels.inner is None
+    assert len(parsed.blocks[0].coordinates) == 2
+
+
+def test_sign_tail_correlations_are_two_leaves():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">Positive correlations</td></tr>
+            <tr><td>Visual cortex</td><td>21</td><td>-70</td><td>-8</td></tr>
+            <tr><td colspan="4">Negative correlations</td></tr>
+            <tr><td>Precentral gyrus</td><td>-9</td><td>11</td><td>49</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T2")
+    assert len(parsed.blocks) == 2
+    labels = {block.labels.outer for block in parsed.blocks}
+    assert labels == {"Positive correlations", "Negative correlations"}
+    assert all(len(block.coordinates) == 1 for block in parsed.blocks)
+
+
+def test_hemisphere_banners_collapse_to_one_leaf():
+    hemisphere = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">LEFT HEMISPHERE</td></tr>
+            <tr><td>IFG</td><td>-48</td><td>20</td><td>22</td></tr>
+            <tr><td colspan="4">RIGHT HEMISPHERE</td></tr>
+            <tr><td>IFG</td><td>33</td><td>20</td><td>-5</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed_hemisphere = parse_table_element(hemisphere, table_id="T1")
+    assert len(parsed_hemisphere.blocks) == 1
+    assert parsed_hemisphere.blocks[0].labels.outer is None
+    assert len(parsed_hemisphere.blocks[0].coordinates) == 2
+
+
+def test_lettered_banners_use_caption_clauses():
+    caption = (
+        "(a) Positive regression between hormones and BOLD during Social>Basic. "
+        "(b) Negative regression between age and BOLD during Social>Basic."
+    )
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">a.</td></tr>
+            <tr><td>Temporal cortex</td><td>-42</td><td>-8</td><td>-22</td></tr>
+            <tr><td colspan="4">b.</td></tr>
+            <tr><td>Medial prefrontal</td><td>-16</td><td>50</td><td>22</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="tbl5", caption=caption)
+    assert len(parsed.blocks) == 2
+    outers = [block.labels.outer or "" for block in parsed.blocks]
+    assert any("hormone" in outer.lower() for outer in outers)
+    assert any("age" in outer.lower() for outer in outers)
+
+
+_TABLES_XML_WITH_FOOT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<extracted-tables-set>
+  <extracted-table>
+    <table-id>t0010</table-id>
+    <table-label>Table 1</table-label>
+    <table-caption>ALFF differences</table-caption>
+    <original-table>
+      <table-wrap id="t0010">
+        <caption><p>ALFF differences</p></caption>
+        <table><tr><td>1</td></tr></table>
+        <table-wrap-foot>
+          <fn><p>CPI = chronic primary insomnia; HC = healthy controls.</p></fn>
+        </table-wrap-foot>
+      </table-wrap>
+    </original-table>
+  </extracted-table>
+  <extracted-table>
+    <table-id>t0015</table-id>
+    <table-label>Table 2</table-label>
+    <table-caption>No footnotes</table-caption>
+    <original-table>
+      <table-wrap id="t0015">
+        <caption><p>No footnotes</p></caption>
+        <table><tr><td>1</td></tr></table>
+      </table-wrap>
+    </original-table>
+  </extracted-table>
+</extracted-tables-set>
+"""
+
+
+def test_iter_extracted_tables_reads_table_wrap_foot(tmp_path):
+    path = tmp_path / "tables.xml"
+    path.write_text(_TABLES_XML_WITH_FOOT, encoding="utf-8")
+    by_id = {item["table_id"]: item for item in iter_extracted_tables(path)}
+    assert "CPI = chronic primary insomnia" in by_id["t0010"]["table_notes"]
+    assert by_id["t0015"]["table_notes"] == ""
+
+
+def test_extract_table_wrap_notes_truncates():
+    from lxml import etree as xml_etree
+
+    long_note = "CPI = chronic primary insomnia. " * 80
+    raw = (
+        "<extracted-table><original-table><table-wrap>"
+        f"<table-wrap-foot><fn><p>{long_note}</p></fn></table-wrap-foot>"
+        "</table-wrap></original-table></extracted-table>"
+    )
+    extracted = xml_etree.fromstring(raw)
+    notes = extract_table_wrap_notes(extracted)
+    assert len(notes) <= 801
+    assert notes.endswith("…")
+
 

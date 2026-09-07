@@ -15,6 +15,7 @@ from src.schemas import (
     TableSectionRole,
     TableStructureHint,
 )
+from src.tables.chrome import BannerKind, classify_banner_label, resolve_leaf_label
 from src.tables.classify import (
     cell_text,
     classify_table,
@@ -40,19 +41,23 @@ from src.tables.coords import (
     xyz_group_stem,
 )
 
+_TABLE_NOTES_MAX_CHARS = 800
+
 
 def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
     if mode == TableMode.TWO_LEVEL:
-        return slugify(f"{outer or 'section'}__{inner or 'contrast'}")
-    if mode == TableMode.HEADERS_CONTRAST:
+        if outer and inner:
+            return slugify(f"{outer}__{inner}")
+        return slugify(outer or inner)
+    if mode == TableMode.HEADERS_LABEL:
         if outer and inner:
             return slugify(f"{outer}__{inner}")
         return slugify(inner or outer)
-    if mode == TableMode.CONTRAST_SPANS_ROW:
+    if mode == TableMode.LABEL_SPANS_ROW:
         if outer and inner:
             return slugify(f"{outer}__{inner}")
         return slugify(inner)
-    if mode == TableMode.CONTRAST_SPANS_COL:
+    if mode == TableMode.LABEL_SPANS_COL:
         return slugify(outer)
     return "default"
 
@@ -109,6 +114,7 @@ def parse_table_element(
     table_id: str,
     table_label: str | None = None,
     caption: str | None = None,
+    table_notes: str = "",
     structure_hint: TableStructureHint | None = None,
 ) -> ParsedTable:
     """Parse one HTML/XML table into leaf experiment blocks with coordinates.
@@ -118,14 +124,15 @@ def parse_table_element(
         table_id (str): Stable table identifier from extracted-tables XML.
         table_label (str | None): Optional human-readable table label.
         caption (str | None): Optional caption text.
+        table_notes (str): Optional ``table-wrap-foot`` legend/abbreviations.
         structure_hint (TableStructureHint | None): Optional LLM/heuristic overlay.
 
     Returns:
         ParsedTable: Mode, blocks, coordinates, and a row-level debug trace.
     """
     headers = get_headers(table_element)
-    mode, contrast_col, xyz_groups = classify_table(table_element, headers=headers)
-    contrast_cols: list[int] = [contrast_col] if contrast_col is not None else []
+    mode, label_col, xyz_groups = classify_table(table_element, headers=headers)
+    label_cols: list[int] = [label_col] if label_col is not None else []
     n_cols = infer_n_cols(table_element, headers)
     structure_source = "heuristic"
 
@@ -135,7 +142,7 @@ def parse_table_element(
         if structure_hint.mode is not None:
             mode = structure_hint.mode
         if structure_hint.has_comparison_cols:
-            contrast_cols = list(structure_hint.comparison_cols)
+            label_cols = list(structure_hint.comparison_cols)
         if structure_hint.xyz_groups:
             xyz_groups = list(structure_hint.xyz_groups)
 
@@ -165,8 +172,9 @@ def parse_table_element(
             table_id=table_id,
             table_label=table_label,
             caption=caption,
+            table_notes=table_notes,
             mode=mode,
-            comparison_cols=contrast_cols,
+            comparison_cols=label_cols,
             xyz_groups=[],
             coordinate_space=detect_coordinate_space(
                 caption, table_label, " ".join(headers)
@@ -188,7 +196,7 @@ def parse_table_element(
     current_coords: list[tuple[float, float, float]] = []
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
-    nested_banner_mode = mode == TableMode.TWO_LEVEL and not contrast_cols
+    nested_banner_mode = mode == TableMode.TWO_LEVEL and not label_cols
 
     def flush() -> None:
         nonlocal current_coords, current_key
@@ -215,21 +223,30 @@ def parse_table_element(
             )
         )
 
-        
         current_coords = []
         current_key = None
 
     def set_key(key: tuple[str | None, str | None]) -> None:
         nonlocal current_key
-        if key[0] is None and key[1] is None and mode != TableMode.SINGLE_CONTRAST:
-            return
-        if mode == TableMode.CONTRAST_SPANS_ROW and key[1] is None:
-            return
-        if mode == TableMode.CONTRAST_SPANS_COL and key[0] is None:
-            return
-        if mode == TableMode.TWO_LEVEL and (key[0] is None or key[1] is None):
-            return
-        if mode == TableMode.HEADERS_CONTRAST and key[0] is None and key[1] is None:
+        outer, inner = key
+        if mode == TableMode.SINGLE_MAP:
+            key = (None, None)
+        elif mode == TableMode.LABEL_SPANS_COL:
+            key = (outer, None) if outer else (None, None)
+        elif mode == TableMode.LABEL_SPANS_ROW:
+            if inner is None:
+                return
+            key = (outer, inner)
+        elif mode == TableMode.TWO_LEVEL:
+            if outer is None and inner is None:
+                key = (None, None)
+            else:
+                key = (outer, inner)
+        elif mode == TableMode.HEADERS_LABEL:
+            if outer is None and inner is None:
+                return
+            key = (outer, inner)
+        else:
             return
 
         if current_key is None:
@@ -239,13 +256,13 @@ def parse_table_element(
             current_key = key
 
     def ensure_block() -> None:
-        if mode == TableMode.SINGLE_CONTRAST:
+        if mode == TableMode.SINGLE_MAP:
             set_key((None, None))
-        elif mode == TableMode.CONTRAST_SPANS_COL:
+        elif mode == TableMode.LABEL_SPANS_COL:
             set_key((outer_label, None))
-        elif mode == TableMode.CONTRAST_SPANS_ROW:
+        elif mode == TableMode.LABEL_SPANS_ROW:
             set_key((None, inner_label))
-        elif mode == TableMode.HEADERS_CONTRAST:
+        elif mode == TableMode.HEADERS_LABEL:
             return  # handled per xyz group
         else:
             set_key((outer_label, inner_label))
@@ -259,17 +276,34 @@ def parse_table_element(
             last_was_section = True
             return
 
+        kind = classify_banner_label(label)
+        if kind == BannerKind.LETTERED:
+            resolved = resolve_leaf_label(label, caption)
+            if resolved is None:
+                last_was_section = False
+                return
+            flush()
+            outer_label = resolved
+            inner_label = None
+            last_was_section = True
+            return
+
+        resolved = resolve_leaf_label(label, caption)
+        if resolved is None:
+            last_was_section = False
+            return
+
         flush()
         if nested_banner_mode:
             if last_was_section:
-                inner_label = label
-            elif outer_label is not None and looks_like_inner_section(label):
-                inner_label = label
+                inner_label = resolved
+            elif outer_label is not None and looks_like_inner_section(resolved):
+                inner_label = resolved
             else:
-                outer_label = label
+                outer_label = resolved
                 inner_label = None
         else:
-            outer_label = label
+            outer_label = resolved
             inner_label = None
         last_was_section = True
 
@@ -278,8 +312,8 @@ def parse_table_element(
         if not peaks:
             return
         ensure_block()
-        if current_key is not None or mode == TableMode.SINGLE_CONTRAST:
-            if mode == TableMode.SINGLE_CONTRAST and current_key is None:
+        if current_key is not None or mode == TableMode.SINGLE_MAP:
+            if mode == TableMode.SINGLE_MAP and current_key is None:
                 current_key = (None, None)
             current_coords.extend(peaks)
 
@@ -332,8 +366,20 @@ def parse_table_element(
                 )
                 continue
             if hinted.role == TableSectionRole.INNER:
+                resolved = resolve_leaf_label(label, caption)
+                if resolved is None:
+                    last_was_section = False
+                    row_trace.append(
+                        {
+                            "row": row_index,
+                            "type": "section",
+                            "outer": outer_label,
+                            "inner": inner_label,
+                        }
+                    )
+                    continue
                 flush()
-                inner_label = label
+                inner_label = resolved
                 last_was_section = True
                 row_trace.append(
                     {
@@ -390,26 +436,28 @@ def parse_table_element(
 
         last_was_section = False
 
-        if mode in (TableMode.CONTRAST_SPANS_ROW, TableMode.TWO_LEVEL):
-            contrast_label = None
+        if mode in (TableMode.LABEL_SPANS_ROW, TableMode.TWO_LEVEL):
+            map_label = None
             if row_index in comparison_label_by_row:
-                contrast_label = comparison_label_by_row[row_index]
+                map_label = comparison_label_by_row[row_index]
             elif comparison_label_by_row:
-                contrast_label = None
-            elif contrast_cols:
-                contrast_label = _join_comparison_cells(cells, contrast_cols) or None
-            if contrast_label and contrast_label != inner_label:
+                map_label = None
+            elif label_cols:
+                map_label = _join_comparison_cells(cells, label_cols) or None
+            if map_label:
+                map_label = resolve_leaf_label(map_label, caption)
+            if map_label and map_label != inner_label:
                 flush()
-                inner_label = contrast_label
+                inner_label = map_label
 
-        if mode == TableMode.HEADERS_CONTRAST:
+        if mode == TableMode.HEADERS_LABEL:
             peaks = append_header_group_peaks(cells)
         elif (
-            mode == TableMode.CONTRAST_SPANS_ROW
+            mode == TableMode.LABEL_SPANS_ROW
             and len(xyz_groups) > 1
             and len({s for s in group_labels if s}) >= 2
         ):
-            # Row contrast × header group (e.g. 1.5 T / 3 T)
+            # Row label × header group (e.g. 1.5 T / 3 T)
             peaks = []
             for group, stem in zip(xyz_groups, group_labels):
                 peak = extract_xyz_from_cells(cells, group)
@@ -439,7 +487,7 @@ def parse_table_element(
 
     flush()
 
-    if mode == TableMode.SINGLE_CONTRAST and not blocks and current_coords:
+    if mode == TableMode.SINGLE_MAP and not blocks and current_coords:
         blocks.append(
             LeafBlock(
                 block_id="default",
@@ -452,8 +500,9 @@ def parse_table_element(
         table_id=table_id,
         table_label=table_label,
         caption=caption,
+        table_notes=table_notes,
         mode=mode,
-        comparison_cols=contrast_cols,
+        comparison_cols=label_cols,
         xyz_groups=list(xyz_groups),
         coordinate_space=coordinate_space,
         blocks=blocks,
@@ -467,17 +516,52 @@ def load_extracted_tables(tables_xml_path: Path | str) -> list[etree._Element]:
     return list(tree.iterfind(".//extracted-table"))
 
 
+def _local_tag_name(tag: str) -> str:
+    return tag.split("}")[-1] if "}" in tag else tag
+
+
+def extract_table_wrap_notes(extracted: etree._Element) -> str:
+    """Return ``table-wrap-foot`` text from a pubget extracted-table node.
+
+    Args:
+        extracted (etree._Element): One ``<extracted-table>`` element.
+
+    Returns:
+        str: Normalized footnote/legend text, truncated to 800 characters.
+    """
+    wrap = None
+    for element in extracted.iter():
+        if _local_tag_name(element.tag) == "table-wrap":
+            wrap = element
+            break
+    if wrap is None:
+        return ""
+    foot = None
+    for element in wrap.iter():
+        if _local_tag_name(element.tag) == "table-wrap-foot":
+            foot = element
+            break
+    if foot is None:
+        return ""
+    text = " ".join("".join(foot.itertext()).split())
+    if len(text) > _TABLE_NOTES_MAX_CHARS:
+        return text[:_TABLE_NOTES_MAX_CHARS].rstrip() + "…"
+    return text
+
+
 def iter_extracted_tables(
     tables_xml_path: Path | str,
 ) -> Generator[dict[str, Any], None, None]:
     """Yield one dict per extractable ``<table>`` in tables.xml.
 
-    Each item has keys ``table_element``, ``table_id``, ``table_label``, ``caption``.
+    Each item has keys ``table_element``, ``table_id``, ``table_label``,
+    ``caption``, ``table_notes``.
     """
     for extracted in load_extracted_tables(tables_xml_path):
         table_id = extracted.findtext("table-id") or ""
         table_label = extracted.findtext("table-label")
         caption = extracted.findtext("table-caption")
+        table_notes = extract_table_wrap_notes(extracted)
         table_element = extracted.find(".//original-table//{*}table")
         if table_element is None:
             table_element = extracted.find(".//transformed-table//{*}table")
@@ -488,6 +572,7 @@ def iter_extracted_tables(
             "table_id": table_id,
             "table_label": table_label,
             "caption": caption,
+            "table_notes": table_notes,
         }
 
 
@@ -499,6 +584,7 @@ def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:
             table_id=extracted["table_id"],
             table_label=extracted["table_label"],
             caption=extracted["caption"],
+            table_notes=extracted.get("table_notes") or "",
         )
         for extracted in iter_extracted_tables(tables_xml_path)
     ]

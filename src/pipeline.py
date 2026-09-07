@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import random
 import shutil
 import time
@@ -14,15 +15,23 @@ from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 
+from src.ai.base import TokenUsage, UsageMeter
 from src.ids import load_pmcid_paths, resolve_article_paths
 from src.inventory import (
     build_inventory,
     coords_index_from_df,
     load_neuroquery_coords,
+    load_paper_keywords,
     read_jsonl,
     write_jsonl,
 )
-from src.schemas import BlockTextBundle, ExperimentBlockRecord, ValidationStatus
+from src.schemas import (
+    BlockLabels,
+    BlockTextBundle,
+    ExperimentBlockRecord,
+    PaperTextBundle,
+    ValidationStatus,
+)
 from src.tables.llm_structure import (
     extract_table_structure,
     hint_from_cache_entry,
@@ -45,8 +54,17 @@ from src.tables.validate import (
     write_quarantine,
 )
 from src.text.extract_methods import cache_methods, extract_results_mentions
-from src.text.llm_rewrite import flatten_text, get_rewriter, load_anatomy_lexicon, quality_ok
-
+from src.text.llm_rewrite import (
+    block_text_key,
+    flatten_text,
+    get_rewriter,
+    has_region_leakage,
+    load_anatomy_lexicon,
+    quality_ok,
+    reject_title_as_task,
+    rewrite_cache_fingerprint,
+    rewrite_cached_papers
+)
 logger = logging.getLogger(__name__)
 
 
@@ -109,6 +127,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     n_llm_structure = 0
     n_llm_structure_exact = 0
     n_llm_structure_cache_hits = 0
+    structure_usage_meter = UsageMeter()
 
     llm_client = None
     structure_cache_tables: dict[str, dict] = {}
@@ -171,11 +190,13 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 matched_table_id = table_id
                 matched_table_label = None
                 matched_caption = None
+                matched_table_notes = ""
                 for candidate in iter_extracted_tables(tables_xml):
                     candidate_table_element = candidate["table_element"]
                     candidate_table_id = candidate["table_id"]
                     candidate_table_label = candidate["table_label"]
                     candidate_caption = candidate["caption"]
+                    candidate_table_notes = candidate.get("table_notes") or ""
 
                     label = (candidate_table_label or "").lower().replace(".", "")
                     name = (item.get("table_name") or "").lower().replace(".", "")
@@ -184,11 +205,13 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                         matched_table_id = candidate_table_id
                         matched_table_label = candidate_table_label
                         matched_caption = candidate_caption
+                        matched_table_notes = candidate_table_notes
                         parsed = parse_table_element(
                             matched_table_element,
                             table_id=matched_table_id,
                             table_label=matched_table_label,
                             caption=matched_caption,
+                            table_notes=matched_table_notes,
                         )
                         break
 
@@ -228,6 +251,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                 matched_table_element,
                                 caption=matched_caption,
                                 client=llm_client,
+                                usage_meter=structure_usage_meter,
                             )
                             hint_from_cache = False
 
@@ -241,6 +265,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                 table_id=matched_table_id,
                                 table_label=matched_table_label,
                                 caption=matched_caption,
+                                table_notes=matched_table_notes,
                                 structure_hint=hint,
                             )
                             result = reconcile(parsed, expected)
@@ -344,6 +369,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             parsed.coordinate_space if parsed else "unknown"
                         ),
                         "caption": parsed.caption if parsed else None,
+                        "table_notes": parsed.table_notes if parsed else "",
                         "validation_status": result["status"],
                         "granularity": "table",
                     }
@@ -368,8 +394,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     "n_coordinates": len(block.coordinates),
                     "coordinate_space": parsed.coordinate_space,
                     "caption": parsed.caption,
+                    "table_notes": parsed.table_notes,
                     "validation_status": ValidationStatus.EXACT_MATCH.value,
-                    "granularity": "contrast",
+                    "granularity": "effect",
                 }
             )
 
@@ -449,6 +476,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "n_llm_structure": n_llm_structure,
         "n_llm_structure_exact": n_llm_structure_exact,
         "n_llm_structure_cache_hits": n_llm_structure_cache_hits,
+        "llm_structure": structure_usage_meter.job("structure"),
         "parse_time": f"{t2 - t1:.2f} seconds",
     }
     (repo / "data/processed/parse_metrics.json").write_text(
@@ -457,8 +485,32 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     print(json.dumps(metrics, indent=2))
 
 
+def _salvage_region_leakage(structured, lexicon: set[str]):
+    """Clear slots that mention anatomy or coordinates. Do not invent a task.
+
+    Args:
+        structured: Current structured text that failed the leakage check.
+        lexicon (set[str]): Anatomy terms used by ``has_region_leakage``.
+
+    Returns:
+        The same object, with leaking slots blanked.
+    """
+    for field_name in (
+        "task",
+        "subjects",
+        "stimuli",
+        "experimental_effect",
+        "group_comparison",
+    ):
+        value = getattr(structured, field_name)
+        if value and has_region_leakage(value, lexicon):
+            setattr(structured, field_name, "")
+    return structured
+
+
 def step_text(args: argparse.Namespace) -> None:
-    logger.info("Starting text step")
+    logger.info("Starting constructing text for experiment blocks")
+    t1 = time.time()
     repo = Path(args.repo_root)
     path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
     parsed_blocks = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
@@ -472,6 +524,7 @@ def step_text(args: argparse.Namespace) -> None:
     )
     lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
     rewriter = get_rewriter(args.rewriter)
+    rewrite_usage_meter = UsageMeter()
 
     # Prefetch methods once per PMID
     methods_by_pmid: dict[int, dict] = {}
@@ -480,8 +533,11 @@ def step_text(args: argparse.Namespace) -> None:
         int(block["pmid"]): int(block["pmcid"]) for block in parsed_blocks
     }
     tables_by_pmid: dict[int, set[str]] = defaultdict(set)
+    rows_by_pmid: dict[int, list[dict]] = defaultdict(list)
     for block in parsed_blocks:
-        tables_by_pmid[int(block["pmid"])].add(str(block["table_id"]))
+        pmid = int(block["pmid"])
+        tables_by_pmid[pmid].add(str(block["table_id"]))
+        rows_by_pmid[pmid].append(block)
 
     for index, (pmid, pmcid) in enumerate(unique_pmids.items()):
         article_xml, _tables = resolve_article_paths(
@@ -513,56 +569,137 @@ def step_text(args: argparse.Namespace) -> None:
                 len(unique_pmids),
             )
 
+    rewrite_cache_dir = repo / "data/processed/rewrite_cache"
+    rewrite_model = str(
+        getattr(getattr(rewriter, "client", None), "model", "") or ""
+    )
+    rewrite_fingerprint = rewrite_cache_fingerprint(
+        rewriter_kind=args.rewriter,
+        model=rewrite_model,
+    )
+    force_rewrite = bool(getattr(args, "force_rewrite", False))
+    rewrite_workers = max(1, int(getattr(args, "rewrite_workers", 1) or 1))
+
+    papers: list[PaperTextBundle] = []
+    paper_rows: list[tuple[int, list[dict]]] = []
+    for pmid, rows in rows_by_pmid.items():
+        methods = methods_by_pmid.get(
+            pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
+        )
+        pmcid = int(rows[0]["pmcid"])
+        paper_blocks = []
+        for row in rows:
+            labels = row.get("block_labels") or {}
+            paper_blocks.append(
+                BlockTextBundle(
+                    pmid=pmid,
+                    pmcid=pmcid,
+                    table_id=str(row["table_id"]),
+                    block_id=str(row["block_id"]),
+                    block_labels=BlockLabels(
+                        outer=labels.get("outer"), inner=labels.get("inner")
+                    ),
+                    caption=row.get("caption"),
+                    table_notes=row.get("table_notes") or "",
+                )
+            )
+        papers.append(
+            PaperTextBundle(
+                pmid=pmid,
+                pmcid=pmcid,
+                title=methods.get("title", ""),
+                abstract_excerpt=(methods.get("abstract") or "")[:400],
+                methods_excerpt=methods.get("methods_excerpt", ""),
+                blocks=paper_blocks,
+            )
+        )
+        paper_rows.append((pmid, rows))
+
+    rewrite_results = rewrite_cached_papers(
+        papers,
+        rewriter=rewriter,
+        cache_dir=rewrite_cache_dir,
+        fingerprint=rewrite_fingerprint,
+        force=force_rewrite,
+        max_workers=rewrite_workers,
+        show_progress=True,
+    )
+    structured_by_key: dict[tuple[int, str, str], object] = {}
+    n_rewrite_cache_hits = 0
+    n_task_title_rejected = 0
+    n_task_retries = 0
+    n_table_rewrites = 0
+    n_table_name_retries = 0
+    for (pmid, rows), result in zip(paper_rows, rewrite_results):
+        if result.cache_hit:
+            n_rewrite_cache_hits += 1
+        n_task_title_rejected += result.n_task_title_rejected
+        n_task_retries += result.n_task_retries
+        n_table_rewrites += result.n_table_rewrites
+        n_table_name_retries += result.n_table_name_retries
+        if result.usage_paper and int(result.usage_paper.get("n_calls") or 0) > 0:
+            rewrite_usage_meter.add(
+                TokenUsage(
+                    **{
+                        key: result.usage_paper[key]
+                        for key in TokenUsage.model_fields
+                        if key in result.usage_paper
+                    }
+                ),
+                job="rewrite_paper",
+            )
+        if result.usage_table and int(result.usage_table.get("n_calls") or 0) > 0:
+            rewrite_usage_meter.add(
+                TokenUsage(
+                    **{
+                        key: result.usage_table[key]
+                        for key in TokenUsage.model_fields
+                        if key in result.usage_table
+                    }
+                ),
+                job="rewrite_table",
+            )
+        for row in rows:
+            key = block_text_key(str(row["table_id"]), str(row["block_id"]))
+            structured_by_key[(pmid, str(row["table_id"]), str(row["block_id"]))] = (
+                result.blocks[key]
+            )
     out_records = []
     rejected = []
     for row in parsed_blocks:
         pmid = int(row["pmid"])
-        pmcid = int(row["pmcid"])
+        structured = structured_by_key[
+            (pmid, str(row["table_id"]), str(row["block_id"]))
+        ]
         methods = methods_by_pmid.get(
             pmid, {"title": "", "abstract": "", "methods_excerpt": ""}
         )
-        results_excerpt = results_by_key.get((pmid, str(row["table_id"])), "")
-
-        labels = row.get("block_labels") or {}
-        from src.schemas import BlockLabels
-
-        bundle = BlockTextBundle(
-            pmid=pmid,
-            pmcid=pmcid,
-            table_id=str(row["table_id"]),
-            block_id=str(row["block_id"]),
-            block_labels=BlockLabels(
-                outer=labels.get("outer"), inner=labels.get("inner")
-            ),
-            caption=row.get("caption"),
-            methods_excerpt=methods.get("methods_excerpt", ""),
-            results_excerpt=results_excerpt,
-            title=methods.get("title", ""),
-            abstract_excerpt=(methods.get("abstract") or "")[:400],
-        )
-        structured = rewriter.rewrite(bundle)
         text = flatten_text(structured)
-        ok, reason = quality_ok(text, lexicon)
+        require_task = args.rewriter not in {"heuristic"}
+        ok, reason = quality_ok(
+            structured, lexicon, require_task=require_task
+        )
         if not ok and reason == "region_leakage":
-            structured.task_description = (
-                f"fMRI experiment examining the contrast "
-                f"{structured.contrast_description}."
-            )
+            structured = _salvage_region_leakage(structured, lexicon)
+            reject_title_as_task(structured, methods.get("title", ""))
             text = flatten_text(structured)
-            ok, reason = quality_ok(text, lexicon)
+            ok, reason = quality_ok(
+                structured, lexicon, require_task=require_task
+            )
 
+        results_excerpt = results_by_key.get((pmid, str(row["table_id"])), "")
         record = {
             **row,
             "text": text,
             "text_structured": structured.model_dump(),
             "text_sources": {
-                "caption": bundle.caption,
-                "methods_excerpt": bundle.methods_excerpt[:500],
+                "caption": row.get("caption"),
+                "methods_excerpt": (methods.get("methods_excerpt") or "")[:500],
                 "results_excerpt": results_excerpt,
-                "title": bundle.title,
-                "abstract_excerpt": bundle.abstract_excerpt,
+                "title": methods.get("title", ""),
+                "abstract_excerpt": (methods.get("abstract") or "")[:400],
             },
-            "granularity": "contrast",
+            "granularity": "effect",
             "text_quality": reason,
         }
         if ok:
@@ -572,67 +709,124 @@ def step_text(args: argparse.Namespace) -> None:
 
     write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
     write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
-    print(
-        json.dumps(
-            {"n_kept": len(out_records), "n_rejected": len(rejected)},
-            indent=2,
-        )
+    t2 = time.time()
+    logger.info("Text step completed in %s seconds", t2 - t1)
+    text_metrics = {
+        "n_workers": rewrite_workers,
+        "n_kept": len(out_records),
+        "n_rejected": len(rejected),
+        "n_papers": len(rows_by_pmid),
+        "n_task_title_rejected": n_task_title_rejected,
+        "n_task_retries": n_task_retries,
+        "n_table_rewrites": n_table_rewrites,
+        "n_table_name_retries": n_table_name_retries,
+        "n_rewrite_cache_hits": n_rewrite_cache_hits,
+        "llm_rewrite_paper": rewrite_usage_meter.job("rewrite_paper"),
+        "llm_rewrite_table": rewrite_usage_meter.job("rewrite_table"),
+        "text_step_time": f"{t2 - t1:.2f} seconds",
+    }
+    (repo / "data/processed/text_metrics.json").write_text(
+        json.dumps(text_metrics, indent=2), encoding="utf-8"
     )
+    print(json.dumps(text_metrics, indent=2))
+
+
+def _take_papers_until_blocks(
+    ordered: list[int],
+    by_pmid: dict[int, list[dict]],
+    n_blocks: int,
+) -> tuple[list[int], list[int]]:
+    taken: list[int] = []
+    count = 0
+    index = 0
+    while index < len(ordered) and count < n_blocks:
+        pmid = ordered[index]
+        taken.append(pmid)
+        count += len(by_pmid[pmid])
+        index += 1
+    return taken, ordered[index:]
 
 
 def assign_splits(
     records: list[dict],
     *,
     seed: int = 42,
-    ratios: tuple[float, float, float] = (0.8, 0.1, 0.1),
-) -> list[dict]:
-    """Assign train/val/test splits by PMID (all blocks of a paper stay together).
+    test_ratio: float = 0.10,
+    val_ratio: float = 0.15,
+    kept_keywords_by_pmid: dict[int, list[str]] | None = None,
+) -> tuple[list[dict], dict]:
+    """Test-first keyword hold-out split; papers stay in one split.
 
     Args:
         records (list[dict]): Experiment-block records to split.
-        seed (int): RNG seed for reproducible shuffling.
-        ratios (tuple[float, float, float]): Train, validation, test fractions.
+        seed (int): RNG seed for shuffling papers.
+        test_ratio (float): Fill test with whole papers until this share of
+            original blocks is reached.
+        val_ratio (float): Fill val from the post-drop remainder using this
+            share of leftover blocks.
+        kept_keywords_by_pmid (dict[int, list[str]] | None): Split keywords per paper.
 
     Returns:
-        list[dict]: Copies of records with a ``split`` field set.
+        tuple[list[dict], dict]: Kept records with ``split`` set, plus drop stats.
     """
     by_pmid: dict[int, list[dict]] = defaultdict(list)
     for record in records:
         by_pmid[int(record["pmid"])].append(record)
 
-    pmids = sorted(by_pmid.keys())
+    kept_keywords_by_pmid = kept_keywords_by_pmid or {}
+    ordered = sorted(by_pmid.keys())
     rng = random.Random(seed)
-    rng.shuffle(pmids)
+    rng.shuffle(ordered)
 
-    # Stratify lightly by block count buckets
-    pmids.sort(key=lambda pmid: len(by_pmid[pmid]))
-    # re-shuffle within terciles
-    n = len(pmids)
-    chunks = [pmids[: n // 3], pmids[n // 3 : 2 * n // 3], pmids[2 * n // 3 :]]
-    ordered = []
-    for chunk in chunks:
-        rng.shuffle(chunk)
-        ordered.extend(chunk)
+    n_original = len(records)
+    n_test_target = math.ceil(test_ratio * n_original) if n_original else 0
+    test_pmids, leftover = _take_papers_until_blocks(
+        ordered, by_pmid, n_test_target
+    )
+    test_keywords: set[str] = set()
+    for pmid in test_pmids:
+        test_keywords.update(kept_keywords_by_pmid.get(pmid) or [])
 
-    n_train = int(len(ordered) * ratios[0])
-    n_val = int(len(ordered) * ratios[1])
-    split_of = {}
-    for index, pmid in enumerate(ordered):
-        if index < n_train:
-            split_of[pmid] = "train"
-        elif index < n_train + n_val:
-            split_of[pmid] = "val"
+    filtered: list[int] = []
+    dropped_pmids: list[int] = []
+    for pmid in leftover:
+        paper_keywords = set(kept_keywords_by_pmid.get(pmid) or [])
+        if paper_keywords and paper_keywords & test_keywords:
+            dropped_pmids.append(pmid)
         else:
-            split_of[pmid] = "test"
+            filtered.append(pmid)
 
-    out = []
+    n_remainder = sum(len(by_pmid[pmid]) for pmid in filtered)
+    n_val_target = math.ceil(val_ratio * n_remainder) if n_remainder else 0
+    val_pmids, train_pmids = _take_papers_until_blocks(
+        filtered, by_pmid, n_val_target
+    )
+    split_of = {pmid: "test" for pmid in test_pmids}
+    split_of.update({pmid: "val" for pmid in val_pmids})
+    split_of.update({pmid: "train" for pmid in train_pmids})
+
+    out: list[dict] = []
     for pmid, pmid_records in by_pmid.items():
-        split = split_of.get(pmid, "train")
+        split = split_of.get(pmid)
+        if split is None:
+            continue
         for record in pmid_records:
             record = dict(record)
             record["split"] = split
             out.append(record)
-    return out
+
+    n_blocks_dropped = sum(len(by_pmid[pmid]) for pmid in dropped_pmids)
+    stats = {
+        "n_blocks_original": n_original,
+        "test_ratio": test_ratio,
+        "val_ratio": val_ratio,
+        "n_pmids_dropped_keyword_overlap": len(dropped_pmids),
+        "n_blocks_dropped_keyword_overlap": n_blocks_dropped,
+        "n_test_blocks": sum(len(by_pmid[pmid]) for pmid in test_pmids),
+        "n_val_blocks": sum(len(by_pmid[pmid]) for pmid in val_pmids),
+        "n_train_blocks": sum(len(by_pmid[pmid]) for pmid in train_pmids),
+    }
+    return out, stats
 
 
 def step_export(args: argparse.Namespace) -> None:
@@ -645,20 +839,37 @@ def step_export(args: argparse.Namespace) -> None:
             record.setdefault("text", "")
             record.setdefault("text_structured", {})
             record.setdefault("text_sources", {})
-            record.setdefault("granularity", "contrast")
+            record.setdefault("granularity", "effect")
 
-    records = assign_splits(records, seed=args.seed)
+    keywords_by_pmid = load_paper_keywords(
+        repo / "data/processed/paper_keywords.jsonl"
+    )
+    kept_keywords_by_pmid = {
+        pmid: list(row.get("kept_keywords") or [])
+        for pmid, row in keywords_by_pmid.items()
+    }
+    logger.info("Splitting dataset into train, val, test sets")
+    records, split_stats = assign_splits(
+        records,
+        seed=args.seed,
+        test_ratio=getattr(args, "test_ratio", 0.10),
+        val_ratio=getattr(args, "val_ratio", 0.15),
+        kept_keywords_by_pmid=kept_keywords_by_pmid,
+    )
     # Normalize to ExperimentBlockRecord fields
     final = []
     for record in records:
+        pmid = int(record["pmid"])
+        keyword_row = keywords_by_pmid.get(pmid) or {}
+        table_mode = record.get("table_mode") or "single_map"
         final.append(
             ExperimentBlockRecord(
-                pmid=int(record["pmid"]),
+                pmid=pmid,
                 pmcid=int(record["pmcid"]),
                 table_id=str(record["table_id"]),
                 table_name=record.get("table_name"),
                 block_id=str(record["block_id"]),
-                table_mode=record["table_mode"],
+                table_mode=table_mode,
                 block_labels=record.get("block_labels") or {},
                 n_coordinates=int(
                     record.get("n_coordinates")
@@ -671,8 +882,9 @@ def step_export(args: argparse.Namespace) -> None:
                 text_sources=record.get("text_sources") or {},
                 validation_status=record.get("validation_status")
                 or ValidationStatus.EXACT_MATCH.value,
-                granularity=record.get("granularity") or "contrast",
+                granularity=record.get("granularity") or "effect",
                 split=record.get("split") or "train",
+                keywords=list(keyword_row.get("keywords") or []),
             ).model_dump()
         )
 
@@ -681,20 +893,46 @@ def step_export(args: argparse.Namespace) -> None:
 
     # Derive Parquet from JSONL
     df = pd.DataFrame(final)
-    for col in ("block_labels", "coordinates", "text_structured", "text_sources"):
+    for col in (
+        "block_labels",
+        "coordinates",
+        "text_structured",
+        "text_sources",
+        "keywords",
+    ):
         if col in df.columns:
             df[col] = df[col].apply(lambda x: json.dumps(x, ensure_ascii=False))
     parquet_path = repo / "data/processed/experiment_blocks.parquet"
     df.to_parquet(parquet_path, index=False)
 
+    parse_metrics = {}
+    parse_metrics_path = repo / "data/processed/parse_metrics.json"
+    if parse_metrics_path.exists():
+        parse_metrics = json.loads(parse_metrics_path.read_text(encoding="utf-8"))
+    text_metrics = {}
+    text_metrics_path = repo / "data/processed/text_metrics.json"
+    if text_metrics_path.exists():
+        text_metrics = json.loads(text_metrics_path.read_text(encoding="utf-8"))
+
     summary = {
         "n_blocks": len(final),
-        "n_pmids": df["pmid"].nunique() if len(df) else 0,
-        "splits": df["split"].value_counts().to_dict() if len(df) else {},
+        "n_pmids": int(df["pmid"].nunique()) if len(df) else 0,
+        "splits": {
+            str(name): int(count)
+            for name, count in (
+                df["split"].value_counts().to_dict() if len(df) else {}
+            ).items()
+        },
+        **split_stats,
+        "parse_metrics": parse_metrics,
+        "text_metrics": text_metrics,
         "jsonl": str(jsonl_path),
         "parquet": str(parquet_path),
     }
-    print(json.dumps(summary, indent=2))
+    (repo / "data/processed/dataset_summary.json").write_text(
+        json.dumps(summary, indent=2, default=str), encoding="utf-8"
+    )
+    print(json.dumps(summary, indent=2, default=str))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -709,6 +947,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--skip-api", action="store_true", help="Do not call NCBI ID API")
     p.add_argument("--force-refresh-mapping", action="store_true")
+    p.add_argument(
+        "--force-rewrite",
+        action="store_true",
+        help=(
+            "Ignore per-PMID rewrite cache and rewrite every paper from scratch."
+        ),
+    )
+    p.add_argument(
+        "--rewrite-workers",
+        type=int,
+        default=1,
+        help=(
+            "Max papers to rewrite in flight. Call 2 stays sequential per paper. "
+            "Use 2 with a local LM Studio slot count of 2–4."
+        ),
+    )
     p.add_argument("--limit", type=int, default=None)
     p.add_argument(
         "--rewriter",
@@ -753,6 +1007,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include Results paragraphs that xref the table (slower)",
     )
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--test-ratio",
+        type=float,
+        default=0.10,
+        help="Fill test with whole papers until this share of original blocks.",
+    )
+    p.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.15,
+        help="Fill val from the post-drop remainder using this share of leftover blocks.",
+    )
     p.add_argument(
         "--snapshot-inventory",
         type=Path,
@@ -799,3 +1065,6 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+

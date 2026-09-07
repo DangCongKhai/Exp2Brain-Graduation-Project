@@ -14,7 +14,7 @@ from typing import Any, Protocol, Type, TypeVar
 from pydantic import BaseModel, ValidationError
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
-DEFAULT_TEMPERATURE = 1.0
+DEFAULT_TEMPERATURE = 0.0
 
 # Retry when providers throttle (429 / quota). Backoff stays within ~one minute.
 DEFAULT_MAX_RETRIES = 3
@@ -37,6 +37,76 @@ class JSONClient(Protocol):
         temperature: float = DEFAULT_TEMPERATURE,
         response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]: ...
+
+
+class TokenUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    n_calls: int = 0
+    model: str = ""
+
+
+class UsageMeter:
+    """Accumulate token usage for LLM jobs such as structure vs rewrite."""
+
+    def __init__(self) -> None:
+        self.by_job: dict[str, TokenUsage] = {}
+
+    def add(self, usage: TokenUsage | None, *, job: str) -> None:
+        if usage is None:
+            return
+        bucket = self.by_job.setdefault(job, TokenUsage(model=usage.model))
+        bucket.prompt_tokens += usage.prompt_tokens
+        bucket.completion_tokens += usage.completion_tokens
+        added_total = usage.total_tokens or (
+            usage.prompt_tokens + usage.completion_tokens
+        )
+        bucket.total_tokens += added_total
+        bucket.n_calls += usage.n_calls or 1
+        if usage.model:
+            bucket.model = usage.model
+
+    def job(self, name: str) -> dict[str, Any]:
+        return self.by_job.get(name, TokenUsage()).model_dump()
+
+
+def token_usage_from_openai_response(response: Any, *, model: str) -> TokenUsage:
+    usage = getattr(response, "usage", None)
+    prompt = int(getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+    completion = (
+        int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+    )
+    total = int(getattr(usage, "total_tokens", 0) or 0) if usage is not None else 0
+    if not total:
+        total = prompt + completion
+    return TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        n_calls=1,
+        model=model,
+    )
+
+
+def token_usage_from_gemini_response(response: Any, *, model: str) -> TokenUsage:
+    meta = getattr(response, "usage_metadata", None)
+    prompt = (
+        int(getattr(meta, "prompt_token_count", 0) or 0) if meta is not None else 0
+    )
+    completion = (
+        int(getattr(meta, "candidates_token_count", 0) or 0) if meta is not None else 0
+    )
+    total = int(getattr(meta, "total_token_count", 0) or 0) if meta is not None else 0
+    if not total:
+        total = prompt + completion
+    return TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        n_calls=1,
+        model=model,
+    )
 
 
 def load_ai_env() -> None:

@@ -12,7 +12,7 @@ from typing import Any
 
 from lxml import etree
 
-from src.ai.base import JSONClient
+from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
     ComparisonLabelHint,
     TableMode,
@@ -30,7 +30,7 @@ from src.tables.classify import (
     is_note_banner_row,
     is_section_row,
     looks_like_abbreviation_section,
-    looks_like_non_contrast_banner,
+    looks_like_non_map_banner,
     looks_like_note_section,
     strip_lettered_peer_prefix,
 )
@@ -46,52 +46,52 @@ _BAD_COMPARISON_HEADER = re.compile(
     r"l/?r|laterality|side)\b"
 )
 
-_SYSTEM_PROMPT = (
-    "You are an expert in extracting the LAYOUT of an fMRI peak-coordinate table. "
-    "Do not invent x,y,z numbers. Return JSON only."
-)
+_SYSTEM_PROMPT = """\
+You are an expert in extracting the LAYOUT of an fMRI peak-coordinate table.
+Do not invent x,y,z numbers. Return JSON only.
+"""
 
 _INSTRUCTIONS = """\
 Infer table layout from this preview.
 
 Mode (pick exactly one):
-- contrast_spans_col: contrast identity is a FULL-WIDTH BANNER row (large colspan). \
-comparison_cols must be []. Peer banners (e.g. "depressed > controls" then \
-"regression PHQ-9") are BOTH outer — this is NOT two_level.
-- contrast_spans_row: contrast lives in ONE or TWO body columns, carried by rowspan, \
-empty cells, or comparison_labels. Two <td>s that jointly form one contrast \
-(e.g. task | Pre > Post) are comparison_cols [i, j] and one merged label. \
-Not Region/Hemisphere/L/R/BA.
-- two_level: ONLY when BOTH levels are statistical contrasts \
-(e.g. "Controls > ASD" then "Dev > Sta", or "(i)" subsections). \
-Network names, participant ids, and anatomy lobes are NOT outer labels.
-- headers_contrast: leaf identity comes from header parents of each xyz group. \
-section_rows must be empty. comparison_cols must be [].
-- single_contrast: whole table is one contrast; no banners, no contrast column. \
-Resting-state network maps with no A>B contrast are single_contrast.
+- label_spans_col: map identity is a FULL-WIDTH BANNER row (large colspan).
+  comparison_cols must be []. Peer banners (e.g. "depressed > controls" then
+  "regression PHQ-9") are BOTH outer — this is NOT two_level.
+- label_spans_row: map identity lives in ONE or TWO body columns, carried by rowspan,
+  empty cells, or comparison_labels. Two <td>s that jointly form one label
+  (e.g. task | Pre > Post) are comparison_cols [i, j] and one merged label.
+  Not Region/Hemisphere/L/R/BA.
+- two_level: ONLY when BOTH levels are statistical map labels
+  (e.g. "Controls > ASD" then "Dev > Sta", or "(i)" subsections).
+  Network names, participant ids, and anatomy lobes are NOT outer labels.
+- headers_label: leaf identity comes from header parents of each xyz group.
+  section_rows must be empty. comparison_cols must be [].
+- single_map: whole table is one map; no banners, no identity column.
+  Resting-state network maps with no A>B contrast are single_map.
 
-comparison_cols: list of 0-based body columns that jointly form the contrast, \
-or []. Use [0] for a single contrast column. NEVER Region, Hemisphere, L/R, BA, \
+comparison_cols: list of 0-based body columns that jointly form the contrast,
+or []. Use [0] for a single contrast column. NEVER Region, Hemisphere, L/R, BA,
 anatomy, or X/Y/Z. Anatomy rowspan is not a contrast column.
 
-comparison_labels: {row, label} for contrast_spans_row (and two_level with a \
-contrast column). These are DATA rows that still have xyz — do NOT put them in \
-section_rows. List only rows where the contrast starts or changes; later region-only \
-rows inherit the previous label. Labels must be cleaned contrasts, not anatomy \
-(e.g. "1-back Pre > Post", not "1-back Pre > Post Middle temporal gyrus"). \
+comparison_labels: {row, label} for label_spans_row (and two_level with a
+contrast column). These are DATA rows that still have xyz — do NOT put them in
+section_rows. List only rows where the contrast starts or changes; later region-only
+rows inherit the previous label. Labels must be cleaned contrasts, not anatomy
+(e.g. "1-back Pre > Post", not "1-back Pre > Post Middle temporal gyrus").
 Empty for banner modes.
 
-xyz_groups: list of [x_col, y_col, z_col] (0-based). Prefer MNI/Talairach/coordinates. \
+xyz_groups: list of [x_col, y_col, z_col] (0-based). Prefer MNI/Talairach/coordinates.
 Include every distinct xyz triplet (e.g. both hands). Do not include redundant xyz groups.
 
 section_rows: {row, role, label} for full-width contrast banners that HAVE peak rows under them.
 Required fields by mode:
 - two_level: >=1 outer AND >=1 inner; comparison_cols [] unless a real contrast column exists
-- contrast_spans_col: >=1 outer, no inner; comparison_cols always []; comparison_labels []
-- contrast_spans_row: usually empty section_rows; comparison_cols is 1 or 2 real contrast columns; \
-prefer comparison_labels at each contrast change
-- headers_contrast: section_rows empty; comparison_cols []; comparison_labels []
-- single_contrast: section_rows empty; comparison_cols []; comparison_labels []
+- label_spans_col: >=1 outer, no inner; comparison_cols always []; comparison_labels []
+- label_spans_row: usually empty section_rows; comparison_cols is 1 or 2 real contrast columns;
+  prefer comparison_labels at each contrast change
+- headers_label: section_rows empty; comparison_cols []; comparison_labels []
+- single_map: section_rows empty; comparison_cols []; comparison_labels []
 - outer: a contrast/condition banner with xyz rows before the next banner
 - inner: nested contrast under the current outer (two_level only)
 - alias: short parenthetical of the PREVIOUS banner only, e.g. "(SF-W>AF-W)"
@@ -313,7 +313,7 @@ def _drop_grouping_chrome_rows(
 ) -> list[TableSectionHint]:
     kept: list[TableSectionHint] = []
     for section in section_rows:
-        if looks_like_non_contrast_banner(section.label):
+        if looks_like_non_map_banner(section.label):
             continue
         label = strip_lettered_peer_prefix(section.label) or section.label
         kept.append(section.model_copy(update={"label": label}))
@@ -352,11 +352,11 @@ def _hint_meets_mode_contract(
         return True
     if mode == TableMode.TWO_LEVEL:
         return has_outer and has_inner
-    if mode == TableMode.CONTRAST_SPANS_COL:
+    if mode == TableMode.LABEL_SPANS_COL:
         return has_outer and not has_inner
-    if mode == TableMode.CONTRAST_SPANS_ROW:
+    if mode == TableMode.LABEL_SPANS_ROW:
         return 1 <= len(comparison_cols) <= 2 and not section_rows
-    if mode in (TableMode.HEADERS_CONTRAST, TableMode.SINGLE_CONTRAST):
+    if mode in (TableMode.HEADERS_LABEL, TableMode.SINGLE_MAP):
         return not section_rows and not comparison_cols
     return True
 
@@ -404,17 +404,17 @@ def sanitize_structure_hint(
             comparison_cols = _drop_anatomy_comparison_cols(headers, comparison_cols)
             has_comparison_cols = True
 
-    if mode == TableMode.HEADERS_CONTRAST:
+    if mode == TableMode.HEADERS_LABEL:
         section_rows = []
         comparison_cols = []
         comparison_labels = []
         has_comparison_cols = True
-    elif mode == TableMode.SINGLE_CONTRAST:
+    elif mode == TableMode.SINGLE_MAP:
         section_rows = []
         comparison_cols = []
         comparison_labels = []
         has_comparison_cols = True
-    elif mode == TableMode.CONTRAST_SPANS_COL:
+    elif mode == TableMode.LABEL_SPANS_COL:
         comparison_cols = []
         comparison_labels = []
         has_comparison_cols = True
@@ -459,6 +459,7 @@ def extract_table_structure(
     *,
     caption: str | None = None,
     client: JSONClient,
+    usage_meter: UsageMeter | None = None,
 ) -> TableStructureHint | None:
     """Ask the LLM for table layout JSON, then sanitize into a parse hint.
 
@@ -466,6 +467,7 @@ def extract_table_structure(
         table_element (etree._Element): HTML/XML ``<table>`` node to analyze.
         caption (str | None): Optional table caption for context.
         client (JSONClient): Gemini or local OpenAI-compatible JSON client.
+        usage_meter (UsageMeter | None): Optional accumulator for this HTTP call.
 
     Returns:
         TableStructureHint | None: Sanitized layout hint, or None on failure/empty.
@@ -481,6 +483,8 @@ def extract_table_structure(
     except Exception:
         logger.exception("LLM table-structure call failed")
         return None
+    if usage_meter is not None:
+        usage_meter.add(getattr(client, "last_usage", None), job="structure")
     return sanitize_structure_hint(hint_from_llm_json(data), table_element)
 
 
