@@ -59,6 +59,7 @@ from src.text.llm_rewrite import (
     flatten_text,
     get_rewriter,
     has_region_leakage,
+    heuristic_block_sentence,
     load_anatomy_lexicon,
     quality_ok,
     reject_title_as_task,
@@ -486,25 +487,24 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
 
 def _salvage_region_leakage(structured, lexicon: set[str]):
-    """Clear slots that mention anatomy or coordinates. Do not invent a task.
+    """Replace a leaking sentence with a heuristic one. Do not invent a task.
 
     Args:
         structured: Current structured text that failed the leakage check.
         lexicon (set[str]): Anatomy terms used by ``has_region_leakage``.
 
     Returns:
-        The same object, with leaking slots blanked.
+        The same object, with leaking provenance blanked and ``text`` rebuilt.
     """
-    for field_name in (
-        "task",
-        "subjects",
-        "stimuli",
-        "experimental_effect",
-        "group_comparison",
-    ):
+    for field_name in ("task", "subjects", "stimuli"):
         value = getattr(structured, field_name)
         if value and has_region_leakage(value, lexicon):
             setattr(structured, field_name, "")
+    structured.text = heuristic_block_sentence(
+        structured.task,
+        structured.stimuli,
+        "the main experimental contrast",
+    )
     return structured
 
 
@@ -694,6 +694,7 @@ def step_text(args: argparse.Namespace) -> None:
             "text_structured": structured.model_dump(),
             "text_sources": {
                 "caption": row.get("caption"),
+                "block_labels": row.get("block_labels"),
                 "methods_excerpt": (methods.get("methods_excerpt") or "")[:500],
                 "results_excerpt": results_excerpt,
                 "title": methods.get("title", ""),
@@ -754,17 +755,23 @@ def assign_splits(
     test_ratio: float = 0.10,
     val_ratio: float = 0.15,
     kept_keywords_by_pmid: dict[int, list[str]] | None = None,
+    keyword_split: bool = False,
 ) -> tuple[list[dict], dict]:
-    """Test-first keyword hold-out split; papers stay in one split.
+    """Assign train/val/test splits; papers stay in one split.
+
+    Random mode shuffles PMIDs and fills splits by block count. Keyword mode
+    also drops leftover papers whose kept keywords overlap the test set.
 
     Args:
         records (list[dict]): Experiment-block records to split.
         seed (int): RNG seed for shuffling papers.
         test_ratio (float): Fill test with whole papers until this share of
             original blocks is reached.
-        val_ratio (float): Fill val from the post-drop remainder using this
-            share of leftover blocks.
+        val_ratio (float): Fill val from the remainder using this share of
+            leftover blocks.
         kept_keywords_by_pmid (dict[int, list[str]] | None): Split keywords per paper.
+        keyword_split (bool): If True, drop non-test papers that share a kept
+            keyword with the test set. If False, keep every paper.
 
     Returns:
         tuple[list[dict], dict]: Kept records with ``split`` set, plus drop stats.
@@ -783,18 +790,21 @@ def assign_splits(
     test_pmids, leftover = _take_papers_until_blocks(
         ordered, by_pmid, n_test_target
     )
-    test_keywords: set[str] = set()
-    for pmid in test_pmids:
-        test_keywords.update(kept_keywords_by_pmid.get(pmid) or [])
 
-    filtered: list[int] = []
     dropped_pmids: list[int] = []
-    for pmid in leftover:
-        paper_keywords = set(kept_keywords_by_pmid.get(pmid) or [])
-        if paper_keywords and paper_keywords & test_keywords:
-            dropped_pmids.append(pmid)
-        else:
-            filtered.append(pmid)
+    if keyword_split:
+        test_keywords: set[str] = set()
+        for pmid in test_pmids:
+            test_keywords.update(kept_keywords_by_pmid.get(pmid) or [])
+        filtered: list[int] = []
+        for pmid in leftover:
+            paper_keywords = set(kept_keywords_by_pmid.get(pmid) or [])
+            if paper_keywords and paper_keywords & test_keywords:
+                dropped_pmids.append(pmid)
+            else:
+                filtered.append(pmid)
+    else:
+        filtered = leftover
 
     n_remainder = sum(len(by_pmid[pmid]) for pmid in filtered)
     n_val_target = math.ceil(val_ratio * n_remainder) if n_remainder else 0
@@ -820,6 +830,7 @@ def assign_splits(
         "n_blocks_original": n_original,
         "test_ratio": test_ratio,
         "val_ratio": val_ratio,
+        "keyword_split": keyword_split,
         "n_pmids_dropped_keyword_overlap": len(dropped_pmids),
         "n_blocks_dropped_keyword_overlap": n_blocks_dropped,
         "n_test_blocks": sum(len(by_pmid[pmid]) for pmid in test_pmids),
@@ -848,13 +859,18 @@ def step_export(args: argparse.Namespace) -> None:
         pmid: list(row.get("kept_keywords") or [])
         for pmid, row in keywords_by_pmid.items()
     }
-    logger.info("Splitting dataset into train, val, test sets")
+    keyword_split = bool(getattr(args, "keyword_split", False))
+    logger.info(
+        "Splitting dataset into train, val, test sets (%s)",
+        "keyword hold-out" if keyword_split else "random PMID",
+    )
     records, split_stats = assign_splits(
         records,
         seed=args.seed,
         test_ratio=getattr(args, "test_ratio", 0.10),
         val_ratio=getattr(args, "val_ratio", 0.15),
         kept_keywords_by_pmid=kept_keywords_by_pmid,
+        keyword_split=keyword_split,
     )
     # Normalize to ExperimentBlockRecord fields
     final = []
@@ -1008,6 +1024,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
+        "--keyword-split",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Hold out leftover papers whose kept keywords overlap the test set. "
+            "Default is a random PMID split with no keyword dropping. "
+            "Use --keyword-split for the harder hold-out; --no-keyword-split "
+            "for the random sanity-check split."
+        ),
+    )
+    p.add_argument(
         "--test-ratio",
         type=float,
         default=0.10,
@@ -1017,7 +1044,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--val-ratio",
         type=float,
         default=0.15,
-        help="Fill val from the post-drop remainder using this share of leftover blocks.",
+        help=(
+            "Fill val from leftover papers using this share of leftover blocks "
+            "(after keyword dropping when --keyword-split is on)."
+        ),
     )
     p.add_argument(
         "--snapshot-inventory",
