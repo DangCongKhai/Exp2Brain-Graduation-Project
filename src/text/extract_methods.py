@@ -11,9 +11,17 @@ from lxml import etree
 _METHODS_TITLE = re.compile(r"(?i)\b(method|materials)\b")
 _PARADIGM_TITLE = re.compile(
     r"(?i)\b(paradigm|stimuli|stimulus|task|procedure|design|"
-    r"fmri|image\s+acquisition|data\s+analysis|participants|subjects)\b"
+    r"fmri|image\s+acquisition|data\s+analysis)\b"
+)
+
+_SUBJECTS_TITLE = re.compile(r"(?i)\b(subjects|participants|participant)\b")
+_STIMULI_TITLE = re.compile(r"(?i)\b(stimuli|stimulus)\b")
+_COORD_SPACE_TITLE = re.compile(
+    r"(?i)\b(fmri|image\s+acquisition|data\s+analysis)\b"
 )
 _DISCUSSION_TITLE = re.compile(r"(?i)\bdiscuss")
+_EXCERPT_CHUNK_LIMIT = 6
+_EXCERPT_MAX_CHARS = 8000
 _KEYWORD_DENYLIST = {
     "fmri",
     "mri",
@@ -100,6 +108,68 @@ def kept_keywords(keywords: list[str]) -> list[str]:
     return kept
 
 
+def _format_chunk_excerpt(chunk: dict) -> str:
+    title = chunk.get("title") or ""
+    text = chunk.get("text") or ""
+    if title:
+        return f"{title}: {text}"
+    return text
+
+
+def join_chunk_excerpt(
+    chunks: list[dict],
+    *,
+    limit: int = _EXCERPT_CHUNK_LIMIT,
+    max_chars: int = _EXCERPT_MAX_CHARS,
+) -> str:
+    return "\n\n".join(
+        _format_chunk_excerpt(chunk) for chunk in chunks[:limit]
+    )[:max_chars]
+
+
+def _prefer_titled_chunks(
+    chunks: list[dict],
+    title_pattern: re.Pattern[str],
+) -> list[dict]:
+    preferred = [
+        chunk
+        for chunk in chunks
+        if title_pattern.search(chunk.get("title") or "")
+    ]
+    if not preferred:
+        return list(chunks)
+    return preferred + [chunk for chunk in chunks if chunk not in preferred]
+
+
+def rewrite_methods_chunks(chunks: list[dict]) -> list[dict]:
+    """Drop participant sections; prefer task / stimuli / fMRI titles."""
+    kept = [
+        chunk
+        for chunk in chunks
+        if not _SUBJECTS_TITLE.search(chunk.get("title") or "")
+    ]
+    return _prefer_titled_chunks(kept, _PARADIGM_TITLE)
+
+
+def coord_space_methods_chunks(chunks: list[dict]) -> list[dict]:
+    """Drop participant and stimuli sections; prefer fMRI / acquisition / analysis."""
+    kept = [
+        chunk
+        for chunk in chunks
+        if not _SUBJECTS_TITLE.search(chunk.get("title") or "")
+        and not _STIMULI_TITLE.search(chunk.get("title") or "")
+    ]
+    return _prefer_titled_chunks(kept, _COORD_SPACE_TITLE)
+
+
+def methods_excerpt_from_chunks(chunks: list[dict]) -> str:
+    return join_chunk_excerpt(rewrite_methods_chunks(chunks))
+
+
+def coord_space_excerpt_from_chunks(chunks: list[dict]) -> str:
+    return join_chunk_excerpt(coord_space_methods_chunks(chunks))
+
+
 def extract_title_abstract(article_path: Path | str) -> tuple[str, str]:
     tree = etree.parse(str(article_path))
     root = tree.getroot()
@@ -123,8 +193,9 @@ def extract_methods_chunks(article_path: Path | str) -> dict:
         article_path (Path | str): Path to a pubget ``article.xml``.
 
     Returns:
-        dict: Keys ``title``, ``abstract``, ``methods_chunks``, and a joined
-        ``methods_excerpt`` (truncated) for downstream rewriting.
+        dict: Keys ``title``, ``abstract``, ``methods_chunks``,
+        ``methods_excerpt`` (rewrite, no participant sections), and
+        ``coord_space_excerpt`` (fMRI / acquisition / analysis, no stimuli).
     """
     tree = etree.parse(str(article_path))
     root = tree.getroot()
@@ -176,27 +247,13 @@ def extract_methods_chunks(article_path: Path | str) -> dict:
             {"title": "body", "text": _element_text(body, max_chars=4000)}
         )
 
-    preferred = [
-        chunk
-        for chunk in chunks
-        if _PARADIGM_TITLE.search(chunk.get("title") or "")
-    ]
-    if preferred:
-        chunks = preferred + [chunk for chunk in chunks if chunk not in preferred]
-
     title, abstract = extract_title_abstract(article_path)
     return {
         "title": title,
         "abstract": abstract,
         "methods_chunks": chunks,
-        "methods_excerpt": "\n\n".join(
-            (
-                f"{chunk['title']}: {chunk['text']}"
-                if chunk.get("title")
-                else chunk["text"]
-            )
-            for chunk in chunks[:6]
-        )[:8000],
+        "methods_excerpt": methods_excerpt_from_chunks(chunks),
+        "coord_space_excerpt": coord_space_excerpt_from_chunks(chunks),
     }
 
 
@@ -253,7 +310,9 @@ def cache_methods(
     cache_dir.mkdir(parents=True, exist_ok=True)
     output_path = cache_dir / f"{pmid}.json"
     if output_path.exists():
-        return json.loads(output_path.read_text(encoding="utf-8"))
+        cached = json.loads(output_path.read_text(encoding="utf-8"))
+        if "coord_space_excerpt" in cached:
+            return cached
     data = extract_methods_chunks(article_path)
     output_path.write_text(
         json.dumps(data, indent=2, ensure_ascii=False),
