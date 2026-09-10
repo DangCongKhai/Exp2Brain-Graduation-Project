@@ -1,4 +1,4 @@
-"""Coordinate space: pubget CSV, table regex, then paper-level methods LLM."""
+"""Coordinate space: pubget CSV, table/methods regex, then paper-level LLM."""
 
 from __future__ import annotations
 
@@ -122,14 +122,17 @@ def resolve_coordinate_space(
     client: JSONClient | None = None,
     usage_meter: UsageMeter | None = None,
 ) -> str:
-    """CSV, then regex on this table, then methods LLM if still unknown.
+    """CSV, table regex, methods regex, then methods LLM if still unknown.
+
+    Dual MNI+Talairach mentions in any regex stage stay ``unknown`` so the
+    LLM can disambiguate (option A).
 
     Args:
         caption (str | None): Table caption text.
         table_notes (str): Table footnote / legend text.
         table_label (str | None): Optional table label.
         headers (list[str] | None): Flattened header cells.
-        methods_excerpt (str): Paper methods text for the LLM fallback.
+        methods_excerpt (str): Paper methods text for regex then LLM fallback.
         csv_space (str | None): Pubget article-level space, if known.
         client (JSONClient | None): Optional LLM client for unknown regex hits.
         usage_meter (UsageMeter | None): Optional accumulator for the LLM call.
@@ -143,9 +146,14 @@ def resolve_coordinate_space(
     space = detect_coordinate_space(
         caption, table_notes, table_label, " ".join(headers or [])
     )
-    if space != "unknown" or client is None:
+    if space in _KNOWN_SPACES:
         return space
-    if not (methods_excerpt or "").strip():
+    methods_text = (methods_excerpt or "").strip()
+    if methods_text:
+        space = detect_coordinate_space(methods_text)
+        if space in _KNOWN_SPACES:
+            return space
+    if client is None or not methods_text:
         return "unknown"
     return extract_coordinate_space(
         methods_excerpt=methods_excerpt,

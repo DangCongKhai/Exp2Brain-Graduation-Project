@@ -185,6 +185,13 @@ def parse_table_element(
     if not xyz_groups:
         xyz_groups = _guess_xyz_groups_from_body(table_element, n_cols)
 
+    coordinate_space=_coordinate_space_from_table(
+        hint=coordinate_space_hint,
+        caption=caption,
+        table_notes=table_notes,
+        table_label=table_label,
+        headers=headers,
+    )
     # No coordinate columns → skip peak extraction (empty blocks)
     if not xyz_groups:
         return ParsedTable(
@@ -195,25 +202,11 @@ def parse_table_element(
             mode=mode,
             comparison_cols=label_cols,
             xyz_groups=[],
-            coordinate_space=_coordinate_space_from_table(
-                hint=coordinate_space_hint,
-                caption=caption,
-                table_notes=table_notes,
-                table_label=table_label,
-                headers=headers,
-            ),
+            coordinate_space=coordinate_space,
             blocks=[],
             row_trace=[],
             structure_source=structure_source,
         )
-
-    coordinate_space = _coordinate_space_from_table(
-        hint=coordinate_space_hint,
-        caption=caption,
-        table_notes=table_notes,
-        table_label=table_label,
-        headers=headers,
-    )
 
     group_labels = [xyz_group_stem(headers, group) for group in xyz_groups]
     blocks: list[LeafBlock] = []

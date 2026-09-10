@@ -440,10 +440,19 @@ def header_group_looks_like_label(stem: str) -> bool:
 
 
 def detect_coordinate_space(*texts: str | None) -> str:
+    """Return MNI or Talairach when exactly one space is named.
+
+    If both MNI and Talairach appear (e.g. conversion wording), return
+    ``unknown`` so a caller can escalate to an LLM rather than guessing.
+    """
     blob = " ".join(normalize_text(t) for t in texts if t)
-    if _COORD_SPACE_MNI.search(blob):
+    found_mni = bool(_COORD_SPACE_MNI.search(blob))
+    found_tal = bool(_COORD_SPACE_TAL.search(blob))
+    if found_mni and found_tal:
+        return "unknown"
+    if found_mni:
         return "MNI"
-    if _COORD_SPACE_TAL.search(blob):
+    if found_tal:
         return "Talairach"
     return "unknown"
 
