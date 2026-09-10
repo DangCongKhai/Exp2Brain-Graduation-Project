@@ -11,10 +11,24 @@ from src.tables.coords import (
     find_comparison_column,
     find_xyz_column_groups,
     header_group_looks_like_label,
+    header_looks_like_comparison,
     looks_like_leading_omission,
     normalize_text,
     score_xyz_groups,
     xyz_group_stem,
+)
+from src.tables.label_patterns import (
+    ABBREV_SECTION as _ABBREV_SECTION,
+    ANATOMY_IN_CELL as _ANATOMY_IN_CELL,
+    CONDITION_VS_REST as _CONDITION_VS_REST,
+    CONTRAST_SIDES as _CONTRAST_SIDES,
+    LETTERED as _LETTERED,
+    LETTERED_PEER_PREFIX as _LETTERED_PEER_PREFIX,
+    MIDLINE as _MIDLINE,
+    NETWORK_BANNER as _NETWORK_BANNER,
+    PARTICIPANT_BANNER as _PARTICIPANT_BANNER,
+    STATS_CLAUSE as _STATS_CLAUSE,
+    SUBSECTION_LIKE as _SUBSECTION_LIKE,
 )
 
 
@@ -115,8 +129,32 @@ def get_headers(table_element: etree._Element) -> list[str]:
     return headers
 
 
+_PLAIN_NUMBER = re.compile(r"^[-+]?\d+(\.\d+)?$")  # -41, 8.2
+
+
 def _looks_numeric(text: str) -> bool:
-    return bool(re.match(r"^[-+]?\d+(\.\d+)?$", text.replace(" ", "")))
+    compact = text.replace(" ", "").replace(",", ".")
+    return bool(_PLAIN_NUMBER.match(compact))
+
+
+_PVALUE_CELL = re.compile(
+    r"(?i)^(?:p\s*)?[<>≤≥]=?\s*\d*\.?\d+\**(?:\s*\([^)]*\))?$"
+)  # p < 0.001, p<=2.34, <0.001
+_TRAILING_STARS = re.compile(r"\*+$")  # 4.70***
+
+
+_NUMBER_WITH_PARENS = re.compile(
+    r"^[-+]?\d+(\.\d+)?\s*\([^)]*\)$"
+)  # -41 (4), 8.2 (1.3)
+
+
+_CLUSTER_SIZE_COMPARE = re.compile(r"(?i)cluster\s*sizes?\s*[<>≤≥]")
+
+_AAL_REGION = re.compile(
+    r"(?i)^[a-z]+(?:_[a-z0-9]+){1,}_[lr]$"
+)  # Frontal_Inf_Tri_L (Automated Anatomical Labeling)
+
+_NAMED_TOKEN = re.compile(r"[A-Za-z]")
 
 
 def _looks_numeric_or_ns(text: str) -> bool:
@@ -125,9 +163,95 @@ def _looks_numeric_or_ns(text: str) -> bool:
         return True
     if normalized.lower() in {"n.s.", "ns", "n/a", "na", "-", "—"}:
         return True
-    return _looks_numeric(normalized) or bool(
-        re.match(r"^[-+]?\d+(\.\d+)?\s*\([^)]*\)$", normalized)
-    )
+    compact = _TRAILING_STARS.sub("", normalized.replace(" ", "").replace(",", "."))
+    if _looks_numeric(compact) or bool(
+        _NUMBER_WITH_PARENS.match(normalized.replace(",", "."))
+    ):
+        return True
+    return bool(_PVALUE_CELL.match(compact))
+
+
+def _side_is_named_condition(side: str) -> bool:
+    """True when a contrast side names a condition (letters required, not a number)."""
+    side = normalize_text(side)
+    if not side or _looks_numeric_or_ns(side):
+        return False
+    return bool(_NAMED_TOKEN.search(side))
+
+
+def looks_like_map_label(text: str) -> bool:
+    """True for a comparison of two named conditions (AD vs CN, SR > HC)."""
+    normalized = normalize_text(text)
+    if not normalized or _looks_numeric_or_ns(normalized):
+        return False
+    if _CLUSTER_SIZE_COMPARE.search(normalized):
+        return False
+    stripped = _STATS_CLAUSE.sub("", normalized)
+    stripped = re.sub(r"\s+,", ",", stripped).strip(" ,")
+    if not stripped:
+        return False
+    matched = _CONTRAST_SIDES.match(stripped)
+    if matched is not None:
+        left, right = matched.group(1), matched.group(2)
+        return _side_is_named_condition(left) and _side_is_named_condition(right)
+    rest_match = _CONDITION_VS_REST.match(stripped)
+    if rest_match is None:
+        return False
+    return _side_is_named_condition(rest_match.group(1))
+
+
+def banner_text_role(text: str) -> str:
+    """Classify banner text into one role category.
+    
+    Returns:
+        str: One of: alias | subsection | lettered | map | note | chrome | other
+        
+    Order:
+        - alias before map (since (SF-W>AF-W) matches both)
+        - subsection (i), (ii)
+        - lettered a., b.
+        - map (AD vs CN)
+        - note (No activations found)
+        - chrome (network / AAL / MIDLINE / anatomy / participant)
+        - other
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return "other"
+    
+    # alias: short parenthetical like (SF-W>AF-W)
+    if _ABBREV_SECTION.match(normalized):
+        # But not roman/numeric subsections
+        if not _SUBSECTION_LIKE.match(normalized):
+            return "alias"
+    
+    # subsection: (i), (ii), (1)
+    if _SUBSECTION_LIKE.match(normalized):
+        return "subsection"
+    
+    # lettered: a., b., (a)
+    if _LETTERED.match(normalized):
+        return "lettered"
+    
+    # map label
+    if looks_like_map_label(normalized):
+        return "map"
+    
+    # note
+    if looks_like_note_section(normalized):
+        return "note"
+    
+    # chrome: network / AAL / MIDLINE / anatomy / participant
+    if _PARTICIPANT_BANNER.search(normalized):
+        return "chrome"
+    if _ANATOMY_IN_CELL.match(normalized):
+        return "chrome"
+    if _MIDLINE.search(normalized) or _AAL_REGION.match(normalized):
+        return "chrome"
+    if _NETWORK_BANNER.search(normalized):
+        return "chrome"
+    
+    return "other"
 
 
 def infer_n_cols(table_element: etree._Element, headers: list[str]) -> int:
@@ -154,13 +278,13 @@ def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
         text = cell_text(tds[0])
         if not text:
             return False
-        if looks_like_note_section(text):
+        
+        role = banner_text_role(text)
+        if role not in {"map", "alias", "subsection", "lettered"}:
             return False
-        if looks_like_non_map_banner(text):
-            return False
-        if colspan >= max(n_cols - 1, 1) or (n_cols >= 4 and colspan >= n_cols - 1):
-            return True
-        if colspan >= 6:
+        
+        # Full-width check (simplified colspan)
+        if colspan >= max(n_cols - 1, 1) or colspan >= 6:
             return True
     return False
 
@@ -174,6 +298,7 @@ def is_note_banner_row(table_row: etree._Element, n_cols: int) -> bool:
     text = cell_text(tds[0])
     if not text or not looks_like_note_section(text):
         return False
+    # Simplified colspan check
     return colspan >= max(n_cols - 1, 1) or colspan >= 6
 
 
@@ -237,97 +362,25 @@ def has_nested_section_rows(table_element: etree._Element, n_cols: int) -> bool:
     return False
 
 
-_MAP_LABEL_OPERATOR = re.compile(
-    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
-)
-_SUBSECTION_LIKE = re.compile(r"^\(\s*([ivxlcdm]+|\d+)\s*\)", re.I)
-# Whole banner is a short parenthetical alias, e.g. "(SF-W>AF-W)"
-_ABBREV_SECTION = re.compile(r"^\([^)]{1,40}\)$")
-_PARTICIPANT_BANNER = re.compile(
-    r"(?i)^\(?\s*(participant|subject|patient|sub)\s*[:.]?\s*\d+"
-)
-_NETWORK_BANNER = re.compile(
-    r"(?i)\b("
-    r"networks?|admn|ipdmn|spdmn|lvcen|rvcen|"
-    r"default[\s-]*mode|salience\s+network|central\s+executive"
-    r")\b"
-)
-_EMBEDDED_MAP_LABEL = re.compile(
-    r"(?i)^(.+?\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b)\s*\S+)"
-    r"(?:\s+(.+))?$"
-)
-_ANATOMY_IN_CELL = re.compile(
-    r"(?i)\b(gyrus|cortical|opercularis|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
-    r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
-    r"temporal|frontal|parietal|occipital|cingulate|limbic|cerebellum)\b"
-)
-
-_LETTERED_PEER_PREFIX = re.compile(r"^\(\s*[a-h]\s*\)\s*", re.I)
-
-
 def strip_lettered_peer_prefix(text: str) -> str:
     """Drop '(a)' / '(b)' peer markers; keep roman '(i)' subsection labels."""
     return _LETTERED_PEER_PREFIX.sub("", normalize_text(text)).strip()
 
 
-def looks_like_map_label(text: str) -> bool:
-    """Heuristic: map-identity labels usually contain a comparison operator."""
-    return bool(_MAP_LABEL_OPERATOR.search(normalize_text(text)))
-
-
 def looks_like_non_map_banner(text: str) -> bool:
     """True for network / participant / lobe banners that are not map labels."""
-    t = normalize_text(text)
-    if not t:
-        return False
-    if looks_like_abbreviation_section(t) or looks_like_inner_section(t):
-        return False
-    if _PARTICIPANT_BANNER.search(t) or _ANATOMY_IN_CELL.match(t):
-        return True
-    return bool(_NETWORK_BANNER.search(t))
-
-
-def extract_cell_map_label(text: str) -> str | None:
-    """Map-identity prefix in a mixed anatomy cell, or None if the cell is not a label.
-
-    Args:
-        text (str): Body cell, often a map label plus a region name.
-
-    Returns:
-        str | None: Map label to carry forward, or None to keep the previous label.
-    """
-    t = normalize_text(text)
-    if not t:
-        return None
-    if looks_like_map_label(t):
-        matched = _EMBEDDED_MAP_LABEL.match(t)
-        if matched is None:
-            return t
-        return normalize_text(matched.group(1))
-    if _ANATOMY_IN_CELL.search(t):
-        return None
-    return t
+    return banner_text_role(text) == "chrome"
 
 
 def looks_like_abbreviation_section(text: str) -> bool:
     """True for alias banners like '(SF-W>AF-W)' after a long map-label title."""
-    t = normalize_text(text)
-    if not t or not _ABBREV_SECTION.match(t):
-        return False
-    # Roman/numeric subsection markers are handled as real inners, not aliases
-    if _SUBSECTION_LIKE.match(t):
-        return False
-    return True
+    return banner_text_role(text) == "alias"
 
 
 def looks_like_inner_section(text: str) -> bool:
     """Inner banner under a group: map-label operators or (i)/(ii) subsections."""
-    t = normalize_text(text)
-    if looks_like_abbreviation_section(t):
-        return False
-    if looks_like_map_label(t):
-        return True
-    return bool(_SUBSECTION_LIKE.match(t))
+    role = banner_text_role(text)
+    return role in {"map", "subsection"}
 
 
 def expand_tbody_grid(
@@ -412,10 +465,14 @@ def find_rowspan_label_column(
     n_cols: int,
     headers: list[str] | None = None,
 ) -> int | None:
-    """Column whose cells use rowspan to label multiple data rows as one map.
+    """Column whose cells label multiple data rows as one map.
 
-    Prefers non-numeric, map-like labels. Ignores cluster-size style
-    numeric rowspans. Header keywords (Contrast/Protocols/…) are a boost only.
+    Prefers non-numeric, map-like labels, including empty-cell carry-forward
+    when HTML rowspan is 1. Ignores cluster-size style numeric cells.
+    Header keywords (Contrast/Protocols/…) are a boost only.
+    
+    Returns the column if it has rowspan >= 2 map labels OR at least two 
+    allowlisted contrasts (even with anatomy in the same column).
     """
     tbody = table_element.find(".//tbody")
     if tbody is None:
@@ -429,6 +486,20 @@ def find_rowspan_label_column(
     n_rows = len(rows)
     occupied = [[False] * width for _ in range(n_rows)]
     scores = [0.0] * width
+    last_map_like: list[bool] = [False] * width
+    map_like_count = [0] * width
+    has_rowspan_map = [False] * width
+
+    # Count map labels in headers first
+    if headers:
+        for column_index, header in enumerate(headers):
+            if column_index >= width:
+                continue
+            if looks_like_map_label(header):
+                map_like_count[column_index] += 1
+                scores[column_index] += 2.0
+            if header_looks_like_comparison(header):
+                scores[column_index] += 3.0
 
     for row_index, table_row in enumerate(rows):
         column_index = 0
@@ -444,15 +515,22 @@ def find_rowspan_label_column(
                 for occupied_row in occupied:
                     occupied_row.extend([False] * extra)
                 scores.extend([0.0] * extra)
-            if rowspan >= 2 and text and not _looks_numeric_or_ns(text):
-                # Only score map-like labels; ignore anatomy rowspans
-                if looks_like_map_label(text):
+                last_map_like.extend([False] * extra)
+                map_like_count.extend([0] * extra)
+                has_rowspan_map.extend([False] * extra)
+            if colspan == 1 and text and looks_like_map_label(text):
+                map_like_count[column_index] += 1
+                if rowspan >= 2:
                     scores[column_index] += 2.0 * rowspan
-                elif headers and column_index < len(headers) and find_comparison_column(
-                    [headers[column_index]]
-                ) == 0:
-                    # Header says Contrast/Protocols — accept non-operator labels
-                    scores[column_index] += 1.5 * rowspan
+                    has_rowspan_map[column_index] = True
+                else:
+                    scores[column_index] += 1.0
+                last_map_like[column_index] = True
+            elif colspan == 1 and not text and last_map_like[column_index]:
+                scores[column_index] += 1.0
+            else:
+                if colspan == 1 and text:
+                    last_map_like[column_index] = False
             for column_delta in range(colspan):
                 for row_delta in range(rowspan):
                     absolute_row = row_index + row_delta
@@ -460,11 +538,7 @@ def find_rowspan_label_column(
                         occupied[absolute_row][column_index + column_delta] = True
             column_index += colspan
 
-    if headers:
-        for column_index, header in enumerate(headers):
-            if column_index < len(scores) and find_comparison_column([header]) == 0:
-                scores[column_index] += 3.0
-
+                
     best_column: int | None = None
     best_score = 0.0
     for column_index, score in enumerate(scores):
@@ -472,23 +546,12 @@ def find_rowspan_label_column(
             best_score = score
             best_column = column_index
 
+    # Gate: score >= 2 AND (has rowspan map OR at least 2 allowlisted contrasts)
     if best_column is not None and best_score >= 2.0:
-        return best_column
+        if has_rowspan_map[best_column] or map_like_count[best_column] >= 2:
+            return best_column
     return None
 
-
-def find_label_span_column(
-    table_element: etree._Element,
-    n_cols: int,
-    headers: list[str] | None = None,
-) -> int | None:
-    """Column index for label_spans_row: rowspan first, else header keyword."""
-    rowspan_column = find_rowspan_label_column(table_element, n_cols, headers=headers)
-    if rowspan_column is not None:
-        return rowspan_column
-    if headers:
-        return find_comparison_column(headers)
-    return None
 
 
 def is_headers_label_layout(
@@ -519,8 +582,7 @@ def classify_table(
 
     sections = has_section_rows(table_element, n_cols)
     nested_sections = has_nested_section_rows(table_element, n_cols) if sections else False
-    label_col = find_label_span_column(table_element, n_cols, headers=headers)
-
+    label_col = find_rowspan_label_column(table_element, n_cols, headers=headers)
     # Priority (agreed taxonomy):
     # 1. headers_label — only when body does not already define leaves
     # 2. two_level — nested banners, or banner + span column

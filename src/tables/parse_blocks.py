@@ -40,8 +40,25 @@ from src.tables.coords import (
     to_float,
     xyz_group_stem,
 )
+from src.tables.llm_coord_space import normalize_coordinate_space
 
 _TABLE_NOTES_MAX_CHARS = 800
+
+
+def _coordinate_space_from_table(
+    *,
+    hint: str | None,
+    caption: str | None,
+    table_notes: str,
+    table_label: str | None,
+    headers: list[str],
+) -> str:
+    hinted = normalize_coordinate_space(hint)
+    if hinted in {"MNI", "Talairach"}:
+        return hinted
+    return detect_coordinate_space(
+        caption, table_notes, table_label, " ".join(headers)
+    )
 
 
 def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
@@ -116,6 +133,7 @@ def parse_table_element(
     caption: str | None = None,
     table_notes: str = "",
     structure_hint: TableStructureHint | None = None,
+    coordinate_space_hint: str | None = None,
 ) -> ParsedTable:
     """Parse one HTML/XML table into leaf experiment blocks with coordinates.
 
@@ -126,6 +144,7 @@ def parse_table_element(
         caption (str | None): Optional caption text.
         table_notes (str): Optional ``table-wrap-foot`` legend/abbreviations.
         structure_hint (TableStructureHint | None): Optional LLM/heuristic overlay.
+        coordinate_space_hint (str | None): Pubget article-level space, if known.
 
     Returns:
         ParsedTable: Mode, blocks, coordinates, and a row-level debug trace.
@@ -176,16 +195,24 @@ def parse_table_element(
             mode=mode,
             comparison_cols=label_cols,
             xyz_groups=[],
-            coordinate_space=detect_coordinate_space(
-                caption, table_label, " ".join(headers)
+            coordinate_space=_coordinate_space_from_table(
+                hint=coordinate_space_hint,
+                caption=caption,
+                table_notes=table_notes,
+                table_label=table_label,
+                headers=headers,
             ),
             blocks=[],
             row_trace=[],
             structure_source=structure_source,
         )
 
-    coordinate_space = detect_coordinate_space(
-        caption, table_label, " ".join(headers)
+    coordinate_space = _coordinate_space_from_table(
+        hint=coordinate_space_hint,
+        caption=caption,
+        table_notes=table_notes,
+        table_label=table_label,
+        headers=headers,
     )
 
     group_labels = [xyz_group_stem(headers, group) for group in xyz_groups]
@@ -197,6 +224,10 @@ def parse_table_element(
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
     nested_banner_mode = mode == TableMode.TWO_LEVEL and not label_cols
+    if mode == TableMode.LABEL_SPANS_ROW and label_cols and headers:
+        header_column = label_cols[0] # Headers might contain contrast label
+        if 0 <= header_column < len(headers):
+            inner_label = resolve_leaf_label(headers[header_column], caption)
 
     def flush() -> None:
         nonlocal current_coords, current_key

@@ -15,11 +15,11 @@ CONTRAST_SIDES = re.compile(
 # All-Rest, Graphic-Rest (PMID 25552613). Not Sub-gyral / pre-SMA.
 CONDITION_VS_REST = re.compile(r"(?i)^(.+?)\s*[–—−-]\s*rest$")
 
-STATS_CLAUSE = re.compile(
+STATS_CLAUSE = re.compile(  # Use for strip_stats_clauses()
     r"(?i)(?:,\s*)?(?:"
-    r"(?:^|[\s,;])p\s*[<>=]\s*\S+"
-    r"|(?:^|[\s,;])k\s*[<>=]\s*\S+"
-    r"|(?:^|[\s,;])df\s*=\s*\S+"
+    r"(?:^|[\s,;])p\s*[<>=]\s*\S+"  # p < 0.05 in "AD vs CN, p < 0.05"
+    r"|(?:^|[\s,;])k\s*[<>=]\s*\S+"  # k > 10 (cluster size)
+    r"|(?:^|[\s,;])df\s*=\s*\S+"  # df = 3,727 (degrees of freedom)
     r")"
 )
 ANATOMY = re.compile(

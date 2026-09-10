@@ -90,8 +90,10 @@ _CONTRAST_IN_LABEL = re.compile(
     r"(?:>|≥|<=|vs\.?|versus|\bminus\b|–|-)", re.I
 )
 
-_COORD_SPACE_MNI = re.compile(r"(?i)\bmni\b")
-_COORD_SPACE_TAL = re.compile(r"(?i)talairach|\btal\b")
+_COORD_SPACE_MNI = re.compile(
+    r"(?i)\bmni(?:[-\s]?152)?\b|montreal\s+neurological\s+institute"
+)
+_COORD_SPACE_TAL = re.compile(r"(?i)talairach(?:[-\s]tournoux)?|\btal\b")
 
 
 def normalize_text(value: str | None) -> str:
@@ -380,6 +382,20 @@ def find_comparison_column(headers: Sequence[str]) -> int | None:
             continue
         return i
     return None
+
+
+def header_looks_like_comparison(header: str) -> bool:
+    """True when a single header contains Contrast/Protocols/Conditions keywords.
+    
+    Rejects span leftovers like 'Main Contrasts BA'.
+    """
+    t = normalize_text(header)
+    if not t or not _COMPARISON_KEYWORD.search(t):
+        return False
+    # Reject span leftovers like "Main Contrasts BA" / "... X"
+    if _COMPARISON_NOISE.search(t):
+        return False
+    return True
 
 
 def xyz_group_stem(headers: Sequence[str], group: tuple[int, int, int]) -> str:
