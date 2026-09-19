@@ -48,24 +48,6 @@ _COORD_HEAD_NAME = r"""(?ix)
     .*
     """
 
-# Used only when checking separate x/y/z leaf headers (pubget includes "location")
-_COORD_HEAD_NAME_LOOSE = r"""(?ix)
-    .*
-    (?:
-    coordinate
-    |
-    \bcoords?\b
-    |
-    talairach
-    |
-    \btal\b
-    |
-    \bmni\b
-    |
-    location)
-    .*
-    """
-
 _NB_PATTERN = r"[-+]?\s*(\d+(\.\d*)?|\.\d+)(\s*[eE][-+]?\d+)?"
 
 _COORD_DATA_TRIPLET = _TRIPLET.format(
@@ -147,6 +129,13 @@ def is_coord_header(text: str) -> bool:
 
 
 def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
+    """True when three consecutive headers form an x/y/z column group.
+
+    Accepts either explicit axis letters (``x``/``y``/``z``) or three
+    consecutive coordinate-named headers (e.g. repeated
+    ``Talairach coordinates``). Does not treat anatomy ``location``
+    columns as coordinate headers.
+    """
     if len(cols) < 3:
         return False
     a, b, c = (normalize_text(x) for x in cols[:3])
@@ -157,9 +146,9 @@ def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
     ):
         return True
     if (
-        re.match(_COORD_HEAD_NAME_LOOSE, a)
-        and re.match(_COORD_HEAD_NAME_LOOSE, b)
-        and re.match(_COORD_HEAD_NAME_LOOSE, c)
+        re.match(_COORD_HEAD_NAME, a)
+        and re.match(_COORD_HEAD_NAME, b)
+        and re.match(_COORD_HEAD_NAME, c)
         and not re.search(r"\bx\b", b, re.I)
     ):
         return True
@@ -171,14 +160,14 @@ def find_xyz_column_groups(headers: Sequence[str]) -> list[tuple[int, int, int]]
     pos = 0
     n_headers = len(headers)
     while pos < n_headers:
-        if pos + 2 < n_headers and is_xyz_triplet_headers(
+        if is_coord_header(headers[pos]):
+            found.append((pos, pos, pos))
+            pos += 1
+        elif pos + 2 < n_headers and is_xyz_triplet_headers(
             headers[pos : pos + 3]
         ):
             found.append((pos, pos + 1, pos + 2))
             pos += 3
-        elif is_coord_header(headers[pos]):
-            found.append((pos, pos, pos))
-            pos += 1
         else:
             pos += 1
     # Prefer explicit x/y/z triplets over single combined columns

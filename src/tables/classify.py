@@ -24,6 +24,7 @@ from src.tables.label_patterns import (
     CONTRAST_SIDES as _CONTRAST_SIDES,
     LETTERED as _LETTERED,
     LETTERED_PEER_PREFIX as _LETTERED_PEER_PREFIX,
+    MAIN_EFFECT as _MAIN_EFFECT,
     MIDLINE as _MIDLINE,
     NETWORK_BANNER as _NETWORK_BANNER,
     PARTICIPANT_BANNER as _PARTICIPANT_BANNER,
@@ -180,7 +181,12 @@ def _side_is_named_condition(side: str) -> bool:
 
 
 def looks_like_map_label(text: str) -> bool:
-    """True for a comparison of two named conditions (AD vs CN, SR > HC)."""
+    """True for a named contrast or main-effect map label.
+
+    Matches comparisons of two named conditions (AD vs CN, SR > HC,
+    PD compared to controls), condition-vs-rest (All-Rest), and
+    main-effect banners (Main effect of ownership).
+    """
     normalized = normalize_text(text)
     if not normalized or _looks_numeric_or_ns(normalized):
         return False
@@ -190,6 +196,8 @@ def looks_like_map_label(text: str) -> bool:
     stripped = re.sub(r"\s+,", ",", stripped).strip(" ,")
     if not stripped:
         return False
+    if _MAIN_EFFECT.search(stripped):
+        return True
     matched = _CONTRAST_SIDES.match(stripped)
     if matched is not None:
         left, right = matched.group(1), matched.group(2)

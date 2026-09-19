@@ -155,7 +155,7 @@ def parse_table_element(
     n_cols = infer_n_cols(table_element, headers)
     structure_source = "heuristic"
 
-
+    
     if structure_hint is not None:
         structure_source = structure_hint.source or "llm"
         if structure_hint.mode is not None:

@@ -6,14 +6,19 @@ import re
 
 
 CONTRAST_OPERATOR = re.compile(
-    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
+    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b|"
+    r"compared\s+to|compared\s+with)",
+    re.I,
 )
-# AD vs CN, SR > HC, Negative minus Neutral
+# AD vs CN, SR > HC, Negative minus Neutral, PD compared to controls
 CONTRAST_SIDES = re.compile(
-    r"(?i)^(.+?)\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b)\s*(.+)$"
+    r"(?i)^(.+?)\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|"
+    r"compared\s+to|compared\s+with)\s*(.+)$"
 )
 # All-Rest, Graphic-Rest (PMID 25552613). Not Sub-gyral / pre-SMA.
 CONDITION_VS_REST = re.compile(r"(?i)^(.+?)\s*[–—−-]\s*rest$")
+# Main effect of ownership / Main effects of BLOCK
+MAIN_EFFECT = re.compile(r"(?i)\bmain\s+effects?\s+of\s+\S")
 
 STATS_CLAUSE = re.compile(  # Use for strip_stats_clauses()
     r"(?i)(?:,\s*)?(?:"
