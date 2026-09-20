@@ -42,11 +42,8 @@ def test_positive_negative_correlation_is_kept_as_leaf():
     assert classify_banner_label(
         "Negative activations in the frontal lobe"
     ) == BannerKind.SIGN_TAIL
-    assert not is_chrome_label("Positive correlations")
-    assert resolve_leaf_label("Positive correlations") == "Positive correlations"
-    assert resolve_leaf_label("Negative activations in the frontal lobe") == (
-        "Negative activations in the frontal lobe"
-    )
+    assert resolve_leaf_label("Positive correlations") is None
+    assert resolve_leaf_label("Negative activations in the frontal lobe") is None
 
 
 def test_sign_tail_does_not_override_contrast_operator():
@@ -77,6 +74,9 @@ def test_named_analysis_without_operator_is_kept():
     assert classify_banner_label("Successful memory formation") == BannerKind.OTHER
     assert classify_banner_label("Main effect of BLOCK") == BannerKind.OTHER
     assert not is_chrome_label("Successful memory formation")
+    assert resolve_leaf_label("Main effect of BLOCK") == "Main effect of BLOCK"
+    assert resolve_leaf_label("Main effect of ownership") == "Main effect of ownership"
+    assert resolve_leaf_label("Successful memory formation") is None
 
 
 def test_anatomy_word_with_contrast_operator_is_still_a_contrast():
@@ -84,10 +84,19 @@ def test_anatomy_word_with_contrast_operator_is_still_a_contrast():
     assert classify_banner_label("temporal > rest") == BannerKind.CONTRAST
 
 
-def test_resolve_leaf_label_drops_chrome_and_fills_lettered_from_caption():
+def test_resolve_leaf_label_keeps_only_allowlisted_contrasts():
     assert resolve_leaf_label("SMA") is None
     assert resolve_leaf_label("LEFT HEMISPHERE") is None
-    assert resolve_leaf_label("Positive correlations") == "Positive correlations"
+    assert resolve_leaf_label("SR > HC") == "SR > HC"
+    assert resolve_leaf_label("AD vs CN") == "AD vs CN"
+    assert resolve_leaf_label("107") is None
+    assert resolve_leaf_label("4.70***") is None
+    assert resolve_leaf_label(">7.80***") is None
+    assert resolve_leaf_label("Pallidum") is None
+    assert resolve_leaf_label("MIDLINE") is None
+    assert resolve_leaf_label("t(176) = 5.92, p < 0.0001") is None
+    assert resolve_leaf_label("Successful memory formation") is None
+    assert resolve_leaf_label("HS>0") is None
     caption = (
         "(a) Positive regression between hormones and BOLD. "
         "(b) Negative regression between age and BOLD."

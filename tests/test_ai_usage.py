@@ -219,6 +219,7 @@ def test_step_export_merges_parse_and_text_metrics(tmp_path, monkeypatch):
             seed=0,
             test_ratio=0.10,
             val_ratio=0.15,
+            keyword_split=False,
         )
     )
     summary = json.loads(
@@ -231,6 +232,7 @@ def test_step_export_merges_parse_and_text_metrics(tmp_path, monkeypatch):
     assert summary["splits"]["test"] == 1
     assert summary["splits"]["val"] == 1
     assert summary["splits"]["train"] == 1
+    assert summary["keyword_split"] is False
     exported = json.loads(
         (processed / "experiment_blocks.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )

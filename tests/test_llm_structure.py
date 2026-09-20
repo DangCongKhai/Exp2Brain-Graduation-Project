@@ -100,13 +100,14 @@ def test_coerce_to_response_format_soft_fallback():
 
     valid = coerce_to_response_format(
         {
+            "text": "Viewing faces versus shapes.",
             "task": "faces vs shapes",
-            "experimental_effect": "faces > shapes",
             "subjects": "adults",
         },
         TextStructured,
     )
     assert valid["task"] == "faces vs shapes"
+    assert valid["text"] == "Viewing faces versus shapes."
 
     partial = coerce_to_response_format(
         {"task": "only one field"},
@@ -178,12 +179,10 @@ class _FakeGemini:
         payload = json.loads(user_prompt)
         if "paper_context" in payload:
             return {
-                "experiment_name": "main",
                 "blocks": [
                     {
                         "block_id": "faces_shapes",
-                        "experimental_effect": "faces > shapes",
-                        "group_comparison": "",
+                        "text": "Participants judged emotional faces versus shapes.",
                     }
                 ],
             }
@@ -221,8 +220,7 @@ def test_llm_rewriter_uses_injected_client():
     )
     structured = by_key["t1::faces_shapes"]
     assert "faces" in structured.task.lower()
-    assert structured.experimental_effect == "faces > shapes"
-    assert structured.subjects == "healthy adults"
+    assert "faces" in structured.text.lower()
 
 
 def test_structure_hint_overrides_heuristic_mode():
