@@ -27,6 +27,11 @@ _COORD_HEAD_XYZ = re.compile(
     r"(?ix)"
     r"\bxyz\b"
     r"|"
+    # Glued leaves: "MNI coordinatesX Y Z" / "coordinatesXYZ"
+    r"coordinates?\s*x\s*[, ]*\s*y\s*[, ]*\s*z"
+    r"|"
+    r"coords?\s*x\s*[, ]*\s*y\s*[, ]*\s*z"
+    r"|"
     r"\bx\s*,\s*y\s*,\s*z\b"
     r"|"
     r"\bx\s+y\s+z\b"
@@ -68,6 +73,8 @@ _COMPARISON_NOISE = re.compile(
 
 _FIELD_STRENGTH = re.compile(r"(?i)\b(\d+(?:\.\d+)?\s*T)\b")
 _AXIS_SUFFIX = re.compile(r"(?i)\s*[xyz]\s*$")
+# Axis letter as its own token (not the "x" inside "maxima" etc.)
+_AXIS_LETTER = re.compile(r"(?i)(?:^|[^a-z])[xyz](?:[^a-z]|$)")
 _CONTRAST_IN_LABEL = re.compile(
     r"(?:>|≥|<=|vs\.?|versus|\bminus\b|–|-)", re.I
 )
@@ -122,10 +129,15 @@ def split_xyz_triplet(cell: str) -> tuple[float, float, float] | None:
 
 
 def is_coord_header(text: str) -> bool:
+    """True when a header is a single combined xyz column (not split leaf)."""
     t = normalize_text(text)
     if not t:
         return False
-    return bool(_COORD_HEAD_XYZ.search(t) or re.match(_COORD_HEAD_NAME, t))
+    if _COORD_HEAD_XYZ.search(t):
+        return True
+    if re.match(_COORD_HEAD_NAME, t) and not _AXIS_LETTER.search(t):
+        return True
+    return False
 
 
 def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
@@ -133,12 +145,19 @@ def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
 
     Accepts either explicit axis letters (``x``/``y``/``z``) or three
     consecutive coordinate-named headers (e.g. repeated
-    ``Talairach coordinates``). Does not treat anatomy ``location``
-    columns as coordinate headers.
+    ``Talairach coordinates``). Rejects headers that already encode a full
+    xyz phrase in one cell (``MNI coordinatesX Y Z``).
     """
     if len(cols) < 3:
         return False
     a, b, c = (normalize_text(x) for x in cols[:3])
+    # Split leaves must not be combined-in-one-header columns.
+    if (
+        _COORD_HEAD_XYZ.search(a)
+        or _COORD_HEAD_XYZ.search(b)
+        or _COORD_HEAD_XYZ.search(c)
+    ):
+        return False
     if (
         re.search(r"\bx\b", a, re.I)
         and re.search(r"\by\b", b, re.I)
@@ -149,25 +168,49 @@ def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
         re.match(_COORD_HEAD_NAME, a)
         and re.match(_COORD_HEAD_NAME, b)
         and re.match(_COORD_HEAD_NAME, c)
-        and not re.search(r"\bx\b", b, re.I)
+        and not _AXIS_LETTER.search(a)
+        and not _AXIS_LETTER.search(b)
+        and not _AXIS_LETTER.search(c)
     ):
         return True
     return False
 
 
-def find_xyz_column_groups(headers: Sequence[str]) -> list[tuple[int, int, int]]:
+def find_xyz_column_groups(
+    headers: Sequence[str],
+    *,
+    colspan_xyz_groups: Sequence[tuple[int, int, int]] | None = None,
+) -> list[tuple[int, int, int]]:
+    """Find combined or split xyz groups from flattened header labels."""
     found: list[tuple[int, int, int]] = []
+    covered: set[int] = set()
+    for group in colspan_xyz_groups or ():
+        xi, yi, zi = group
+        if xi == yi == zi:
+            continue
+        found.append((xi, yi, zi))
+        covered.update((xi, yi, zi))
+
     pos = 0
     n_headers = len(headers)
     while pos < n_headers:
-        if is_coord_header(headers[pos]):
-            found.append((pos, pos, pos))
+        if pos in covered:
             pos += 1
-        elif pos + 2 < n_headers and is_xyz_triplet_headers(
+            continue
+        if (
+            pos + 2 < n_headers
+            and pos + 1 not in covered
+            and pos + 2 not in covered
+            and is_xyz_triplet_headers(
             headers[pos : pos + 3]
+            )
         ):
             found.append((pos, pos + 1, pos + 2))
+            covered.update((pos, pos + 1, pos + 2))
             pos += 3
+        elif is_coord_header(headers[pos]):
+            found.append((pos, pos, pos))
+            pos += 1
         else:
             pos += 1
     # Prefer explicit x/y/z triplets over single combined columns

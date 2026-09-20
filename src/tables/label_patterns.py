@@ -17,6 +17,7 @@ CONTRAST_SIDES = re.compile(
 )
 # All-Rest, Graphic-Rest (PMID 25552613). Not Sub-gyral / pre-SMA.
 CONDITION_VS_REST = re.compile(r"(?i)^(.+?)\s*[–—−-]\s*rest$")
+REST_VS_CONDITION = re.compile(r"(?i)^rest\s*[–—−-]\s*(.+)$")
 # Main effect of ownership / Main effects of BLOCK
 MAIN_EFFECT = re.compile(r"(?i)\bmain\s+effects?\s+of\s+\S")
 

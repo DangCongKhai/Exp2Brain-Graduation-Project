@@ -17,11 +17,9 @@ from src.schemas import (
 )
 from src.tables.chrome import BannerKind, classify_banner_label, resolve_leaf_label
 from src.tables.classify import (
+    analyze_table_layout,
     cell_text,
-    classify_table,
     expand_tbody_grid,
-    get_headers,
-    infer_n_cols,
     is_note_banner_row,
     is_section_row,
     looks_like_abbreviation_section,
@@ -41,6 +39,7 @@ from src.tables.coords import (
     xyz_group_stem,
 )
 from src.tables.llm_coord_space import normalize_coordinate_space
+from src.tables.validate import as_coord_set
 
 _TABLE_NOTES_MAX_CHARS = 800
 
@@ -87,6 +86,41 @@ def _join_comparison_cells(cells: list[str], column_indices: list[int]) -> str:
             if text:
                 parts.append(text)
     return " ".join(parts)
+
+
+def prefer_neuroquery_coords_for_single_map(
+    parsed: ParsedTable,
+    expected: set[tuple[float, float, float]],
+) -> ParsedTable:
+    """For ``single_map`` tables, replace peak coords with NeuroQuery when present.
+
+    Multi-contrast layouts keep parser coords. When NeuroQuery has no peaks for
+    this table, the parsed coordinates are left unchanged.
+    """
+    if parsed.mode != TableMode.SINGLE_MAP:
+        return parsed
+    coords = sorted(as_coord_set(expected))
+    if not coords:
+        return parsed
+    if parsed.blocks:
+        template = parsed.blocks[0]
+        block = template.model_copy(update={"coordinates": coords})
+    else:
+        block = LeafBlock(
+            block_id="default",
+            labels=BlockLabels(),
+            coordinates=coords,
+        )
+    return parsed.model_copy(
+        update={
+            "blocks": [block],
+            "structure_source": (
+                f"{parsed.structure_source}+neuroquery"
+                if parsed.structure_source
+                else "neuroquery"
+            ),
+        }
+    )
 
 
 def _guess_xyz_groups_from_body(
@@ -149,10 +183,15 @@ def parse_table_element(
     Returns:
         ParsedTable: Mode, blocks, coordinates, and a row-level debug trace.
     """
-    headers = get_headers(table_element)
-    mode, label_col, xyz_groups = classify_table(table_element, headers=headers)
+    layout = analyze_table_layout(table_element)
+    headers = layout.headers
+    mode, label_col, xyz_groups = (
+        layout.mode,
+        layout.label_col,
+        layout.xyz_groups,
+    )
     label_cols: list[int] = [label_col] if label_col is not None else []
-    n_cols = infer_n_cols(table_element, headers)
+    n_cols = layout.n_cols
     structure_source = "heuristic"
 
     
@@ -176,12 +215,6 @@ def parse_table_element(
         for section in (structure_hint.section_rows if structure_hint else [])
     }
 
-    if not xyz_groups:
-        xyz_groups = (
-            score_xyz_groups(headers, find_xyz_column_groups(headers))
-            if headers
-            else []
-        )
     if not xyz_groups:
         xyz_groups = _guess_xyz_groups_from_body(table_element, n_cols)
 
