@@ -19,7 +19,7 @@ from src.ai.base import (
 )
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
-DEFAULT_MODEL = "openai/gpt-oss-20b"
+DEFAULT_MODEL = "qwen/qwen3.5-9b"
 
 
 class LocalJSONClient:
@@ -90,6 +90,10 @@ class LocalJSONClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": temperature,
+            "extra_body" : {"chat_template_kwargs": {
+                    "enable_thinking": False
+                }
+            }
         }
 
         format_candidates: list[dict[str, Any] | None] = []

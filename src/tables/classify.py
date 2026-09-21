@@ -17,6 +17,7 @@ from src.tables.coords import (
     looks_like_leading_omission,
     normalize_text,
     select_xyz_groups_from_candidates,
+    xyz_group_label_from_header_cells,
     xyz_group_stem,
 )
 from src.tables.label_patterns import (
@@ -70,6 +71,7 @@ class TableLayoutAnalysis(BaseModel):
     mode: TableMode
     label_col: int | None
     xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
+    xyz_group_labels: list[str] = Field(default_factory=list)
 
 
 def extract_thead_metadata(table_element: etree._Element) -> TheadExpansion:
@@ -160,17 +162,15 @@ def _expand_thead(
             cell
             for cell in header_cells
             if cell.col_index <= column_index < cell.col_index + cell.col_span
-            and cell.text
+            and cell.text.strip()
         ]
-        covering.sort(key=lambda cell: cell.row_index)
-        parts: list[str] = []
-        for cell in covering:
-            text = cell.text.strip()
-            if not text:
-                continue
-            if not parts or parts[-1] != text:
-                parts.append(text)
-        headers_text.append(" ".join(parts).strip())
+        if not covering:
+            headers_text.append("")
+            continue
+        covering.sort(key=lambda cell: (cell.row_index, cell.col_index))
+        # Use one raw leaf label per column (no concatenation across rows).
+        leaf_cell = covering[-1]
+        headers_text.append(leaf_cell.text.strip())
     return header_cells, headers_text, max_cols
 
 
@@ -626,11 +626,17 @@ def find_rowspan_label_column(
 def is_headers_label_layout(
     headers: list[str],
     xyz_groups: list[tuple[int, int, int]],
+    *,
+    xyz_group_labels: list[str] | None = None,
 ) -> bool:
     """True when multiple xyz groups carry distinct map-identity headers."""
     if len(xyz_groups) < 2 or not headers:
         return False
-    stems = [xyz_group_stem(headers, group) for group in xyz_groups]
+    stems = (
+        list(xyz_group_labels)
+        if xyz_group_labels is not None and len(xyz_group_labels) == len(xyz_groups)
+        else [xyz_group_stem(headers, group) for group in xyz_groups]
+    )
     stems = [stem for stem in stems if stem]
     if len(set(stems)) < 2:
         return False
@@ -669,15 +675,16 @@ def analyze_table_layout(
     header_xyz_candidates = extract_xyz_candidates_from_header_cells(
         header_cells_payload, max_cols=max(thead_metadata.max_cols, n_cols)
     )
-    print("header_cells_payload:", header_cells_payload)
-    print("header_xyz_candidates: ", header_xyz_candidates)
     tbody_grid = expand_tbody_grid(table_element, n_cols)
     xyz_groups = select_xyz_groups_from_candidates(
-        headers,
         tbody_grid=tbody_grid,
         candidates=header_xyz_candidates,
     )
-    
+    xyz_group_labels = [
+        xyz_group_label_from_header_cells(header_cells_payload, group)
+        for group in xyz_groups
+    ]
+
     sections = has_section_rows(table_element, n_cols)
     nested_sections = has_nested_section_rows(table_element, n_cols) if sections else False
     label_col = find_rowspan_label_column(table_element, n_cols, headers=headers)
@@ -687,7 +694,11 @@ def analyze_table_layout(
     # 3. label_spans_row — rowspan / carry-forward column
     # 4. label_spans_col — flat banner rows
     # 5. single_map
-    headers_label = is_headers_label_layout(headers, xyz_groups)
+    headers_label = is_headers_label_layout(
+        headers,
+        xyz_groups,
+        xyz_group_labels=xyz_group_labels,
+    )
 
     if headers_label and not sections and label_col is None:
         mode = TableMode.HEADERS_LABEL
@@ -706,6 +717,7 @@ def analyze_table_layout(
         mode=mode,
         label_col=label_col,
         xyz_groups=xyz_groups,
+        xyz_group_labels=xyz_group_labels,
     )
 
 

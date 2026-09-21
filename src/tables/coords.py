@@ -85,10 +85,6 @@ _COORD_SPACE_MNI = re.compile(
 _COORD_SPACE_TAL = re.compile(r"(?i)talairach(?:[-\s]tournoux)?|\btal\b")
 _HEADER_SIDE_LEFT = re.compile(r"(?i)\bleft\b")
 _HEADER_SIDE_RIGHT = re.compile(r"(?i)\bright\b")
-_STAT_COORD_LEAF = re.compile(
-    r"(?i)\b(z\s*max|zmax|z\s*mean|zmean|mm3|mm\^?3|"
-    r"t-?value|p-?value|cluster|voxel|volume)\b"
-)
 
 
 def normalize_text(value: str | None) -> str:
@@ -425,51 +421,6 @@ def find_xyz_column_groups(
 
 
 
-def _header_side_label(header: str) -> str | None:
-    """Return ``left``/``right`` for side-labelled coordinate headers."""
-    normalized = normalize_text(header)
-    if not normalized:
-        return None
-    if _HEADER_SIDE_LEFT.search(normalized):
-        return "left"
-    if _HEADER_SIDE_RIGHT.search(normalized):
-        return "right"
-    return None
-
-
-def _group_side_label(
-    headers: Sequence[str], group: tuple[int, int, int]
-) -> str | None:
-    """Return side label when all leaf headers in group agree on side."""
-    side_labels: set[str] = set()
-    for column_index in group:
-        if column_index >= len(headers):
-            return None
-        side = _header_side_label(headers[column_index])
-        if side is None:
-            return None
-        side_labels.add(side)
-    if len(side_labels) == 1:
-        return next(iter(side_labels))
-    return None
-
-
-def _group_looks_like_stat_triplet(
-    headers: Sequence[str], group: tuple[int, int, int]
-) -> bool:
-    """True for stat/size leaves (zmax/zmean/mm3/t/p) that mimic xyz triplets."""
-    print("headers: ", headers)
-    stat_hits = 0
-    for column_index in group:
-        if column_index >= len(headers):
-            return True
-        header = normalize_text(headers[column_index])
-        if _STAT_COORD_LEAF.search(header):
-            stat_hits += 1
-    print("Stats hit: ", stat_hits)
-    return stat_hits >= 2
-
-
 def xyz_group_hit_count(
     tbody_grid: Sequence[Sequence[str]], group: tuple[int, int, int]
 ) -> int:
@@ -477,81 +428,43 @@ def xyz_group_hit_count(
     return sum(1 for row in tbody_grid if extract_xyz_from_cells(row, group) is not None)
 
 
-def _candidate_header_score(
-    headers: Sequence[str], candidate: tuple[int, int, int]
-) -> int:
-    """Header-only preference: left/right first, coord-like no-xyz next."""
-    if _group_looks_like_stat_triplet(headers, candidate):
-        return -100
-    score = 0
-    if candidate[0] != candidate[2]:
-        score += 2
-    side = _group_side_label(headers, candidate)
-    if side is not None:
-        score += 6
-    texts = [
-        normalize_text(headers[index]) if index < len(headers) else ""
-        for index in candidate
-    ]
-    coord_hits = sum(1 for text in texts if re.search(r"(?i)coord|mni|talairach|\btal\b", text))
-    xyz_hits = sum(1 for text in texts if _COORD_HEAD_XYZ.search(text))
-    if coord_hits >= 2 and xyz_hits == 0:
-        score += 3
-    if xyz_hits > 0:
-        score -= 1
-    return score
-
-
 def _overlaps(candidate: tuple[int, int, int], picked: tuple[int, int, int]) -> bool:
     return bool(set(candidate) & set(picked))
 
 
 def select_xyz_groups_from_candidates(
-    headers: Sequence[str],
-    *,
     tbody_grid: Sequence[Sequence[str]],
     candidates: Sequence[tuple[int, int, int]],
+    *,
     min_hit_count: int = 1,
     min_hit_ratio: float = 0.05,
 ) -> list[tuple[int, int, int]]:
-    """Validate and select final xyz groups from header-derived candidates."""
+    """Validate candidates with tbody evidence only.
+
+    This selector intentionally avoids any header-text re-validation.
+    Candidate generation already comes from structured header cells, and this
+    step only asks: which candidates actually parse plausible coordinates?
+    """
     if not candidates:
         return []
     eligible_rows = sum(1 for row in tbody_grid if any(normalize_text(cell) for cell in row))
-    print("eligible_rows: ", eligible_rows)
     if eligible_rows == 0:
         return []
     ranked: list[tuple[float, int, int, tuple[int, int, int]]] = []
     for candidate in candidates:
         hit_count = xyz_group_hit_count(tbody_grid, candidate)
         hit_ratio = hit_count / eligible_rows
-        print(f"hit_ratio for {candidate}: {hit_ratio}")
         if hit_count < min_hit_count or hit_ratio < min_hit_ratio:
             continue
-        header_score = _candidate_header_score(headers, candidate)
-        print(f"header_score for {candidate}: {header_score}")
-        if header_score < 0:
-            continue
-        ranked.append((hit_ratio, hit_count, header_score, candidate))
+        # Prefer higher evidence, then split triplets over packed triplets.
+        split_bonus = 1 if candidate[0] != candidate[2] else 0
+        ranked.append((hit_ratio, hit_count, split_bonus, candidate))
     if not ranked:
         return []
     ranked.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3][0]))
 
-    # Keep left/right pair together when both are valid.
-    side_best: dict[str, tuple[float, int, int, tuple[int, int, int]]] = {}
-    for record in ranked:
-        side = _group_side_label(headers, record[3])
-        if side is not None and side not in side_best:
-            side_best[side] = record
     selected: list[tuple[int, int, int]] = []
-    if "left" in side_best and "right" in side_best:
-        selected.extend(
-            sorted(
-                [side_best["left"][3], side_best["right"][3]],
-                key=lambda group: group[0],
-            )
-        )
-    for _ratio, _hits, _score, candidate in ranked:
+    for _ratio, _hits, _split, candidate in ranked:
         if candidate in selected:
             continue
         if any(_overlaps(candidate, picked) for picked in selected):

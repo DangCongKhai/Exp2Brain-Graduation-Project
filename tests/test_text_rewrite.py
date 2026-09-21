@@ -6,6 +6,7 @@ from src.ai.base import TokenUsage, UsageMeter
 from src.schemas import (
     BlockLabels,
     BlockTextBundle,
+    EffectType,
     PaperContextLLMResponse,
     PaperTextBundle,
     TableRewriteLLMResponse,
@@ -36,83 +37,34 @@ _TN_TITLE = (
 )
 
 
-def test_paper_and_text_schemas_omit_subjects():
-    assert "subjects" not in PaperContextLLMResponse.model_fields
-    assert "subjects" not in TextStructured.model_fields
-    assert '"subjects"' not in _PAPER_INSTRUCTIONS.lower()
-    lowered = _PAPER_INSTRUCTIONS.lower()
-    assert "experiments" in lowered
-    assert "abbreviations" in lowered
-    assert "who was scanned" not in lowered
-
-
-def test_paper_context_parses_abbreviations_and_ignores_subjects():
-    parsed = PaperContextLLMResponse.model_validate(
-        {
-            "subjects": "healthy adults",
-            "experiments": [
-                {"task": "n-back", "stimuli": "letters"},
-            ],
-            "abbreviations": {
-                "AD": "Alzheimer's disease",
-                "CN": "cognitively normal",
-            },
-        }
-    )
-    assert parsed.abbreviations == {
-        "AD": "Alzheimer's disease",
-        "CN": "cognitively normal",
-    }
-    assert "subjects" not in parsed.model_dump()
-    empty = PaperContextLLMResponse.model_validate({"experiments": []})
-    assert empty.abbreviations == {}
-
-
-def test_table_rewrite_schema_accepts_block_text():
-    parsed = TableRewriteLLMResponse.model_validate(
-        {
-            "experiment_id": "should-be-ignored",
-            "blocks": [
-                {
-                    "block_id": "a",
-                    "text": (
-                        "Listening to music with the contrast between "
-                        "normal and abnormal sound."
-                    ),
-                    "experimental_effect": "ignored",
-                }
-            ],
-        }
-    )
-    assert "experiment_id" not in TableRewriteLLMResponse.model_fields
-    assert parsed.blocks[0].block_id == "a"
-    assert "Listening to music" in parsed.blocks[0].text
-    assert parsed.blocks[0].model_dump() == {
-        "block_id": "a",
-        "text": (
-            "Listening to music with the contrast between "
-            "normal and abnormal sound."
-        ),
-    }
-
-
-def test_flatten_text_is_raw_sentence():
+def test_flatten_text_uses_named_slots():
     text = flatten_text(
         TextStructured(
-            text=(
-                "Listening to music with the contrast between "
-                "normal sound and abnormal sound."
-            ),
-            task="listening to music",
-            stimuli="normal sound, abnormal sound",
+            task="Auditory oddball",
+            subjects="Healthy controls and ASD participants",
+            stimuli="Standard tones, deviant tones",
+            experimental_effect="Deviant > Standard",
+            group_comparison="Controls > ASD",
         )
     )
-    assert text == (
-        "Listening to music with the contrast between "
-        "normal sound and abnormal sound."
+    assert "Task: Auditory oddball" in text
+    assert "Subjects: Healthy controls and ASD participants" in text
+    assert "Stimuli: Standard tones, deviant tones" in text
+    assert "Experimental effect: Deviant > Standard" in text
+    assert "Group comparison: Controls > ASD" in text
+
+
+def test_flatten_text_omits_empty_slots():
+    text = flatten_text(
+        TextStructured(
+            task="N-back",
+            experimental_effect="2-back > 0-back",
+        )
     )
-    assert "Task:" not in text
+    assert text == "Task: N-back\nExperimental effect: 2-back > 0-back"
     assert "Subjects:" not in text
+    assert "Stimuli:" not in text
+    assert "Group comparison:" not in text
 
 
 def test_heuristic_uses_kept_label_not_methods_dump():
@@ -140,9 +92,10 @@ def test_heuristic_uses_kept_label_not_methods_dump():
     )
     structured = by_key["T1::faces"]
     assert structured.task == ""
-    assert "faces > shapes" in structured.text
+    assert structured.experimental_effect == "faces > shapes"
+    assert structured.effect_type == EffectType.CONTRAST
     assert "amygdala" not in flatten_text(structured).lower()
-    assert "3T" not in flatten_text(structured)
+    assert structured.subjects == ""
     assert structured.stimuli == ""
 
 
@@ -158,8 +111,8 @@ def test_heuristic_falls_back_to_caption_when_labels_are_empty():
             caption="All movement conditions versus Rest.",
         )
     )
-    assert "versus Rest" in structured.text
-    assert structured.task == ""
+    assert structured.experimental_effect == "All movement conditions versus Rest"
+    assert structured.effect_type == EffectType.VS_BASELINE
 
 
 def test_heuristic_rewrite_paper_shares_task_across_blocks():
@@ -190,8 +143,12 @@ def test_heuristic_rewrite_paper_shares_task_across_blocks():
     )
     by_key = rewriter.rewrite_paper(paper)
     assert by_key["T2::default"].task == by_key["T3::default"].task
-    assert "color trials" in by_key["T2::default"].text
-    assert "motion trials" in by_key["T3::default"].text
+    assert by_key["T2::default"].experimental_effect == (
+        "Certainty ratings in color trials"
+    )
+    assert by_key["T3::default"].experimental_effect == (
+        "Certainty ratings in motion trials"
+    )
 
 
 class _FakePaperClient:
@@ -212,13 +169,12 @@ class _FakePaperClient:
                 else "correlation with certainty in motion trials"
             )
             return {
+                "experiment_name": "main",
                 "blocks": [
                     {
                         "block_id": "default",
-                        "text": (
-                            "Certainty ratings after perceptual decisions "
-                            f"with color and motion displays, contrast {effect}."
-                        ),
+                        "experimental_effect": effect,
+                        "group_comparison": "",
                     }
                 ],
             }
@@ -262,8 +218,9 @@ def test_llm_rewrite_paper_returns_per_block_contrasts():
     )
     by_key = rewriter.rewrite_paper(paper)
     assert by_key["T2::default"].task == "Certainty ratings after perceptual decisions"
-    assert "color" in by_key["T2::default"].text
-    assert "motion" in by_key["T3::default"].text
+    assert by_key["T2::default"].subjects == "healthy adults"
+    assert "color" in by_key["T2::default"].experimental_effect
+    assert "motion" in by_key["T3::default"].experimental_effect
 
 
 def test_join_rewrite_text_flattens_lists():
@@ -273,7 +230,7 @@ def test_join_rewrite_text_flattens_lists():
     assert join_rewrite_text("looming-receding") == "looming-receding"
 
 
-def test_llm_rewrite_joins_list_stimuli():
+def test_llm_rewrite_joins_list_subjects_and_stimuli():
     class _ListClient:
         def generate_json(self, *, user_prompt, **kwargs):
             payload = json.loads(user_prompt)
@@ -283,7 +240,9 @@ def test_llm_rewrite_joins_list_stimuli():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "text": "Auditory looming with the contrast between looming > receding.",
+                            "experimental_effect": "looming > receding",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -328,6 +287,10 @@ def test_llm_rewrite_joins_list_stimuli():
         )
     )
     structured = by_key["T1::default"]
+    assert "[" not in structured.subjects
+    assert structured.subjects == (
+        "Patient TN (cortically blind), Control participants"
+    )
     assert structured.stimuli == "Flickering circles (20 Hz), Static circles"
 
 
@@ -346,7 +309,9 @@ def test_llm_payload_includes_article_title():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "text": "Auditory looming with the contrast between looming > receding.",
+                            "experimental_effect": "looming > receding",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -392,90 +357,10 @@ def test_llm_payload_includes_article_title():
         "Summary of results for the contrast looming—receding in Patient TN."
     )
     assert captured["table"]["paper_context"]["experiments"]
-    assert captured["table"]["paper_context"]["abbreviations"] == {}
-    assert "subjects" not in captured["table"]["paper_context"]
     assert captured["table"]["table_notes"] == ""
     table_instructions = captured["table"]["instructions"]
-    assert "query-like sentence" in table_instructions.lower()
-    assert "do not invent stimuli" in table_instructions.lower()
-    assert "locations of clusters" in table_instructions.lower()
+    assert "correlation, regression, parametric" in table_instructions
     assert "task" not in captured["table_format"].model_fields
-    assert "experiment_id" not in captured["table_format"].model_fields
-
-
-def test_call1_abbreviations_reach_call2_without_table_notes():
-    captured = {}
-
-    class _CaptureClient:
-        def generate_json(self, *, user_prompt, **kwargs):
-            payload = json.loads(user_prompt)
-            if "paper_context" in payload:
-                captured["table"] = payload
-                return {
-                    "blocks": [
-                        {
-                            "block_id": "default",
-                            "text": "n-back with the contrast AD vs CN.",
-                        }
-                    ],
-                }
-            captured["paper"] = payload
-            return {
-                "subjects": "ignored",
-                "experiments": [
-                    {"task": "n-back", "stimuli": "letters"},
-                ],
-                "abbreviations": {
-                    "AD": "Alzheimer's disease",
-                    "CN": "cognitively normal",
-                },
-            }
-
-    rewriter = LLMRewriter(client=_CaptureClient())
-    rewriter.rewrite_paper(
-        PaperTextBundle(
-            pmid=1,
-            pmcid=1,
-            title="n-back in AD",
-            methods_excerpt="Patients with AD and CN completed an n-back.",
-            blocks=[
-                BlockTextBundle(
-                    pmid=1,
-                    pmcid=1,
-                    table_id="T1",
-                    block_id="default",
-                    block_labels=BlockLabels(inner="AD vs CN"),
-                    table_notes="AD = Alzheimer's disease; CN = cognitively normal.",
-                ),
-                BlockTextBundle(
-                    pmid=1,
-                    pmcid=1,
-                    table_id="T2",
-                    block_id="default",
-                    block_labels=BlockLabels(),
-                    table_notes="AD = Alzheimer's disease; CN = cognitively normal.",
-                ),
-                BlockTextBundle(
-                    pmid=1,
-                    pmcid=1,
-                    table_id="T2",
-                    block_id="other",
-                    block_labels=BlockLabels(),
-                    table_notes="HC = healthy controls.",
-                ),
-            ],
-        )
-    )
-    assert "table_notes" not in captured["paper"]
-    assert captured["table"]["table_notes"] == (
-        "AD = Alzheimer's disease; CN = cognitively normal."
-    )
-    assert captured["table"]["paper_context"]["abbreviations"] == {
-        "AD": "Alzheimer's disease",
-        "CN": "cognitively normal",
-    }
-    assert rewriter.last_call1["abbreviations"]["AD"] == "Alzheimer's disease"
-    assert "paper_context.abbreviations" in captured["table"]["instructions"]
 
 
 def test_llm_uses_call2_text_not_labels():
@@ -484,10 +369,13 @@ def test_llm_uses_call2_text_not_labels():
             payload = json.loads(user_prompt)
             if "paper_context" in payload:
                 return {
+                    "experiment_name": "main",
                     "blocks": [
                         {
                             "block_id": "faces",
-                            "text": "Judging emotional faces versus shapes.",
+                            "experimental_effect": "faces > shapes",
+                            "effect_type": "interaction",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -521,20 +409,21 @@ def test_llm_uses_call2_text_not_labels():
             ],
         )
     )
-    assert by_key["T1::faces"].text == "Judging emotional faces versus shapes."
-    assert by_key["T1::faces"].task == "faces vs shapes"
+    assert by_key["T1::faces"].effect_type == EffectType.INTERACTION
 
 
-def test_missing_block_id_falls_back_to_heuristic():
-    class _WrongIdClient:
+def test_llm_omitted_effect_type_is_other_not_heuristic():
+    class _NoTypeClient:
         def generate_json(self, *, user_prompt, **kwargs):
             payload = json.loads(user_prompt)
             if "paper_context" in payload:
                 return {
+                    "experiment_name": "main",
                     "blocks": [
                         {
-                            "block_id": "not-the-leaf",
-                            "text": "This sentence belongs to a different id.",
+                            "block_id": "faces",
+                            "experimental_effect": "faces > shapes",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -549,7 +438,7 @@ def test_missing_block_id_falls_back_to_heuristic():
                 ],
             }
 
-    rewriter = LLMRewriter(client=_WrongIdClient())
+    rewriter = LLMRewriter(client=_NoTypeClient())
     by_key = rewriter.rewrite_paper(
         PaperTextBundle(
             pmid=1,
@@ -568,9 +457,7 @@ def test_missing_block_id_falls_back_to_heuristic():
             ],
         )
     )
-    assert "This sentence belongs to a different id." not in by_key["T1::faces"].text
-    assert "faces > shapes" in by_key["T1::faces"].text
-    assert by_key["T1::faces"].task == "faces vs shapes"
+    assert by_key["T1::faces"].effect_type == EffectType.OTHER
 
 
 def test_llm_task_equal_to_title_is_cleared():
@@ -587,7 +474,8 @@ def test_llm_task_equal_to_title_is_cleared():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "text": "Auditory looming with the contrast between looming > receding.",
+                            "experimental_effect": "looming > receding",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -640,7 +528,9 @@ def test_llm_retries_when_task_is_empty_then_fills_it():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "text": "Auditory looming with the contrast between looming > receding.",
+                            "experimental_effect": "looming > receding",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -696,7 +586,8 @@ def test_llm_retries_when_task_copies_title_then_fills_paradigm():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "text": "Auditory looming with the contrast between looming > receding.",
+                            "experimental_effect": "looming > receding",
+                            "group_comparison": "",
                         }
                     ],
                 }
@@ -758,7 +649,9 @@ def test_llm_two_experiments_table_picks_experiment_two():
                 "blocks": [
                     {
                         "block_id": "default",
-                        "text": "n-back with letter sequences, contrast 2-back > 0-back.",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
                     }
                 ],
             }
@@ -782,11 +675,10 @@ def test_llm_two_experiments_table_picks_experiment_two():
         )
     )
     structured = by_key["T3::default"]
-    assert structured.task == ""
-    assert structured.stimuli == ""
-    assert "n-back" in structured.text
-    assert "2-back" in structured.text
-    assert "mental rotation" not in structured.text
+    assert structured.task == "n-back"
+    assert structured.stimuli == "letter sequences"
+    assert structured.experimental_effect == "2-back > 0-back"
+    assert "mental rotation" not in structured.task
 
 
 def test_llm_one_experiment_omitted_name_inherits():
@@ -805,7 +697,9 @@ def test_llm_one_experiment_omitted_name_inherits():
                 "blocks": [
                     {
                         "block_id": "default",
-                        "text": "n-back with letter sequences, contrast 2-back > 0-back.",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
                     }
                 ],
             }
@@ -831,10 +725,9 @@ def test_llm_one_experiment_omitted_name_inherits():
     assert by_key["T1::default"].task == "n-back"
 
 
-def test_llm_retries_when_block_text_missing():
-    class _EmptyThenTextClient:
+def test_llm_two_experiments_missing_name_leaves_task_empty():
+    class _MissingNameClient:
         table_calls = 0
-        last_table_instructions = ""
 
         def generate_json(self, *, user_prompt, **kwargs):
             payload = json.loads(user_prompt)
@@ -851,17 +744,19 @@ def test_llm_retries_when_block_text_missing():
                     ],
                 }
             self.table_calls += 1
-            self.last_table_instructions = payload["instructions"]
-            text = (
-                ""
-                if self.table_calls == 1
-                else "n-back with the contrast between 2-back > 0-back."
-            )
             return {
-                "blocks": [{"block_id": "default", "text": text}],
+                "experiment_name": "",
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
+                    }
+                ],
             }
 
-    client = _EmptyThenTextClient()
+    client = _MissingNameClient()
     rewriter = LLMRewriter(client=client)
     by_key = rewriter.rewrite_paper(
         PaperTextBundle(
@@ -883,66 +778,8 @@ def test_llm_retries_when_block_text_missing():
     )
     assert client.table_calls == 2
     assert rewriter.n_table_name_retries == 1
-    assert "every listed block_id" in client.last_table_instructions.lower()
     assert by_key["T3::default"].task == ""
-    assert "2-back" in by_key["T3::default"].text
-
-
-def test_llm_retries_caption_chrome_then_uses_clean_sentence():
-    class _ChromeThenCleanClient:
-        table_calls = 0
-
-        def generate_json(self, *, user_prompt, **kwargs):
-            payload = json.loads(user_prompt)
-            if "paper_context" not in payload:
-                return {
-                    "subjects": "622 healthy adults",
-                    "experiments": [
-                        {
-                            "task": "Creative cognition meta-analysis",
-                            "stimuli": "",
-                        }
-                    ],
-                }
-            self.table_calls += 1
-            text = (
-                "Locations of clusters with significant ALE values for "
-                "unusual generation tasks."
-                if self.table_calls == 1
-                else (
-                    "Creative cognition ALE meta-analysis of unusual "
-                    "generation tasks."
-                )
-            )
-            return {"blocks": [{"block_id": "default", "text": text}]}
-
-    client = _ChromeThenCleanClient()
-    rewriter = LLMRewriter(client=client)
-    by_key = rewriter.rewrite_paper(
-        PaperTextBundle(
-            pmid=23966927,
-            pmcid=1,
-            title="Creative cognition",
-            methods_excerpt="ALE of creative cognition.",
-            blocks=[
-                BlockTextBundle(
-                    pmid=23966927,
-                    pmcid=1,
-                    table_id="T4",
-                    block_id="default",
-                    block_labels=BlockLabels(),
-                    caption=(
-                        "Locations of clusters with significant ALE values "
-                        "for unusual generation tasks."
-                    ),
-                )
-            ],
-        )
-    )
-    assert client.table_calls == 2
-    assert rewriter.n_table_name_retries == 1
-    assert "clusters" not in by_key["T4::default"].text.lower()
-    assert "unusual generation" in by_key["T4::default"].text.lower()
+    assert by_key["T3::default"].experimental_effect == "2-back > 0-back"
 
 
 def test_llm_same_table_two_blocks_one_table_call_caption_once():
@@ -966,11 +803,15 @@ def test_llm_same_table_two_blocks_one_table_call_caption_once():
                 "blocks": [
                     {
                         "block_id": "a",
-                        "text": "n-back with letter sequences, contrast 2-back > 0-back.",
+                        "experimental_effect": "2-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
                     },
                     {
                         "block_id": "b",
-                        "text": "n-back with letter sequences, contrast 1-back > 0-back.",
+                        "experimental_effect": "1-back > 0-back",
+                        "effect_type": "contrast",
+                        "group_comparison": "",
                     },
                 ],
             }
@@ -1010,8 +851,8 @@ def test_llm_same_table_two_blocks_one_table_call_caption_once():
     assert json.dumps(client.table_payload).count(caption) == 1
     assert len(client.table_payload["blocks"]) == 2
     assert "caption" not in client.table_payload["blocks"][0]
-    assert "2-back" in by_key["T1::a"].text
-    assert "1-back" in by_key["T1::b"].text
+    assert by_key["T1::a"].experimental_effect == "2-back > 0-back"
+    assert by_key["T1::b"].experimental_effect == "1-back > 0-back"
     assert by_key["T1::a"].task == "n-back"
 
 
@@ -1092,9 +933,15 @@ def test_heuristic_tn_fixture_does_not_copy_title():
     )
     by_key = rewriter.rewrite_paper(paper)
     assert by_key["T1::default"].task == ""
-    assert "looming > receding" in by_key["T1::default"].text
-    assert "main effect of motion condition" in by_key["T2A::default"].text
-    assert "main effect of motion condition" in by_key["T2B::default"].text
+    assert by_key["T1::default"].experimental_effect == "looming > receding"
+    assert by_key["T1::default"].effect_type == EffectType.CONTRAST
+    assert by_key["T2A::default"].experimental_effect == (
+        "main effect of motion condition"
+    )
+    assert by_key["T2A::default"].effect_type == EffectType.MAIN_EFFECT
+    assert by_key["T2B::default"].experimental_effect == (
+        "main effect of motion condition"
+    )
     assert by_key["T1::default"].task != _TN_TITLE
 
 
@@ -1130,7 +977,10 @@ def test_chrome_stripped_labels_flatten_from_caption():
 
 
 def test_quality_ok_rejects_missing_task_when_required():
-    structured = TextStructured(text="", task="")
+    structured = TextStructured(
+        task="",
+        experimental_effect="faces > shapes",
+    )
     ok, reason = quality_ok(structured, set(), require_task=True)
     assert ok is False
     assert reason == "missing_task"
@@ -1138,8 +988,8 @@ def test_quality_ok_rejects_missing_task_when_required():
 
 def test_quality_ok_keeps_effect_only_when_task_not_required():
     structured = TextStructured(
-        text="fMRI experiment with the contrast between faces > shapes.",
         task="",
+        experimental_effect="faces > shapes",
     )
     ok, reason = quality_ok(structured, set(), require_task=False)
     assert ok is True
@@ -1148,8 +998,8 @@ def test_quality_ok_keeps_effect_only_when_task_not_required():
 
 def test_quality_ok_accepts_short_paradigm_name():
     structured = TextStructured(
-        text="n-back with the contrast between 2-back > 0-back.",
         task="n-back",
+        experimental_effect="2-back > 0-back",
     )
     ok, reason = quality_ok(structured, set(), require_task=True)
     assert ok is True
@@ -1164,69 +1014,27 @@ def test_quality_ok_rejects_empty_flatten():
 
 def test_quality_ok_rejects_region_leakage():
     structured = TextStructured(
-        text="n-back with the contrast between faces > shapes in amygdala.",
         task="n-back",
+        experimental_effect="faces > shapes in amygdala",
     )
     ok, reason = quality_ok(structured, {"amygdala"}, require_task=True)
     assert ok is False
     assert reason == "region_leakage"
 
 
-def test_has_caption_chrome_flags_ale_cluster_prose():
-    assert has_caption_chrome(
-        "Locations of clusters with significant ALE values for "
-        "the creative cognition meta-analysis."
-    )
-    assert has_caption_chrome(
-        "The table displays locations of clusters with significant ALE values."
-    )
-    assert not has_caption_chrome(
-        "Creative cognition ALE meta-analysis with the contrast between "
-        "combination and generation tasks."
-    )
-
-
-def test_quality_ok_rejects_caption_chrome():
-    structured = TextStructured(
-        text=(
-            "Locations of clusters with significant ALE values for "
-            "the creative cognition meta-analysis."
-        ),
-        task="Creative cognition meta-analysis",
-    )
-    ok, reason = quality_ok(structured, set(), require_task=True)
-    assert ok is False
-    assert reason == "caption_chrome"
-
-
-def test_clean_contrast_caption_strips_ale_cluster_furniture():
-    assert (
-        clean_contrast_caption(
-            "Locations of clusters with significant ALE values for "
-            "unusual generation tasks."
-        )
-        == "unusual generation tasks"
-    )
-    assert (
-        clean_contrast_caption(
-            "The table displays locations of clusters with significant ALE "
-            "values for the creative cognition meta-analysis."
-        )
-        == "the creative cognition meta-analysis"
-    )
-
-
 def test_salvage_clears_leaking_slots_without_inventing_task():
     structured = TextStructured(
-        text="faces in the amygdala with the contrast between faces > shapes.",
         task="faces in the amygdala",
+        subjects="healthy adults",
         stimuli="faces shown in the amygdala localizer",
+        experimental_effect="faces > shapes",
     )
     salvaged = _salvage_region_leakage(structured, {"amygdala"})
     assert salvaged.task == ""
     assert salvaged.stimuli == ""
-    assert "amygdala" not in salvaged.text.lower()
-    assert "fMRI experiment" in salvaged.text
+    assert salvaged.subjects == "healthy adults"
+    assert salvaged.experimental_effect == "faces > shapes"
+    assert "fMRI experiment" not in salvaged.task
 
 
 def _certainty_paper() -> PaperTextBundle:
@@ -1296,7 +1104,7 @@ def test_cached_rewrite_paper_saves_and_resumes(tmp_path):
     assert second_hit is True
     assert client.n_calls == calls_after_first
     assert second["T2::default"].task == first["T2::default"].task
-    assert "color" in second["T2::default"].text
+    assert "color" in second["T2::default"].experimental_effect
 
 
 def test_cached_rewrite_paper_force_skips_cache(tmp_path):
@@ -1374,27 +1182,22 @@ def test_force_rewrite_flag_on_parser():
     assert default.force_rewrite is False
 
 
-def test_paper_instructions_keep_acronyms_without_subjects_field():
+def test_paper_instructions_short_subjects_and_keep_acronyms():
     lowered = _PAPER_INSTRUCTIONS.lower()
-    assert '"subjects"' not in lowered
+    assert "short clause" in lowered
+    assert "inclusion criteria" in lowered
     assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
-    assert "experiments" in lowered
-    assert "table_notes" not in lowered
-    assert "table notes" not in lowered
 
 
-def test_table_instructions_natural_sentence():
+def test_table_instructions_clean_effect_and_keep_acronyms():
     lowered = _TABLE_INSTRUCTIONS.lower()
-    assert "query-like sentence" in lowered
-    assert "do not invent" in lowered
-    assert "do not mention subjects" in lowered
+    assert "map identity" in lowered
+    assert "slow-5" in lowered or "frequency-band" in lowered
+    assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
     assert "table_notes" in lowered or "table notes" in lowered
-    assert "experiment_id" not in lowered
-    assert "locations of clusters" in lowered
-    assert "ale" in lowered
 
 
-def test_extra_subjects_in_call1_json_are_ignored():
+def test_long_subjects_are_kept_without_retry():
     class _VerboseSubjectsClient:
         def __init__(self) -> None:
             self.n_paper_calls = 0
@@ -1407,7 +1210,9 @@ def test_extra_subjects_in_call1_json_are_ignored():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "text": "Viewing faces versus shapes.",
+                            "experimental_effect": "faces > shapes",
+                            "effect_type": "contrast",
+                            "group_comparison": "",
                         }
                     ],
                 }

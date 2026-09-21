@@ -929,3 +929,83 @@ def test_sex_differences_anatomy_inners_are_not_leaves():
     )
 
 
+def test_coord_parent_span_with_missing_y_leaf_still_parses():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Contrast</th>
+              <th colspan="3">Peak MNI coordinates</th>
+              <th>Region</th>
+            </tr>
+            <tr>
+              <th></th><th>x</th><th></th><th>z</th><th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>AD vs CN</td><td>-8</td><td>-14</td><td>34</td><td>Cingulate</td></tr>
+            <tr><td></td><td>-34</td><td>20</td><td>40</td><td>Precentral</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="missing-y")
+    assert parsed.xyz_groups == [(1, 2, 3)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-8.0, -14.0, 34.0) in coords
+    assert (-34.0, 20.0, 40.0) in coords
+
+
+def test_wide_xyz_span_with_packed_triplets_is_parsed_conservatively():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Size</th><th>p</th><th colspan="5">x,y,z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="7">Realistic (p &lt; .001, unc.)</td></tr>
+            <tr><td>703</td><td>1.000</td><td>-8 -14 34</td><td>Right</td><td>Limbic</td><td>Cingulate</td><td>BA 23</td></tr>
+            <tr><td>117</td><td>0.000</td><td>-34 20 40</td><td>Left</td><td>Frontal</td><td>Precentral</td><td>BA 9</td></tr>
+            <tr><td>255</td><td>0.001</td><td>64 20 4</td><td>Right</td><td>Frontal</td><td>Inferior frontal</td><td>BA 45</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="packed-span")
+    assert parsed.xyz_groups == [(2, 2, 2)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-8.0, -14.0, 34.0) in coords
+    assert (-34.0, 20.0, 40.0) in coords
+    assert (64.0, 20.0, 4.0) in coords
+
+
+def test_wide_xyz_span_prefers_dominant_alignment_without_row_rescue():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Size</th><th>p</th><th colspan="5">x,y,z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>703</td><td>1.000</td><td>-8</td><td>-14</td><td>34</td><td>Right</td><td>Limbic</td></tr>
+            <tr><td>117</td><td>0.000</td><td>-34</td><td>20</td><td>40</td><td>Left</td><td>Frontal</td></tr>
+            <tr><td>255</td><td>0.001</td><td>Right</td><td>64</td><td>20</td><td>4</td><td>Frontal</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="drifted-row")
+    assert parsed.xyz_groups == [(2, 3, 4)]
+    coords = as_coord_set(parsed.union_coords())
+    # Dominant alignment rows are parsed; shifted row is intentionally ignored.
+    assert (-8.0, -14.0, 34.0) in coords
+    assert (-34.0, 20.0, 40.0) in coords
+    assert (64.0, 20.0, 4.0) not in coords
+
+

@@ -6,7 +6,8 @@ from src.tables.coords import (
     find_xyz_column_groups,
     is_coord_header,
     normalize_text,
-    score_xyz_groups,
+
+
     slugify,
     split_xyz_triplet,
     to_float,
@@ -16,6 +17,11 @@ from src.tables.classify import (
     looks_like_map_label,
     looks_like_non_map_banner,
     looks_like_inner_section,
+)
+from src.tables.coords import (
+    extract_xyz_candidates_from_header_cells,
+    select_xyz_groups_from_candidates,
+    xyz_group_hit_count,
 )
 
 
@@ -124,88 +130,77 @@ def test_find_xyz_groups_colspan_xyz_header_is_split():
     ) == [(4, 5, 6)]
 
 
-def test_xyz_groups_from_thead_colspan_peak_mni():
-    from lxml import etree
+def test_extract_candidates_from_structured_cells_handles_axis_leaves():
+    header_cells = [
+        {"text": "Cluster", "col_index": 0, "col_span": 1, "row_span": 2, "row_index": 0},
+        {"text": "MNI Coordinates", "col_index": 1, "col_span": 3, "row_span": 1, "row_index": 0},
+        {"text": "X", "col_index": 1, "col_span": 1, "row_span": 1, "row_index": 1},
+        {"text": "Y", "col_index": 2, "col_span": 1, "row_span": 1, "row_index": 1},
+        {"text": "Z", "col_index": 3, "col_span": 1, "row_span": 1, "row_index": 1},
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(header_cells, max_cols=4)
+    assert (1, 2, 3) in candidates
+    assert (1, 1, 1) in candidates
 
-    from src.tables.classify import xyz_groups_from_thead_colspans
 
-    table = etree.fromstring(
-        """
-        <table>
-          <thead>
-            <tr>
-              <th>Brain region</th>
-              <th>Brodmann area</th>
-              <th>Volume</th>
-              <th>Peak T value</th>
-              <th colspan="3">Peak MNI coordinates: x, y, z</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Medial frontal gyrus</td><td>10</td><td>5544</td><td>4.46</td>
-              <td>0</td><td>50</td><td>-2</td>
-            </tr>
-          </tbody>
-        </table>
-        """
+def test_select_xyz_groups_prefers_higher_hit_overlap_candidate():
+    tbody_grid = [
+        ["", "-16", "7", "-8"],
+        ["", "52", "-2", "23"],
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=[(1, 1, 1), (1, 2, 3)],
     )
-    assert xyz_groups_from_thead_colspans(table) == [(4, 5, 6)]
-    from src.tables.classify import get_headers
-
-    headers = get_headers(table)
-    assert find_xyz_column_groups(
-        headers, colspan_xyz_groups=xyz_groups_from_thead_colspans(table)
-    ) == [(4, 5, 6)]
+    assert groups == [(1, 2, 3)]
 
 
-def test_xyz_groups_from_thead_axis_leaves_ignore_bogus_yz_colspan():
-    """PMID 25830918-style: Y/Z thead cells with colspan=2 still map by start col."""
-    from lxml import etree
-
-    from src.tables.classify import (
-        classify_table,
-        get_headers,
-        xyz_groups_from_thead_axis_leaves,
+def test_select_xyz_groups_keeps_multiple_non_overlapping_valid_groups():
+    tbody_grid = [
+        ["", "-16", "7", "-8", "40", "-12", "18"],
+        ["", "52", "-2", "23", "-30", "10", "26"],
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=[(1, 2, 3), (4, 5, 6)],
     )
-    from src.tables.parse_blocks import parse_table_element
+    assert groups == [(1, 2, 3), (4, 5, 6)]
 
-    table = etree.fromstring(
-        """
-        <table>
-          <thead>
-            <tr>
-              <th rowspan="2">Cluster</th>
-              <th colspan="5">MNI Coordinates</th>
-              <th rowspan="2">k</th>
-              <th rowspan="2">Peak Significance</th>
-              <th rowspan="2">Anatomical Region</th>
-            </tr>
-            <tr>
-              <th>X</th>
-              <th colspan="2">Y</th>
-              <th colspan="2">Z</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>1</td>
-              <td>-2</td>
-              <td>-92</td>
-              <td colspan="2">4</td>
-              <td colspan="2">6617</td>
-              <td>6.75</td>
-              <td>Occipital pole</td>
-            </tr>
-          </tbody>
-        </table>
-        """
+
+def test_select_xyz_groups_keeps_packed_triplet_when_split_has_no_hits():
+    tbody_grid = [
+        ["", "-16, 7, -8", "", ""],
+        ["", "52, -2, 23", "", ""],
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=[(1, 2, 3), (1, 1, 1)],
     )
-    assert xyz_groups_from_thead_axis_leaves(table) == [(1, 2, 4)]
-    _mode, _label, groups = classify_table(table)
-    assert groups == [(1, 2, 4)]
-    parsed = parse_table_element(table, table_id="t1", caption="Peaks")
-    assert (-2.0, -92.0, 4.0) in parsed.union_coords()
+    assert groups == [(1, 1, 1)]
+
+
+def test_select_xyz_groups_respects_min_hit_ratio():
+    tbody_grid = [
+        ["", "-16", "7", "-8"],
+        ["row-2", "", "", ""],
+        ["row-3", "", "", ""],
+        ["row-4", "", "", ""],
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=[(1, 2, 3)],
+        min_hit_ratio=0.5,
+    )
+    assert groups == []
+
+
+def test_xyz_group_hit_count_counts_only_plausible_rows():
+    tbody_grid = [
+        ["", "-16", "7", "-8"],
+        ["", "0", "0", "0"],
+        ["", "200", "7", "-8"],
+    ]
+    assert xyz_group_hit_count(tbody_grid, (1, 2, 3)) == 1
 
 
 def test_find_xyz_groups_parent_plus_axis_leaves_are_split():
@@ -250,34 +245,6 @@ def test_find_xyz_groups_keeps_three_named_coordinate_columns():
         "Z",
     ]
     assert find_xyz_column_groups(headers) == [(1, 2, 3)]
-
-
-def test_score_keeps_two_real_coord_groups():
-    headers = [
-        "Right hand x",
-        "Right hand y",
-        "Right hand z",
-        "stat",
-        "Left hand x",
-        "Left hand y",
-        "Left hand z",
-    ]
-    ranked = score_xyz_groups(headers, [(0, 1, 2), (4, 5, 6)])
-    assert ranked == [(0, 1, 2), (4, 5, 6)]
-
-
-def test_score_prefers_talairach_over_misaligned_xyz():
-    headers = [
-        "Area x",
-        "Left/Right y",
-        "Cluster size z",
-        "Talairach coordinates",
-        "Talairach coordinates",
-        "Talairach coordinates",
-        "T value",
-    ]
-    ranked = score_xyz_groups(headers, [(0, 1, 2), (3, 4, 5)])
-    assert ranked == [(3, 4, 5)]
 
 
 def test_abbreviation_section_detection():

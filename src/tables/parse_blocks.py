@@ -239,7 +239,11 @@ def parse_table_element(
             structure_source=structure_source,
         )
 
-    group_labels = [xyz_group_stem(headers, group) for group in xyz_groups]
+    group_labels = (
+        list(layout.xyz_group_labels)
+        if layout.xyz_group_labels and len(layout.xyz_group_labels) == len(xyz_groups)
+        else [xyz_group_stem(headers, group) for group in xyz_groups]
+    )
     blocks: list[LeafBlock] = []
     row_trace: list[dict[str, Any]] = []
     outer_label: str | None = None
