@@ -30,8 +30,6 @@ from src.tables.coords import (
     detect_coordinate_space,
     extract_all_xyz_from_cells,
     extract_xyz_from_cells,
-    find_xyz_column_groups,
-    score_xyz_groups,
     slugify,
     split_header_leaf_label,
     split_xyz_triplet,

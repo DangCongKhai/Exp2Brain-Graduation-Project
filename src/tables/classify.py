@@ -9,13 +9,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.schemas import TableMode
 from src.tables.coords import (
+    HeaderCellDict,
+    extract_xyz_candidates_from_header_cells,
     find_comparison_column,
-    find_xyz_column_groups,
     header_group_looks_like_label,
     header_looks_like_comparison,
     looks_like_leading_omission,
     normalize_text,
-    score_xyz_groups,
+    select_xyz_groups_from_candidates,
     xyz_group_stem,
 )
 from src.tables.label_patterns import (
@@ -44,9 +45,21 @@ def cell_text(element: etree._Element | None) -> str:
 class TheadExpansion(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    headers: list[str]
-    colspan_xyz_groups: list[tuple[int, int, int]]
-    axis_xyz_groups: list[tuple[int, int, int]]
+    # Canonical header representation.
+    header_cells: list["HeaderCell"]
+    # Derived leaf-view headers for labeling/legacy header-text consumers.
+    headers_text: list[str]
+    max_cols: int
+
+
+class HeaderCell(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str
+    col_index: int
+    col_span: int
+    row_span: int
+    row_index: int
 
 
 class TableLayoutAnalysis(BaseModel):
@@ -60,98 +73,35 @@ class TableLayoutAnalysis(BaseModel):
 
 
 def extract_thead_metadata(table_element: etree._Element) -> TheadExpansion:
-    """Expand thead once and return flattened headers plus xyz hints."""
-    headers, colspan_xyz, axis_xyz = _expand_thead(table_element)
+    """Expand thead once into canonical cells + derived header-text view."""
+    header_cells, headers_text, max_cols = _expand_thead(table_element)
     return TheadExpansion(
-        headers=headers,
-        colspan_xyz_groups=colspan_xyz,
-        axis_xyz_groups=axis_xyz,
+        header_cells=header_cells,
+        headers_text=headers_text,
+        max_cols=max_cols,
     )
 
 
 def expand_thead_headers(table_element: etree._Element) -> list[str]:
-    """Expand multi-row thead (colspan + rowspan) into flat leaf column labels."""
-    return extract_thead_metadata(table_element).headers
-
-
-def xyz_groups_from_thead_colspans(
-    table_element: etree._Element,
-) -> list[tuple[int, int, int]]:
-    """Return split xyz groups implied by thead cells with colspan >= 3.
-
-    A single header like ``Peak MNI coordinates: x, y, z`` spanning three
-    columns expands to three identical strings; colspan is what tells us
-    those are split axis columns, not three combined triplet columns.
-    """
-    return extract_thead_metadata(table_element).colspan_xyz_groups
-
-
-def xyz_groups_from_thead_axis_leaves(
-    table_element: etree._Element,
-) -> list[tuple[int, int, int]]:
-    """Return xyz groups from bare ``X``/``Y``/``Z`` thead cells by start column.
-
-    Uses each axis cell's starting grid column and ignores bogus leaf colspans
-    (e.g. ``Y``/``Z`` with ``colspan=2``) so the group still lines up with
-    body cells after ``expand_tbody_grid``.
-    """
-    return extract_thead_metadata(table_element).axis_xyz_groups
-
-
-_AXIS_LEAF = re.compile(r"(?i)^[xyz]$")
-
-
-def _xyz_groups_from_axis_leaf_starts(
-    axis_leaves: list[tuple[str, int]],
-) -> list[tuple[int, int, int]]:
-    """Pair ordered X→Y→Z leaf starts into xyz column groups."""
-    groups: list[tuple[int, int, int]] = []
-    index = 0
-    while index < len(axis_leaves):
-        axis, x_column = axis_leaves[index]
-        if axis != "x":
-            index += 1
-            continue
-        y_column: int | None = None
-        z_column: int | None = None
-        next_index = index + 1
-        for cursor in range(index + 1, len(axis_leaves)):
-            leaf_axis, leaf_column = axis_leaves[cursor]
-            if y_column is None and leaf_axis == "y" and leaf_column > x_column:
-                y_column = leaf_column
-            elif (
-                y_column is not None
-                and leaf_axis == "z"
-                and leaf_column > y_column
-            ):
-                z_column = leaf_column
-                next_index = cursor + 1
-                break
-        if y_column is not None and z_column is not None:
-            groups.append((x_column, y_column, z_column))
-            index = next_index
-        else:
-            index += 1
-    return groups
+    """Return derived per-column header text from canonical header cells."""
+    return extract_thead_metadata(table_element).headers_text
 
 
 def _expand_thead(
     table_element: etree._Element,
 ) -> tuple[
+    list[HeaderCell],
     list[str],
-    list[tuple[int, int, int]],
-    list[tuple[int, int, int]],
+    int,
 ]:
-    """Expand thead into flat headers, colspan xyz groups, and axis-leaf groups."""
-    from src.tables.coords import _COORD_HEAD_XYZ
-
+    """Return canonical header cells + derived header-text leaf view."""
     thead = table_element.find(".//thead")
     if thead is None:
-        return [], [], []
+        return [], [], 0
 
     rows = thead.findall("./tr")
     if not rows:
-        return [], [], []
+        return [], [], 0
 
     # First pass: estimate width from explicit colspans (ignoring rowspan holes)
     max_cols = 0
@@ -167,23 +117,17 @@ def _expand_thead(
         parsed.append(cells)
 
     if max_cols == 0:
-        return [], [], []
+        return [], [], 0
 
     n_rows = len(parsed)
-    grid: list[list[str]] = [["" for _ in range(max_cols)] for _ in range(n_rows)]
-    occupied: list[list[bool]] = [
-        [False for _ in range(max_cols)] for _ in range(n_rows)
-    ]
-    colspan_xyz: list[tuple[int, int, int]] = []
-    seen_xyz: set[tuple[int, int, int]] = set()
-    axis_leaves: list[tuple[str, int]] = []
+    occupied: list[list[bool]] = [[False for _ in range(max_cols)] for _ in range(n_rows)]
+    header_cells: list[HeaderCell] = []
 
     def ensure_cols(width: int) -> None:
         nonlocal max_cols
         if width <= max_cols:
             return
         for row_index in range(n_rows):
-            grid[row_index].extend([""] * (width - max_cols))
             occupied[row_index].extend([False] * (width - max_cols))
         max_cols = width
 
@@ -193,42 +137,41 @@ def _expand_thead(
             while column_index < max_cols and occupied[row_index][column_index]:
                 column_index += 1
             ensure_cols(column_index + colspan)
-            normalized = normalize_text(text)
-            if (
-                colspan >= 3
-                and normalized
-                and _COORD_HEAD_XYZ.search(normalized)
-            ):
-                group = (column_index, column_index + 1, column_index + 2)
-                if group not in seen_xyz:
-                    seen_xyz.add(group)
-                    colspan_xyz.append(group)
-            if normalized and _AXIS_LEAF.match(normalized):
-                axis_leaves.append((normalized.lower(), column_index))
+            header_cells.append(
+                HeaderCell(
+                    text=text,
+                    col_index=column_index,
+                    col_span=colspan,
+                    row_span=rowspan,
+                    row_index=row_index,
+                )
+            )
             for column_delta in range(colspan):
                 absolute_column = column_index + column_delta
-                grid[row_index][absolute_column] = text
                 for row_delta in range(rowspan):
                     absolute_row = row_index + row_delta
                     if absolute_row < n_rows:
                         ensure_cols(absolute_column + 1)
                         occupied[absolute_row][absolute_column] = True
             column_index += colspan
-
-    headers: list[str] = []
+    headers_text: list[str] = []
     for column_index in range(max_cols):
-        parts = [
-            grid[row_index][column_index]
-            for row_index in range(n_rows)
-            if grid[row_index][column_index]
+        covering = [
+            cell
+            for cell in header_cells
+            if cell.col_index <= column_index < cell.col_index + cell.col_span
+            and cell.text
         ]
-        deduped: list[str] = []
-        for part in parts:
-            if not deduped or deduped[-1] != part:
-                deduped.append(part)
-        headers.append(" ".join(deduped).strip())
-    axis_xyz = _xyz_groups_from_axis_leaf_starts(axis_leaves)
-    return headers, colspan_xyz, axis_xyz
+        covering.sort(key=lambda cell: cell.row_index)
+        parts: list[str] = []
+        for cell in covering:
+            text = cell.text.strip()
+            if not text:
+                continue
+            if not parts or parts[-1] != text:
+                parts.append(text)
+        headers_text.append(" ".join(parts).strip())
+    return header_cells, headers_text, max_cols
 
 
 def get_headers(table_element: etree._Element) -> list[str]:
@@ -704,22 +647,37 @@ def analyze_table_layout(
 
     This is the canonical entrypoint for consumers that need multiple
     layout artifacts, so we avoid repeating header/thead work.
+
+    XYZ selection pipeline:
+    1) Extract canonical ``header_cells`` with visual geometry.
+    2) Derive xyz candidates from header-cell rules.
+    3) Validate/select candidates conservatively using tbody evidence.
     """
     thead_metadata = extract_thead_metadata(table_element)
-    headers = headers if headers is not None else thead_metadata.headers
+    headers = headers if headers is not None else thead_metadata.headers_text
     n_cols = infer_n_cols(table_element, headers)
-    # Axis leaves (bare X/Y/Z) beat colspan phrase groups and flattened text:
-    # bogus leaf colspans (Y/Z colspan=2) still yield correct start indices.
-    axis_xyz = thead_metadata.axis_xyz_groups
-    colspan_xyz = thead_metadata.colspan_xyz_groups
-    seed_xyz = axis_xyz or colspan_xyz
-    xyz_groups = (
-        find_xyz_column_groups(headers, colspan_xyz_groups=seed_xyz)
-        if headers
-        else list(seed_xyz)
+    header_cells_payload: list[HeaderCellDict] = [
+        {
+            "text": cell.text,
+            "col_index": cell.col_index,
+            "col_span": cell.col_span,
+            "row_span": cell.row_span,
+            "row_index": cell.row_index,
+        }
+        for cell in thead_metadata.header_cells
+    ]
+    header_xyz_candidates = extract_xyz_candidates_from_header_cells(
+        header_cells_payload, max_cols=max(thead_metadata.max_cols, n_cols)
     )
-    xyz_groups = score_xyz_groups(headers, xyz_groups) if headers else xyz_groups
-
+    print("header_cells_payload:", header_cells_payload)
+    print("header_xyz_candidates: ", header_xyz_candidates)
+    tbody_grid = expand_tbody_grid(table_element, n_cols)
+    xyz_groups = select_xyz_groups_from_candidates(
+        headers,
+        tbody_grid=tbody_grid,
+        candidates=header_xyz_candidates,
+    )
+    
     sections = has_section_rows(table_element, n_cols)
     nested_sections = has_nested_section_rows(table_element, n_cols) if sections else False
     label_col = find_rowspan_label_column(table_element, n_cols, headers=headers)
