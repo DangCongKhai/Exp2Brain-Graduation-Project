@@ -16,7 +16,12 @@ from src.tables.parse_blocks import (
     parse_table_element,
     prefer_neuroquery_coords_for_single_map,
 )
-from src.tables.validate import as_coord_set, reconcile
+from src.tables.validate import (
+    apply_parser_trusted_override,
+    as_coord_set,
+    load_parser_trusted_tables,
+    reconcile,
+)
 from src.schemas import (
     BlockLabels,
     ComparisonLabelHint,
@@ -273,6 +278,116 @@ def test_left_pad_talairach_17764976():
         assert abs(z) < 100  # T-values as z were ~3–5 with shifted x/y
     result = reconcile(parsed, _nq_index()[(17764976, "tbl3")])
     assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc2491646_t2_tx_mm_headers_parse_talairach():
+    """T-x/T-y/T-z (mm) leaves must be selected; Magn. must not become x."""
+    parsed = _parse(18601726, "T2")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(1, 2, 3)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-18.5, -16.1, -22.2) in coords
+    assert (50.8, -0.6, -28.2) in coords
+    assert (1.2, -18.5, -16.1) not in coords
+    result = reconcile(parsed, _nq_index()[(18601726, "T2")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc2697279_t3_xmm_headers_skip_zscore():
+    """x/y/z (mm) after Maximum z-score; z-score must not be read as x."""
+    parsed = _parse(19365394, "T3")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 4, 5)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-6.0, -28.0, -8.0) in coords
+    assert (44.0, 12.0, -8.0) in coords
+    assert (3.6, -6.0, -28.0) not in coords
+    result = reconcile(parsed, _nq_index()[(19365394, "T3")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5069650_t2_mni_spans_skip_leading_zscore():
+    """4-col MNI spans without x/y/z leaves: use shifted xyz, not z-score+x+y."""
+    parsed = _parse(26991559, "hbm23184-tbl-0002")
+    assert parsed is not None
+    assert parsed.mode == TableMode.HEADERS_LABEL
+    assert parsed.xyz_groups == [(2, 3, 4), (6, 7, 8)]
+    assert len(parsed.blocks) == 2
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert any(inner and "Patients" in inner for inner in inners)
+    assert any(inner and "Controls" in inner for inner in inners)
+    coords = as_coord_set(parsed.union_coords())
+    assert (-24.0, -14.0, 66.0) in coords
+    assert (58.0, 2.0, 34.0) in coords
+    assert (-58.0, -2.0, 34.0) in coords
+    assert (10.5, -24.0, -14.0) not in coords
+    assert (10.2, -58.0, -2.0) not in coords
+    nq_expected = _nq_index()[(26991559, "hbm23184-tbl-0002")]
+    result = reconcile(parsed, nq_expected)
+    trusted = load_parser_trusted_tables(
+        REPO / "data/mappings/parser_trusted_tables.csv"
+    )
+    overridden = apply_parser_trusted_override(
+        result,
+        parsed,
+        pmid=26991559,
+        table_id="hbm23184-tbl-0002",
+        trusted_tables=trusted,
+    )
+    assert overridden["status"] == "exact_match"
+    assert (-24.0, -14.0, 66.0) in as_coord_set(parsed.union_coords())
+    assert (10.5, -24.0, -14.0) not in as_coord_set(parsed.union_coords())
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5069650_t3_mni_spans_skip_leading_zscore():
+    parsed = _parse(26991559, "hbm23184-tbl-0003")
+    assert parsed is not None
+    assert parsed.mode == TableMode.HEADERS_LABEL
+    assert parsed.xyz_groups == [(2, 3, 4), (6, 7, 8)]
+    coords = as_coord_set(parsed.union_coords())
+    assert len(coords) >= 20
+    assert (-62.0, -28.0, 34.0) in coords
+    assert (10.5, -24.0, -14.0) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4604250_t2_prefers_mni_peak_over_displacement_xyz():
+    """Misaligned x/y/z leaves must not beat Coordinate of p Peak Voxel."""
+    parsed = _parse(26189075, "t0010")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(7, 8, 9)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (48.0, 52.0, 12.0) in coords
+    assert (56.0, 34.0, 18.0) in coords
+    assert (-70.0, -44.0, -2.0) in coords
+    assert (-0.0, 0.1, 34.0) not in coords
+    assert (-0.1, 0.1, 95.0) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4604250_t3_prefers_mni_peak_over_displacement_xyz():
+    parsed = _parse(26189075, "t0015")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(7, 8, 9)]
+    coords = as_coord_set(parsed.union_coords())
+    assert coords == {(18.0, -102.0, -12.0)}
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc3536745_t2_left_right_talairach_skips_zmax_mm3():
+    """Left/right xyz groups; zmax/zmean/mm3 must not become a triplet."""
+    parsed = _parse(23301101, "pone-0053699-t002")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(1, 2, 3), (4, 5, 6)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-43.0, 33.0, 0.0) in coords
+    assert (43.0, 22.0, 27.0) in coords
+    assert (22.0, 27.0, 4.3) not in coords
+    assert (22.0, 27.0, 4.28) not in coords
 
 
 _NETWORK_CONTRAST_TABLE = """

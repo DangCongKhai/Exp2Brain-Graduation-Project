@@ -657,7 +657,8 @@ def analyze_table_layout(
     XYZ selection pipeline:
     1) Extract canonical ``header_cells`` with visual geometry.
     2) Derive xyz candidates from header-cell rules.
-    3) Validate/select candidates conservatively using tbody evidence.
+    3) Validate candidates with tbody evidence, preferring coordinate-name
+       spans over misaligned axis leaves.
     """
     thead_metadata = extract_thead_metadata(table_element)
     headers = headers if headers is not None else thead_metadata.headers_text
@@ -679,6 +680,7 @@ def analyze_table_layout(
     xyz_groups = select_xyz_groups_from_candidates(
         tbody_grid=tbody_grid,
         candidates=header_xyz_candidates,
+        header_cells=header_cells_payload,
     )
     xyz_group_labels = [
         xyz_group_label_from_header_cells(header_cells_payload, group)

@@ -60,7 +60,10 @@ from src.tables.parse_blocks import (
 )
 from src.tables.regression import compare_parse_inventories, write_parse_diff
 from src.tables.validate import (
+    PARSER_TRUSTED_TABLES_RELATIVE,
+    apply_parser_trusted_override,
     clear_quarantine_entry,
+    load_parser_trusted_tables,
     reconcile,
     write_quarantine,
 )
@@ -226,6 +229,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     coords_df = load_neuroquery_coords(args.neuroquery_tsv)
     expected_index = coords_index_from_df(coords_df)
     path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
+    parser_trusted_tables = load_parser_trusted_tables(
+        repo / PARSER_TRUSTED_TABLES_RELATIVE
+    )
     quarantine_dir = repo / "data/quarantine"
     quarantine_dir.mkdir(parents=True, exist_ok=True)
 
@@ -337,6 +343,13 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             break
 
                     result = reconcile(parsed, expected)
+                    result = apply_parser_trusted_override(
+                        result,
+                        parsed,
+                        pmid=pmid,
+                        table_id=table_id,
+                        trusted_tables=parser_trusted_tables,
+                    )
                     if (
                         llm_client is not None
                         and matched_table_element is not None

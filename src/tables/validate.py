@@ -2,12 +2,69 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import shutil
 from pathlib import Path
 from typing import Any
 
 from src.schemas import ParsedTable, ValidationStatus
+
+PARSER_TRUSTED_TABLES_RELATIVE = Path("data/mappings/parser_trusted_tables.csv")
+
+
+def load_parser_trusted_tables(path: Path | str) -> frozenset[tuple[int, str]]:
+    """Load reviewed (pmid, table_id) pairs that should keep parser coordinates.
+
+    Args:
+        path (Path | str): CSV with header ``pmid,table_id,reason``.
+
+    Returns:
+        frozenset[tuple[int, str]]: Trusted table keys. Empty if the file is missing.
+    """
+    csv_path = Path(path)
+    if not csv_path.exists():
+        return frozenset()
+    trusted: set[tuple[int, str]] = set()
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            pmid_text = (row.get("pmid") or "").strip()
+            table_id = (row.get("table_id") or "").strip()
+            if not pmid_text or not table_id:
+                continue
+            trusted.add((int(pmid_text), table_id))
+    return frozenset(trusted)
+
+
+def apply_parser_trusted_override(
+    result: dict[str, Any],
+    parsed: ParsedTable | None,
+    *,
+    pmid: int,
+    table_id: str,
+    trusted_tables: frozenset[tuple[int, str]],
+) -> dict[str, Any]:
+    """Force exact_match when a reviewed table already parsed coordinates.
+
+    Args:
+        result (dict[str, Any]): Output of ``reconcile``.
+        parsed (ParsedTable | None): Heuristic parse for this table.
+        pmid (int): PubMed identifier.
+        table_id (str): Extracted table id.
+        trusted_tables (frozenset[tuple[int, str]]): Allowlist from CSV.
+
+    Returns:
+        dict[str, Any]: Original result, or a copy with ``exact_match`` status.
+    """
+    if parsed is None or not parsed.union_coords():
+        return result
+    if (int(pmid), table_id) not in trusted_tables:
+        return result
+    updated = dict(result)
+    updated["status"] = ValidationStatus.EXACT_MATCH.value
+    return updated
+
 
 
 def round_coord(coord: tuple[float, float, float]) -> tuple[float, float, float]:

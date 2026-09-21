@@ -1,27 +1,26 @@
 """Unit tests for coordinate helpers."""
 
 from src.tables.coords import (
+    _axis_letter_from_header,
+    extract_xyz_candidates_from_header_cells,
     extract_xyz_from_cells,
     find_comparison_column,
     find_xyz_column_groups,
+    header_group_looks_like_label,
     is_coord_header,
     normalize_text,
-
-
+    select_xyz_groups_from_candidates,
     slugify,
     split_xyz_triplet,
     to_float,
+    xyz_group_hit_count,
 )
+from src.schemas import TableMode
 from src.tables.classify import (
     looks_like_abbreviation_section,
     looks_like_map_label,
     looks_like_non_map_banner,
     looks_like_inner_section,
-)
-from src.tables.coords import (
-    extract_xyz_candidates_from_header_cells,
-    select_xyz_groups_from_candidates,
-    xyz_group_hit_count,
 )
 
 
@@ -74,6 +73,12 @@ def test_left_pad_only_when_continuation():
     assert left_pad_short_row(short_side, 7) == ["", "L", "5", "-32", "-1", "15", "3.68"]
     region_row = ["Insula", "R", "5", "34", "26", "12"]
     assert left_pad_short_row(region_row, 7) == region_row
+
+
+def test_header_group_looks_like_label_patients_controls():
+    assert header_group_looks_like_label("Patients (n=26)")
+    assert header_group_looks_like_label("Controls (n=22)")
+    assert not header_group_looks_like_label("MNI Coordinates")
 
 
 def test_is_coord_header_accepts_xyz_sequences():
@@ -130,6 +135,28 @@ def test_find_xyz_groups_colspan_xyz_header_is_split():
     ) == [(4, 5, 6)]
 
 
+def test_axis_letter_from_header_accepts_axis_containing_leaves():
+    assert _axis_letter_from_header("x") == "x"
+    assert _axis_letter_from_header("Y") == "y"
+    assert _axis_letter_from_header("x (mm)") == "x"
+    assert _axis_letter_from_header("T-x (mm)") == "x"
+    assert _axis_letter_from_header("T-y (mm)") == "y"
+    assert _axis_letter_from_header("T-z (mm)") == "z"
+    assert _axis_letter_from_header("coord x") == "x"
+    assert _axis_letter_from_header("MNI coordinates of local maxima x") == "x"
+
+
+def test_axis_letter_from_header_rejects_stats_and_combined_xyz():
+    assert _axis_letter_from_header("Maximum z-score") is None
+    assert _axis_letter_from_header("z-score") is None
+    assert _axis_letter_from_header("Peak z") is None
+    assert _axis_letter_from_header("t-value") is None
+    assert _axis_letter_from_header("p-value") is None
+    assert _axis_letter_from_header("x, y, z") is None
+    assert _axis_letter_from_header("xyz") is None
+    assert _axis_letter_from_header("Region") is None
+
+
 def test_extract_candidates_from_structured_cells_handles_axis_leaves():
     header_cells = [
         {"text": "Cluster", "col_index": 0, "col_span": 1, "row_span": 2, "row_index": 0},
@@ -143,6 +170,84 @@ def test_extract_candidates_from_structured_cells_handles_axis_leaves():
     assert (1, 1, 1) in candidates
 
 
+def test_extract_candidates_accepts_tx_mm_axis_leaves():
+    header_cells = [
+        {"text": "Magn.", "col_index": 0, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "T-x (mm)", "col_index": 1, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "T-y (mm)", "col_index": 2, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "T-z (mm)", "col_index": 3, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "Hem.", "col_index": 4, "col_span": 1, "row_span": 1, "row_index": 0},
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(header_cells, max_cols=8)
+    assert candidates
+    assert (1, 2, 3) in candidates
+
+
+def test_extract_candidates_accepts_x_mm_axis_leaves():
+    header_cells = [
+        {"text": "Fattening Food > Object", "col_index": 0, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "No. of voxels", "col_index": 1, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "Maximum z-score", "col_index": 2, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "x (mm)", "col_index": 3, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "y (mm)", "col_index": 4, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "z (mm)", "col_index": 5, "col_span": 1, "row_span": 1, "row_index": 0},
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(header_cells, max_cols=6)
+    assert candidates
+    assert (3, 4, 5) in candidates
+    assert (2, 3, 4) not in candidates
+
+
+def test_extract_candidates_wide_mni_span_seeds_packed_and_sliding():
+    header_cells = [
+        {"text": "", "col_index": 0, "col_span": 1, "row_span": 2, "row_index": 0},
+        {"text": "Patients (n=26)", "col_index": 1, "col_span": 4, "row_span": 1, "row_index": 0},
+        {"text": "Controls (n=22)", "col_index": 5, "col_span": 4, "row_span": 1, "row_index": 0},
+        {"text": "MNI Coordinates", "col_index": 1, "col_span": 4, "row_span": 1, "row_index": 1},
+        {"text": "MNI Coordinates", "col_index": 5, "col_span": 4, "row_span": 1, "row_index": 1},
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(header_cells, max_cols=9)
+    assert candidates
+    for group in ((1, 1, 1), (1, 2, 3), (2, 3, 4), (5, 5, 5), (5, 6, 7), (6, 7, 8)):
+        assert group in candidates
+
+
+def test_extract_candidates_uses_descendant_side_anchors():
+    header_cells = [
+        {"text": "Region", "col_index": 0, "col_span": 1, "row_span": 2, "row_index": 0},
+        {"text": "MNI Coordinates", "col_index": 1, "col_span": 8, "row_span": 1, "row_index": 0},
+        {"text": "Patients (n=26)", "col_index": 1, "col_span": 4, "row_span": 1, "row_index": 1},
+        {"text": "Controls (n=22)", "col_index": 5, "col_span": 4, "row_span": 1, "row_index": 1},
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(header_cells, max_cols=9)
+    assert candidates
+    assert (1, 1, 1) in candidates
+    assert (1, 2, 3) in candidates
+    assert (2, 3, 4) in candidates
+    assert (5, 5, 5) in candidates
+    assert (5, 6, 7) in candidates
+    assert (6, 7, 8) in candidates
+
+
+def test_extract_candidates_left_right_sides_do_not_swallow_stat_columns():
+    """Last side group is its own colspan, not Talairach remainder through mm3."""
+    header_cells = [
+        {"text": "AREA", "col_index": 0, "col_span": 1, "row_span": 2, "row_index": 0},
+        {"text": "Talairach coordinates", "col_index": 1, "col_span": 9, "row_span": 1, "row_index": 0},
+        {"text": "left", "col_index": 1, "col_span": 3, "row_span": 1, "row_index": 1},
+        {"text": "right", "col_index": 4, "col_span": 3, "row_span": 1, "row_index": 1},
+        {"text": "zmax", "col_index": 7, "col_span": 1, "row_span": 1, "row_index": 1},
+        {"text": "zmean", "col_index": 8, "col_span": 1, "row_span": 1, "row_index": 1},
+        {"text": "mm3", "col_index": 9, "col_span": 1, "row_span": 1, "row_index": 1},
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(header_cells, max_cols=10)
+    assert (1, 2, 3) in candidates
+    assert (4, 5, 6) in candidates
+    assert (5, 6, 7) not in candidates
+    assert (6, 7, 8) not in candidates
+    assert (7, 8, 9) not in candidates
+
+
 def test_select_xyz_groups_prefers_higher_hit_overlap_candidate():
     tbody_grid = [
         ["", "-16", "7", "-8"],
@@ -151,6 +256,83 @@ def test_select_xyz_groups_prefers_higher_hit_overlap_candidate():
     groups = select_xyz_groups_from_candidates(
         tbody_grid=tbody_grid,
         candidates=[(1, 1, 1), (1, 2, 3)],
+    )
+    assert groups == [(1, 2, 3)]
+
+
+def test_select_xyz_groups_prefers_wider_x_spread_on_tied_hits():
+    """Equal hit counts: prefer the shifted xyz window over a leading z-score column."""
+    tbody_grid = [
+        ["", "10.5", "-24", "-14", "66"],
+        ["", "6.5", "58", "2", "34"],
+        ["", "10.8", "-34", "-14", "62"],
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=[(1, 2, 3), (2, 3, 4)],
+    )
+    assert groups == [(2, 3, 4)]
+
+
+def test_select_xyz_groups_prefers_coord_header_over_misaligned_axis_leaves():
+    """Displacement x/y plus voxel-count z must lose to an MNI peak span."""
+    header_cells = [
+        {"text": "Clusters", "col_index": 0, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "Group", "col_index": 1, "col_span": 1, "row_span": 1, "row_index": 0},
+        {
+            "text": "Mean of Edge Displacement (mm)",
+            "col_index": 2,
+            "col_span": 2,
+            "row_span": 1,
+            "row_index": 0,
+        },
+        {"text": "Number of Voxels", "col_index": 4, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "t", "col_index": 5, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "p (peak)", "col_index": 6, "col_span": 1, "row_span": 1, "row_index": 0},
+        {
+            "text": "Coordinate of p Peak Voxel (MNI152 mm)",
+            "col_index": 7,
+            "col_span": 3,
+            "row_span": 1,
+            "row_index": 0,
+        },
+        {"text": "x", "col_index": 2, "col_span": 1, "row_span": 1, "row_index": 1},
+        {"text": "y", "col_index": 3, "col_span": 1, "row_span": 1, "row_index": 1},
+        {"text": "z", "col_index": 4, "col_span": 1, "row_span": 1, "row_index": 1},
+    ]
+    tbody_grid = [
+        [
+            "Right occipital pole",
+            "Schizophrenia",
+            "-0.28",
+            "0.57",
+            "105",
+            "4.38",
+            ".021",
+            "18",
+            "-102",
+            "-12",
+        ],
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=[(2, 3, 4), (7, 8, 9)],
+        header_cells=header_cells,
+    )
+    assert groups == [(7, 8, 9)]
+
+
+def test_select_xyz_groups_keeps_axis_leaves_when_no_coord_header():
+    header_cells = [
+        {"text": "Region", "col_index": 0, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "x", "col_index": 1, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "y", "col_index": 2, "col_span": 1, "row_span": 1, "row_index": 0},
+        {"text": "z", "col_index": 3, "col_span": 1, "row_span": 1, "row_index": 0},
+    ]
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=[["insula", "-16", "7", "-8"]],
+        candidates=[(1, 2, 3)],
+        header_cells=header_cells,
     )
     assert groups == [(1, 2, 3)]
 
@@ -320,3 +502,276 @@ def test_grouping_chrome_networks_participants_lobes():
     assert not looks_like_non_map_banner("Slow-4 regression PHQ-9")
     assert not looks_like_non_map_banner("Won>Lost")
     assert not looks_like_non_map_banner("(i) Earlier responses")
+
+
+def test_pmcid_2491646_tx_mm_headers_select_split_triplet():
+    """PMID 18601726 / PMC2491646 table 2: T-x (mm), T-y (mm), T-z (mm)."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Magn.</th>
+              <th>T-x (mm)</th>
+              <th>T-y (mm)</th>
+              <th>T-z (mm)</th>
+              <th>Hem.</th>
+              <th>Lobe</th>
+              <th>Area</th>
+              <th>BA</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1.24</td><td>-18.5</td><td>-16.1</td><td>-22.2</td>
+              <td>L</td><td>Limbic</td><td>Parahippocampal Gyrus</td><td>28</td>
+            </tr>
+            <tr>
+              <td>9.53</td><td>1.5</td><td>-20.3</td><td>26.8</td>
+              <td>R</td><td>Limbic</td><td>Cingulate Gyrus</td><td>23</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups
+    assert (1, 2, 3) in layout.xyz_groups
+    parsed = parse_table_element(table, table_id="t2", caption="Letter-strings")
+    coords = parsed.union_coords()
+    assert (-18.5, -16.1, -22.2) in coords
+    assert (1.5, -20.3, 26.8) in coords
+    assert (1.2, -18.5, -16.1) not in coords
+
+
+def test_pmcid_2697279_xmm_headers_ignore_zscore():
+    """PMID 19365394 / PMC2697279 table 3: x/y/z (mm) after Maximum z-score."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Fattening Food &gt; Object</th>
+              <th>No. of voxels</th>
+              <th>Maximum z-score</th>
+              <th>x (mm)</th>
+              <th>y (mm)</th>
+              <th>z (mm)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Brainstem (midbrain)</td>
+              <td>1025</td><td>3.64</td><td>-6</td><td>-28</td><td>-8</td>
+            </tr>
+            <tr>
+              <td>Right insula</td>
+              <td>340</td><td>3.54</td><td>44</td><td>12</td><td>-8</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups
+    assert layout.xyz_groups == [(3, 4, 5)]
+    parsed = parse_table_element(table, table_id="t3", caption="Talaraich")
+    coords = parsed.union_coords()
+    assert (-6.0, -28.0, -8.0) in coords
+    assert (44.0, 12.0, -8.0) in coords
+    assert (3.6, -6.0, -28.0) not in coords
+
+
+def test_pmcid_5069650_mni_span_seeds_both_group_windows():
+    """PMID 26991559 / PMC5069650 table 2: 4-col MNI spans, no x/y/z leaves."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout, extract_thead_metadata
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th></th>
+              <th colspan="4">Patients (n=26)</th>
+              <th colspan="4">Controls (n=22)</th>
+            </tr>
+            <tr>
+              <th></th>
+              <th colspan="4">MNI Coordinates</th>
+              <th colspan="4">MNI Coordinates</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>L PMd</td>
+              <td>10.5</td><td>-24</td><td>-14</td><td>66</td>
+              <td>10.2</td><td>-58</td><td>-2</td><td>34</td>
+            </tr>
+            <tr>
+              <td>R PMd</td>
+              <td>6.5</td><td>58</td><td>2</td><td>34</td>
+              <td>5.1</td><td>56</td><td>4</td><td>34</td>
+            </tr>
+            <tr>
+              <td>L SMC</td>
+              <td>10.8</td><td>-34</td><td>-14</td><td>62</td>
+              <td>10.3</td><td>-4</td><td>-2</td><td>54</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    meta = extract_thead_metadata(table)
+    payload = [
+        {
+            "text": cell.text,
+            "col_index": cell.col_index,
+            "col_span": cell.col_span,
+            "row_span": cell.row_span,
+            "row_index": cell.row_index,
+        }
+        for cell in meta.header_cells
+    ]
+    candidates = extract_xyz_candidates_from_header_cells(
+        payload, max_cols=max(meta.max_cols, 9)
+    )
+    assert candidates
+    for group in ((1, 1, 1), (1, 2, 3), (2, 3, 4), (5, 5, 5), (5, 6, 7), (6, 7, 8)):
+        assert group in candidates
+    layout = analyze_table_layout(table)
+    assert layout.mode == TableMode.HEADERS_LABEL
+    assert (2, 3, 4) in layout.xyz_groups
+    assert (6, 7, 8) in layout.xyz_groups
+    assert layout.xyz_group_labels == ["Patients (n=26)", "Controls (n=22)"]
+    parsed = parse_table_element(table, table_id="t2", caption="thumb flexion")
+    assert parsed.mode == TableMode.HEADERS_LABEL
+    assert len(parsed.blocks) == 2
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert "Patients (n=26)" in inners
+    assert "Controls (n=22)" in inners
+    coords = parsed.union_coords()
+    assert (-24.0, -14.0, 66.0) in coords
+    assert (58.0, 2.0, 34.0) in coords
+    assert (-58.0, -2.0, 34.0) in coords
+    assert (10.5, -24.0, -14.0) not in coords
+
+
+def test_pmcid_4604250_prefers_mni_peak_over_displacement_xyz():
+    """PMID 26189075 / PMC4604250: misaligned x/y/z leaves sit on displacement + voxels."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Clusters</th>
+              <th>Group</th>
+              <th colspan="2">Mean of Edge Displacement (mm)</th>
+              <th>Number of Voxels</th>
+              <th>t</th>
+              <th>p (peak)</th>
+              <th colspan="3">Coordinate of p Peak Voxel (MNI152 mm)</th>
+            </tr>
+            <tr>
+              <th>Mean</th>
+              <th>SD</th>
+              <th>x</th>
+              <th>y</th>
+              <th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Right occipital pole</td>
+              <td>Schizophrenia</td>
+              <td>-0.28</td><td>0.57</td><td>105</td>
+              <td>4.38</td><td>.021</td>
+              <td>18</td><td>-102</td><td>-12</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups == [(7, 8, 9)]
+    parsed = parse_table_element(table, table_id="t0015")
+    coords = parsed.union_coords()
+    assert (18.0, -102.0, -12.0) in coords
+    assert (-0.3, 0.6, 105.0) not in coords
+    assert (-0.28, 0.57, 105.0) not in coords
+
+
+def test_pmcid_3536745_left_right_talairach_skips_zmax_mm3():
+    """PMID 23301101 / PMC3536745 table 2: left/right xyz, not zmax/zmean/mm3."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>AREA</th>
+              <th colspan="9">Talairach coordinates</th>
+            </tr>
+            <tr>
+              <th></th>
+              <th colspan="3">left</th>
+              <th colspan="3">right</th>
+              <th>zmax</th>
+              <th>zmean</th>
+              <th>mm3</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>IFG, BA 47</td>
+              <td>-43</td><td>33</td><td>0</td>
+              <td>-</td><td>-</td><td>-</td>
+              <td>4.16</td><td>3.68</td><td>1053</td>
+            </tr>
+            <tr>
+              <td>DLPC, BA 46/9</td>
+              <td>-</td><td>-</td><td>-</td>
+              <td>43</td><td>22</td><td>27</td>
+              <td>4.28</td><td>3.49</td><td>1836</td>
+            </tr>
+            <tr>
+              <td>FuG</td>
+              <td>-</td><td>-</td><td>-</td>
+              <td>22</td><td>-68</td><td>9</td>
+              <td>3.90</td><td>3.20</td><td>351</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups == [(1, 2, 3), (4, 5, 6)]
+    parsed = parse_table_element(table, table_id="t002")
+    coords = parsed.union_coords()
+    assert (-43.0, 33.0, 0.0) in coords
+    assert (43.0, 22.0, 27.0) in coords
+    assert (22.0, -68.0, 9.0) in coords
+    assert (22.0, 27.0, 4.3) not in coords
+    assert (22.0, 27.0, 4.28) not in coords
+

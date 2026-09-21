@@ -85,6 +85,21 @@ _COORD_SPACE_MNI = re.compile(
 _COORD_SPACE_TAL = re.compile(r"(?i)talairach(?:[-\s]tournoux)?|\btal\b")
 _HEADER_SIDE_LEFT = re.compile(r"(?i)\bleft\b")
 _HEADER_SIDE_RIGHT = re.compile(r"(?i)\bright\b")
+_HEADER_SIDE_PATIENTS = re.compile(r"(?i)\bpatients?\b")
+_HEADER_SIDE_CONTROLS = re.compile(r"(?i)\bcontrols?\b")
+_STAT_AXIS_NOISE = re.compile(
+    r"(?i)("
+    r"z\s*-?\s*score|"
+    r"z\s*max|zmax|"
+    r"z\s*mean|zmean|"
+    r"t-?value|"
+    r"p-?value|"
+    r"\bmax(?:imum)?\s*z\b|"
+    r"\bpeak\s*z\b"
+    r")"
+)
+# Axis letter as its own token, including "x (mm)" / "T-x".
+_AXIS_TOKEN = re.compile(r"(?i)(?:^|[^a-z])([xyz])(?=[^a-z]|$)")
 
 
 def normalize_text(value: str | None) -> str:
@@ -166,7 +181,172 @@ def _cell_text(cell: HeaderCellDict | Any) -> str:
     return normalize_text(_cell_value(cell, "text") or "")
 
 
-_AXIS_SINGLE = re.compile(r"(?i)^[xyz]$")
+def _axis_letter_from_header(text: str) -> str | None:
+    """Return x/y/z when a header names one axis leaf, else None.
+
+    Accepts ``x``, ``x (mm)``, ``T-x (mm)``, ``coord x``. Rejects stat
+    headers (z-score / max z / t-value / p-value) and combined xyz phrases.
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return None
+    if _STAT_AXIS_NOISE.search(normalized):
+        return None
+    if _COORD_HEAD_XYZ.search(normalized):
+        return None
+    letters = [match.group(1).lower() for match in _AXIS_TOKEN.finditer(normalized)]
+    unique = {letter for letter in letters}
+    if len(unique) != 1:
+        return None
+    return letters[0]
+
+
+def _axis_triplets_from_cells(
+    cells: Sequence[HeaderCellDict | Any],
+) -> list[tuple[int, int, int]]:
+    """Build x/y/z triplets from axis-labelled cells in one row or span."""
+    axis_cells: list[tuple[int, str]] = []
+    for cell in cells:
+        axis = _axis_letter_from_header(_cell_text(cell))
+        if axis is None:
+            continue
+        axis_cells.append((int(_cell_value(cell, "col_index") or 0), axis))
+    axis_cells.sort(key=lambda item: item[0])
+    triplets: list[tuple[int, int, int]] = []
+    index = 0
+    while index < len(axis_cells):
+        col_index, axis = axis_cells[index]
+        if axis != "x":
+            index += 1
+            continue
+        y_col: int | None = None
+        z_col: int | None = None
+        for cursor in range(index + 1, len(axis_cells)):
+            next_col, next_axis = axis_cells[cursor]
+            if y_col is None and next_axis == "y" and next_col > col_index:
+                y_col = next_col
+            elif y_col is not None and next_axis == "z" and next_col > y_col:
+                z_col = next_col
+                break
+        if y_col is not None and z_col is not None:
+            triplets.append((col_index, y_col, z_col))
+        index += 1
+    return triplets
+
+
+def _packed_and_split_candidates(
+    start: int, end: int
+) -> list[tuple[int, int, int]]:
+    """Packed (col,col,col) plus the left-aligned split triplet when width >= 3."""
+    candidates = [(start, start, start)]
+    if end >= start + 2:
+        candidates.append((start, start + 1, start + 2))
+    return candidates
+
+
+def _span_window_candidates(
+    start: int, end: int
+) -> list[tuple[int, int, int]]:
+    """Packed triplet plus every adjacent (i,i+1,i+2) window in the span."""
+    candidates = [(start, start, start)]
+    if end < start + 2:
+        return candidates
+    for column_index in range(start, end - 1):
+        candidates.append((column_index, column_index + 1, column_index + 2))
+    return candidates
+
+
+def _descendant_cells_in_span(
+    cells_by_row: dict[int, list[HeaderCellDict | Any]],
+    row_indices: Sequence[int],
+    parent_row: int,
+    start: int,
+    end: int,
+) -> list[HeaderCellDict | Any]:
+    """Cells in rows below ``parent_row`` whose columns overlap [start, end]."""
+    found: list[HeaderCellDict | Any] = []
+    for row_index in row_indices:
+        if row_index <= parent_row:
+            continue
+        for cell in cells_by_row[row_index]:
+            column_start, column_end = _cell_range(cell)
+            if column_end < start or column_start > end:
+                continue
+            found.append(cell)
+    return found
+
+
+def _side_anchor(text: str) -> str | None:
+    """Return a side/group anchor key, or None when the cell is not one."""
+    normalized = normalize_text(text)
+    if not normalized:
+        return None
+    has_left = bool(_HEADER_SIDE_LEFT.search(normalized))
+    has_right = bool(_HEADER_SIDE_RIGHT.search(normalized))
+    if has_left and not has_right:
+        return "left"
+    if has_right and not has_left:
+        return "right"
+    if _HEADER_SIDE_PATIENTS.search(normalized):
+        return "patients"
+    if _HEADER_SIDE_CONTROLS.search(normalized):
+        return "controls"
+    return None
+
+
+def _side_subspans(
+    descendant_cells: Sequence[HeaderCellDict | Any],
+    start: int,
+    end: int,
+) -> list[tuple[int, int]]:
+    """Column ranges for left/right or patients/controls anchors under a span.
+
+    A side banner with colspan >= 3 already names its xyz block; do not extend
+    the last side through trailing stat columns (zmax / zmean / mm3).
+    """
+    anchors: list[tuple[int, int, str]] = []
+    seen_sides: set[str] = set()
+    ordered = sorted(descendant_cells, key=lambda cell: _cell_range(cell)[0])
+    for cell in ordered:
+        side = _side_anchor(_cell_text(cell))
+        if side is None or side in seen_sides:
+            continue
+        column_start, column_end = _cell_range(cell)
+        if column_start < start or column_start > end:
+            continue
+        seen_sides.add(side)
+        anchors.append((column_start, column_end, side))
+    if not anchors:
+        return []
+    anchors.sort(key=lambda item: item[0])
+    spans: list[tuple[int, int]] = []
+    for index, (side_start, own_end, _side) in enumerate(anchors):
+        if index + 1 < len(anchors):
+            side_end = anchors[index + 1][0] - 1
+        elif own_end >= side_start + 2:
+            side_end = own_end
+        else:
+            side_end = end
+        side_end = max(side_end, own_end)
+        if side_end >= side_start:
+            spans.append((side_start, min(side_end, end)))
+    return spans
+
+
+def _dedupe_candidates(
+    candidates: Sequence[tuple[int, int, int]],
+    max_cols: int,
+) -> list[tuple[int, int, int]]:
+    deduped: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        if min(candidate) < 0 or max(candidate) >= max_cols:
+            continue
+        seen.add(candidate)
+        deduped.append(candidate)
+    return deduped
 
 
 def xyz_group_label_from_header_cells(
@@ -176,7 +356,8 @@ def xyz_group_label_from_header_cells(
     """Build a readable label for one xyz group from structured header cells.
 
     Uses cells covering the group's first column and concatenates unique
-    row-ordered raw cell texts, while skipping bare axis leaves (x/y/z).
+    row-ordered raw cell texts, while skipping axis leaves (x/y/z) and
+    coordinate-name banners (MNI / Talairach).
     """
     first_column = group[0]
     covering_cells = []
@@ -188,7 +369,9 @@ def xyz_group_label_from_header_cells(
     parts: list[str] = []
     for cell in covering_cells:
         text = _cell_text(cell)
-        if not text or _AXIS_SINGLE.match(text):
+        if not text or _axis_letter_from_header(text) is not None:
+            continue
+        if is_coord_header(text):
             continue
         if not parts or parts[-1] != text:
             parts.append(text)
@@ -202,144 +385,54 @@ def extract_xyz_candidates_from_header_cells(
 ) -> list[tuple[int, int, int]]:
     """Extract xyz candidates from structured header geometry and text.
 
-    Cases:
-    - separated x/y/z leaf cells
-    - coordinate headers with explicit xyz text
-    - coordinate headers without xyz text, including left/right subdivisions
+    Walks ``cells_by_row`` in row order and handles three cases:
+    - axis leaves on the current row (``x`` / ``x (mm)`` / ``T-x``)
+    - coordinate headers that already name xyz
+    - coordinate headers without xyz: inspect only descendant rows
+      (``row_index + 1 ..``) inside the header span for side labels or
+      axis leaves; otherwise seed packed + sliding triplets
     """
-    candidates: list[tuple[int, int, int]] = []
-    sorted_cells = sorted(
-        header_cells,
-        key=lambda cell: (
-            int(_cell_value(cell, "row_index") or 0),
-            int(_cell_value(cell, "col_index") or 0),
-        ),
-    )
     cells_by_row: dict[int, list[HeaderCellDict | Any]] = {}
-    for cell in sorted_cells:
+    for cell in header_cells:
         row_index = int(_cell_value(cell, "row_index") or 0)
         cells_by_row.setdefault(row_index, []).append(cell)
+    row_indices = sorted(cells_by_row)
+    for row_index in row_indices:
+        cells_by_row[row_index].sort(
+            key=lambda cell: int(_cell_value(cell, "col_index") or 0)
+        )
 
-    # Case 1: separated x/y/z cells.
-    for row_cells in cells_by_row.values():
-        axis_cells = [
-            (int(_cell_value(cell, "col_index") or 0), _cell_text(cell).lower())
-            for cell in row_cells
-            if _AXIS_SINGLE.match(_cell_text(cell))
-        ]
-        axis_cells.sort(key=lambda item: item[0])
-        index = 0
-        while index < len(axis_cells):
-            col_index, axis = axis_cells[index]
-            if axis != "x":
-                index += 1
+    candidates: list[tuple[int, int, int]] = []
+    for row_index in row_indices:
+        row_cells = cells_by_row[row_index]
+        # Case A: axis leaves on this row.
+        candidates.extend(_axis_triplets_from_cells(row_cells))
+        for cell in row_cells:
+            text = _cell_text(cell)
+            if not text or not is_coord_header(text):
                 continue
-            y_col: int | None = None
-            z_col: int | None = None
-            for cursor in range(index + 1, len(axis_cells)):
-                next_col, next_axis = axis_cells[cursor]
-                if y_col is None and next_axis == "y" and next_col > col_index:
-                    y_col = next_col
-                elif y_col is not None and next_axis == "z" and next_col > y_col:
-                    z_col = next_col
-                    break
-            if y_col is not None and z_col is not None:
-                candidates.append((col_index, y_col, z_col))
-            index += 1
-
-    # Case 2 and 3: coordinate headers with / without xyz.
-    for cell in sorted_cells:
-        text = _cell_text(cell)
-        if not text or not is_coord_header(text):
-            continue
-        start, end = _cell_range(cell)
-        width = end - start + 1
-        has_xyz = bool(_COORD_HEAD_XYZ.search(text))
-        if has_xyz:
-            if width >= 3:
-                candidates.append((start, start, start))
-                candidates.append((start, start + 1, start + 2))
+            start, end = _cell_range(cell)
+            # Case B: header already names xyz.
+            if _COORD_HEAD_XYZ.search(text):
+                candidates.extend(_packed_and_split_candidates(start, end))
+                continue
+            # Case C: coord span without xyz — look only at rows below.
+            descendants = _descendant_cells_in_span(
+                cells_by_row, row_indices, row_index, start, end
+            )
+            axis_triplets = _axis_triplets_from_cells(descendants)
+            if axis_triplets:
+                candidates.extend(axis_triplets)
+            side_spans = _side_subspans(descendants, start, end)
+            if side_spans:
+                for side_start, side_end in side_spans:
+                    candidates.extend(_span_window_candidates(side_start, side_end))
+            elif axis_triplets:
+                candidates.extend(_packed_and_split_candidates(start, end))
             else:
-                candidates.append((start, start, start))
-            continue
+                candidates.extend(_span_window_candidates(start, end))
+    return _dedupe_candidates(candidates, max_cols)
 
-        if width == 3:
-            candidates.append((start, start, start))
-            candidates.append((start, start + 1, start + 2))
-            continue
-        if width < 3:
-            candidates.append((start, start, start))
-            continue
-
-        # width > 3 and no explicit xyz in header text.
-        window_cells = []
-        for candidate in sorted_cells:
-            c_start, c_end = _cell_range(candidate)
-            if c_end < start or c_start > end:
-                continue
-            window_cells.append(candidate)
-        side_starts: dict[str, int] = {}
-        for candidate in window_cells:
-            candidate_text = _cell_text(candidate)
-            if not candidate_text:
-                continue
-            c_start, _ = _cell_range(candidate)
-            if _HEADER_SIDE_LEFT.search(candidate_text) and "left" not in side_starts:
-                side_starts["left"] = c_start
-            if _HEADER_SIDE_RIGHT.search(candidate_text) and "right" not in side_starts:
-                side_starts["right"] = c_start
-        if side_starts:
-            for side in ("left", "right"):
-                if side not in side_starts:
-                    continue
-                side_start = side_starts[side]
-                if side_start + 2 <= end:
-                    candidates.append((side_start, side_start + 1, side_start + 2))
-                candidates.append((side_start, side_start, side_start))
-        else:
-            candidates.append((start, start, start))
-            if start + 2 <= end:
-                candidates.append((start, start + 1, start + 2))
-        # Also keep explicit local x/y/z leaves in this span when present.
-        for row_cells in cells_by_row.values():
-            local_axes = []
-            for candidate in row_cells:
-                c_start, _ = _cell_range(candidate)
-                if c_start < start or c_start > end:
-                    continue
-                axis_text = _cell_text(candidate).lower()
-                if _AXIS_SINGLE.match(axis_text):
-                    local_axes.append((c_start, axis_text))
-            local_axes.sort(key=lambda item: item[0])
-            pointer = 0
-            while pointer < len(local_axes):
-                x_col, axis = local_axes[pointer]
-                if axis != "x":
-                    pointer += 1
-                    continue
-                y_col: int | None = None
-                z_col: int | None = None
-                for cursor in range(pointer + 1, len(local_axes)):
-                    c_col, c_axis = local_axes[cursor]
-                    if y_col is None and c_axis == "y" and c_col > x_col:
-                        y_col = c_col
-                    elif y_col is not None and c_axis == "z" and c_col > y_col:
-                        z_col = c_col
-                        break
-                if y_col is not None and z_col is not None:
-                    candidates.append((x_col, y_col, z_col))
-                pointer += 1
-
-    deduped: list[tuple[int, int, int]] = []
-    seen: set[tuple[int, int, int]] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        if min(candidate) < 0 or max(candidate) >= max_cols:
-            continue
-        seen.add(candidate)
-        deduped.append(candidate)
-    return deduped
 
 
 def is_xyz_triplet_headers(cols: Sequence[str]) -> bool:
@@ -428,29 +521,78 @@ def xyz_group_hit_count(
     return sum(1 for row in tbody_grid if extract_xyz_from_cells(row, group) is not None)
 
 
+def _x_spread(
+    tbody_grid: Sequence[Sequence[str]], group: tuple[int, int, int]
+) -> float:
+    """Range of parsed x values; larger spread prefers real xyz over z-score windows."""
+    xs = []
+    for row in tbody_grid:
+        coord = extract_xyz_from_cells(row, group)
+        if coord is not None:
+            xs.append(coord[0])
+    if len(xs) < 2:
+        return 0.0
+    return max(xs) - min(xs)
+
+
 def _overlaps(candidate: tuple[int, int, int], picked: tuple[int, int, int]) -> bool:
     return bool(set(candidate) & set(picked))
+
+
+def xyz_group_covered_by_coord_header(
+    header_cells: Sequence[HeaderCellDict | Any],
+    group: tuple[int, int, int],
+) -> bool:
+    """True when a coordinate-name header covers every column in ``group``.
+
+    Used to prefer an MNI/Talairach peak span over misaligned x/y/z leaves
+    (for example displacement millimetres whose ``z`` leaf sits on voxel count).
+    """
+    group_columns = {group[0], group[1], group[2]}
+    for cell in header_cells:
+        if not is_coord_header(_cell_text(cell)):
+            continue
+        start, end = _cell_range(cell)
+        if group_columns <= set(range(start, end + 1)):
+            return True
+    return False
 
 
 def select_xyz_groups_from_candidates(
     tbody_grid: Sequence[Sequence[str]],
     candidates: Sequence[tuple[int, int, int]],
     *,
+    header_cells: Sequence[HeaderCellDict | Any] | None = None,
     min_hit_count: int = 1,
     min_hit_ratio: float = 0.05,
 ) -> list[tuple[int, int, int]]:
-    """Validate candidates with tbody evidence only.
+    """Validate candidates with tbody evidence, then prefer coord-named spans.
 
-    This selector intentionally avoids any header-text re-validation.
-    Candidate generation already comes from structured header cells, and this
-    step only asks: which candidates actually parse plausible coordinates?
+    Candidate generation already comes from structured header cells. This step
+    asks which candidates parse plausible coordinates. When at least one
+    eligible candidate is covered by a coordinate-name header (MNI / Talairach
+    / "coordinate"), axis-only triplets are dropped so displacement x/y/z does
+    not compete with a real peak span. Equal-hit overlapping windows prefer
+    the one with a larger x-value spread so a leading z-score column does not
+    beat a shifted xyz triplet.
+
+    Args:
+        tbody_grid (Sequence[Sequence[str]]): Expanded body rows.
+        candidates (Sequence[tuple[int, int, int]]): Header-derived xyz groups.
+        header_cells (Sequence[HeaderCellDict | Any] | None): Structured
+            thead cells used to detect coordinate-name coverage.
+        min_hit_count (int): Minimum rows that must parse as a coordinate.
+        min_hit_ratio (float): Minimum fraction of non-empty rows.
+
+    Returns:
+        list[tuple[int, int, int]]: Selected xyz groups, left-to-right.
     """
     if not candidates:
         return []
     eligible_rows = sum(1 for row in tbody_grid if any(normalize_text(cell) for cell in row))
     if eligible_rows == 0:
         return []
-    ranked: list[tuple[float, int, int, tuple[int, int, int]]] = []
+    ranked: list[tuple[float, int, int, float, tuple[int, int, int]]] = []
     for candidate in candidates:
         hit_count = xyz_group_hit_count(tbody_grid, candidate)
         hit_ratio = hit_count / eligible_rows
@@ -458,18 +600,28 @@ def select_xyz_groups_from_candidates(
             continue
         # Prefer higher evidence, then split triplets over packed triplets.
         split_bonus = 1 if candidate[0] != candidate[2] else 0
-        ranked.append((hit_ratio, hit_count, split_bonus, candidate))
+        spread = _x_spread(tbody_grid, candidate)
+        ranked.append((hit_ratio, hit_count, split_bonus, spread, candidate))
     if not ranked:
         return []
-    ranked.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3][0]))
+    if header_cells is not None:
+        coord_named = [
+            item
+            for item in ranked
+            if xyz_group_covered_by_coord_header(header_cells, item[4])
+        ]
+        if coord_named:
+            ranked = coord_named
+    ranked.sort(key=lambda item: (-item[0], -item[1], -item[2], -item[3], item[4][0]))
 
     selected: list[tuple[int, int, int]] = []
-    for _ratio, _hits, _split, candidate in ranked:
+    for _ratio, _hits, _split, _spread, candidate in ranked:
         if candidate in selected:
             continue
         if any(_overlaps(candidate, picked) for picked in selected):
             continue
         selected.append(candidate)
+    selected.sort(key=lambda group: group[0])
     return selected
 
 
@@ -665,6 +817,8 @@ def header_group_looks_like_label(stem: str) -> bool:
     # Distinct condition names in headers (Right hand / Left hand) count
     # only when they are not pure axis/coord noise
     if re.search(r"(?i)\b(hand|words?|pictures?|objects?|faces?)\b", t):
+        return True
+    if re.search(r"(?i)\b(patients?|controls?)\b", t):
         return True
     return False
 
