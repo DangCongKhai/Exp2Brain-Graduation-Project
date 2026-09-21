@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import csv
 import hashlib
 import json
@@ -10,6 +9,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import CoordinateSpaceLLMResponse
 from src.tables.coords import detect_coordinate_space
@@ -174,9 +174,8 @@ def coord_space_cache_fingerprint(*, model: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-@dataclass
-class CoordSpaceCache:
-    tables: dict[str, str] = field(default_factory=dict)
+class CoordSpaceCache(BaseModel):
+    tables: dict[str, str] = Field(default_factory=dict)
 
 
 def load_coord_space_cache(

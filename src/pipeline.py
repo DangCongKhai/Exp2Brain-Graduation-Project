@@ -10,11 +10,11 @@ import random
 import shutil
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
+from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from src.ai.base import TokenUsage, UsageMeter
@@ -140,13 +140,12 @@ def _parsed_block_record(
     }
 
 
-@dataclass
-class _LlmJob:
+class _LlmJob(BaseModel):
     client: Any = None
     fingerprint: str = ""
     cache_path: Path | None = None
-    tables: dict = field(default_factory=dict)
-    misses: list[str] = field(default_factory=list)
+    tables: dict[str, Any] = Field(default_factory=dict)
+    misses: list[str] = Field(default_factory=list)
 
 
 def _bootstrap_llm_job(

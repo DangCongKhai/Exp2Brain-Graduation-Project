@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from lxml import etree
+from pydantic import BaseModel, Field
 
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
@@ -552,10 +552,9 @@ def hint_from_cache_entry(entry: dict[str, Any]) -> TableStructureHint | None:
     return hint.model_copy(update=updates) if updates else hint
 
 
-@dataclass
-class StructureCache:
-    tables: dict[str, dict[str, Any]] = field(default_factory=dict)
-    misses: list[str] = field(default_factory=list)
+class StructureCache(BaseModel):
+    tables: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    misses: list[str] = Field(default_factory=list)
 
 
 def load_structure_cache(

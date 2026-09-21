@@ -8,11 +8,10 @@ import logging
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
@@ -866,8 +865,7 @@ def cached_rewrite_paper(
     return rewritten, False
 
 
-@dataclass
-class CachedPaperRewrite:
+class CachedPaperRewrite(BaseModel):
     pmid: int
     blocks: dict[str, TextStructured]
     cache_hit: bool
@@ -875,8 +873,8 @@ class CachedPaperRewrite:
     n_task_retries: int = 0
     n_table_rewrites: int = 0
     n_table_name_retries: int = 0
-    usage_paper: dict | None = None
-    usage_table: dict | None = None
+    usage_paper: dict[str, Any] = Field(default_factory=dict)
+    usage_table: dict[str, Any] = Field(default_factory=dict)
 
 
 def _rewriter_metrics_snapshot(rewriter: TextRewriter) -> dict:
