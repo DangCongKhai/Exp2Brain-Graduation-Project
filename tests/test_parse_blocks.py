@@ -390,6 +390,157 @@ def test_pmc3536745_t2_left_right_talairach_skips_zmax_mm3():
     assert (22.0, 27.0, 4.28) not in coords
 
 
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc3600174_t2_rowspan_continuation_keeps_packed_xyz():
+    """Hemisphere rowspan must not shift Coordinate (x, y, z mm) on wrap rows."""
+    parsed = _parse(23533806, "tab2")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 3, 3), (6, 6, 6), (9, 9, 9), (12, 12, 12)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-66.0, -26.0, 6.0) in coords
+    assert (-56.0, -16.0, 2.0) in coords
+    assert (56.0, -8.0, 0.0) in coords
+    assert (46.0, -20.0, 2.0) in coords
+    assert (70.0, -34.0, -2.0) in coords
+    assert (-66.0, -38.0, 8.0) in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5953411_t3_training_and_training_vs_control_are_separate_blocks():
+    """Contrast column 'Training' is a leaf even without vs/>."""
+    parsed = _parse(27133575, "t0015")
+    assert parsed is not None
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert "Training" in by_inner
+    assert "Training vs Control" in by_inner
+    assert (64.0, 59.0, 69.0) in by_inner["Training"].coordinates
+    assert (34.0, 41.0, 74.0) in by_inner["Training"].coordinates
+    assert (22.0, 56.0, 66.0) in by_inner["Training vs Control"].coordinates
+    assert (64.0, 59.0, 69.0) not in by_inner["Training vs Control"].coordinates
+    assert len(by_inner["Training"].coordinates) == 6
+    assert len(by_inner["Training vs Control"].coordinates) == 3
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4780430_t1_left_pads_region_continuation_rows():
+    """Omitted SO/OS contrast cells must left-pad so Peak (MNI) stays x,y,z."""
+    parsed = _parse(26352468, "t0005")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 4, 5)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-51.0, -6.0, -15.0) in coords
+    assert (48.0, -9.0, -12.0) in coords
+    assert (51.0, -39.0, 6.0) in coords
+    assert (-39.0, 24.0, 15.0) in coords
+    assert (36.0, 18.0, 18.0) in coords
+    assert (-9.0, -12.0, 3.8) not in coords
+    assert (-39.0, 6.0, 2.7) not in coords
+    assert (24.0, 15.0, -3.4) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4271605_t2_uniform_rows_do_not_shift_packed_xyz():
+    """All body rows have 4 tds; Size/(voxels) leftover must not left-pad."""
+    parsed = _parse(25566032, "T2")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(2, 2, 2)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-40.0, -86.0, 2.0) in coords
+    assert (-10.0, -70.0, 2.0) in coords
+    assert (68.0, -34.0, 26.0) in coords
+    assert (-32.0, 20.0, -6.0) in coords
+    assert len(coords) == 11
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc3615350_t2_than_to_banner_is_its_own_block():
+    """'more to faces than to objects' is a contrast, not chrome."""
+    parsed = _parse(22535907, "BHS106TB2")
+    assert parsed is not None
+    by_outer = {block.labels.outer: block for block in parsed.blocks}
+    assert "Regions responding more to faces than to objects" in by_outer
+    assert (
+        "Regions responding more to 25 Hz movies > static phase-scrambled faces"
+        in by_outer
+    )
+    assert len(by_outer["Regions responding more to faces than to objects"].coordinates) == 4
+
+
+def test_spanning_row_label_backs_up_when_contrast_appears_later():
+    """Empty contrast cells inherit one spanning label from rows above / left."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th></th><th>Odor</th><th></th>
+              <th>T</th><th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1-sample t-tests, part I all subjects</td>
+              <td>FLO</td><td></td>
+              <td>4.38</td><td>-30</td><td>16</td><td>10</td>
+            </tr>
+            <tr>
+              <td></td><td></td><td></td>
+              <td>4.33</td><td>40</td><td>8</td><td>-8</td>
+            </tr>
+            <tr>
+              <td></td><td>FRU</td><td></td>
+              <td>4.20</td><td>-24</td><td>34</td><td>-16</td>
+            </tr>
+            <tr>
+              <td>3-factorial analysis</td>
+              <td>FLO</td><td>XG-III vs. CG-III</td>
+              <td>3.33</td><td>-32</td><td>38</td><td>-4</td>
+            </tr>
+            <tr>
+              <td></td><td>FRU</td><td>XG-III vs. XG-I</td>
+              <td>3.04</td><td>18</td><td>16</td><td>-14</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T3")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert "FLO" in by_inner
+    assert "FRU" in by_inner
+    assert "XG-III vs. CG-III" in by_inner
+    assert (-30.0, 16.0, 10.0) in by_inner["FLO"].coordinates
+    assert (40.0, 8.0, -8.0) in by_inner["FLO"].coordinates
+    assert (-24.0, 34.0, -16.0) in by_inner["FRU"].coordinates
+    assert (-32.0, 38.0, -4.0) in by_inner["XG-III vs. CG-III"].coordinates
+    assert by_inner["FLO"].labels.outer is None
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5359254_t3_early_rows_use_spanning_odor_labels():
+    """PMID 28377697 T3: FLO/FRU/VAN rows must not be dropped before Contrast appears."""
+    parsed = _parse(28377697, "T3")
+    assert parsed is not None
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    coords = as_coord_set(parsed.union_coords())
+    assert (-30.0, 16.0, 10.0) in coords
+    assert (40.0, 8.0, -8.0) in coords
+    assert (-24.0, 34.0, -16.0) in coords
+    assert (-30.0, -32.0, -10.0) in coords
+    assert (-32.0, 38.0, -4.0) in coords
+    assert (18.0, 16.0, -14.0) in coords
+    assert len(coords) == 21
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert "FLO" in by_inner
+    assert "FRU" in by_inner
+    assert "VAN" in by_inner
+    assert len(by_inner["FLO"].coordinates) == 7
+    assert len(by_inner["FRU"].coordinates) == 1
+    assert len(by_inner["VAN"].coordinates) == 5
+
+
 _NETWORK_CONTRAST_TABLE = """
 <table>
   <thead>
@@ -425,6 +576,50 @@ def test_network_banners_are_not_two_level_and_same_contrast_merges():
     assert block.labels.inner is None
     assert (9.0, 42.0, -3.0) in block.coordinates
     assert (6.0, -54.0, 30.0) in block.coordinates
+
+
+def test_contrast_column_named_condition_is_its_own_block():
+    """A Contrast-column value like Training is a leaf even without vs/>."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Contrast</th><th>Region</th>
+              <th>Z-Max</th><th>X</th><th>Y</th><th>Z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td rowspan="2">Training</td>
+              <td>Precentral Gyrus L</td>
+              <td>3.5</td><td>64</td><td>59</td><td>69</td>
+            </tr>
+            <tr>
+              <td>Precentral Gyrus R</td>
+              <td>3.2</td><td>27</td><td>56</td><td>63</td>
+            </tr>
+            <tr>
+              <td rowspan="2">Training vs Control</td>
+              <td>Precentral Gyrus R</td>
+              <td>2.9</td><td>22</td><td>56</td><td>66</td>
+            </tr>
+            <tr>
+              <td>Postcentral Gyrus R</td>
+              <td>3.9</td><td>19</td><td>50</td><td>61</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t0015")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert set(by_inner) == {"Training", "Training vs Control"}
+    assert (64.0, 59.0, 69.0) in by_inner["Training"].coordinates
+    assert (27.0, 56.0, 63.0) in by_inner["Training"].coordinates
+    assert (22.0, 56.0, 66.0) in by_inner["Training vs Control"].coordinates
+    assert (19.0, 50.0, 61.0) in by_inner["Training vs Control"].coordinates
 
 
 def test_network_only_table_is_single_map():

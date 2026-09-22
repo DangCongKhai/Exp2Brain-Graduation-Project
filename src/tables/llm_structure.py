@@ -300,7 +300,7 @@ def _keep_banners_with_peaks(
             ):
                 continue
             cells = list(grid[row_index]) if row_index < len(grid) else []
-            if _row_has_xyz(cells, groups, n_cols):
+            if _row_has_xyz(cells, groups, len(cells)):
                 has_peak = True
                 break
         if has_peak:

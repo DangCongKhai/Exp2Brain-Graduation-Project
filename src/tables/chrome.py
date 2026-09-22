@@ -143,3 +143,34 @@ def resolve_leaf_label(text: str | None, caption: str | None = None) -> str | No
     if looks_like_map_label(text):
         return normalize_text(text) or None
     return None
+
+
+_COMPARISON_COLUMN_HEADER = re.compile(
+    r"(?i)^(contrasts?|comparisons?|conditions?|protocols?)$"
+)
+
+
+def resolve_comparison_cell_label(
+    text: str | None, caption: str | None = None
+) -> str | None:
+    """Leaf label for a Contrast/Protocols column cell.
+
+    Named conditions without operators (``Training``) count as leaves here.
+    Anatomy/hemisphere chrome and the column header word itself do not.
+
+    Args:
+        text (str | None): Cell text from the comparison column.
+        caption (str | None): Table caption, used for lettered banners.
+
+    Returns:
+        str | None: Leaf identity, or None to skip grouping.
+    """
+    resolved = resolve_leaf_label(text, caption)
+    if resolved:
+        return resolved
+    if classify_banner_label(text) != BannerKind.OTHER:
+        return None
+    normalized = normalize_text(text)
+    if not normalized or _COMPARISON_COLUMN_HEADER.match(normalized):
+        return None
+    return normalized

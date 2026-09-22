@@ -7,13 +7,14 @@ import re
 
 CONTRAST_OPERATOR = re.compile(
     r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b|"
-    r"compared\s+to|compared\s+with)",
+    r"compared\s+to|compared\s+with|than\s+to)",
     re.I,
 )
-# AD vs CN, SR > HC, Negative minus Neutral, PD compared to controls
+# AD vs CN, SR > HC, Negative minus Neutral, PD compared to controls,
+# Regions responding more to faces than to objects
 CONTRAST_SIDES = re.compile(
     r"(?i)^(.+?)\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|"
-    r"compared\s+to|compared\s+with)\s*(.+)$"
+    r"compared\s+to|compared\s+with|than\s+to)\s*(.+)$"
 )
 # All-Rest, Graphic-Rest (PMID 25552613). Not Sub-gyral / pre-SMA.
 CONDITION_VS_REST = re.compile(r"(?i)^(.+?)\s*[–—−-]\s*rest$")

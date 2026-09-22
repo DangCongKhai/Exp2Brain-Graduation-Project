@@ -14,7 +14,6 @@ from src.tables.coords import (
     find_comparison_column,
     header_group_looks_like_label,
     header_looks_like_comparison,
-    looks_like_leading_omission,
     normalize_text,
     select_xyz_groups_from_candidates,
     xyz_group_label_from_header_cells,
@@ -452,13 +451,26 @@ def looks_like_inner_section(text: str) -> bool:
     return role in {"map", "subsection"}
 
 
+def tbody_data_width(rows: list[etree._Element]) -> int:
+    """Widest multi-cell body row (colspans included). Banner rows are ignored."""
+    widths: list[int] = []
+    for table_row in rows:
+        cells = table_row.xpath("./td|./th")
+        if len(cells) <= 1:
+            continue
+        span_sum = sum(int(cell.get("colspan") or 1) for cell in cells)
+        widths.append(span_sum)
+    return max(widths) if widths else 0
+
+
 def expand_tbody_grid(
     table_element: etree._Element, n_cols: int
 ) -> list[list[str]]:
     """Expand tbody rowspan/colspan into a dense text grid (one list per row).
 
-    Short continuation rows (missing leading Region) are left-padded so column
-    indices stay aligned with the header.
+    Short rows are left-padded to the widest *body* row, not the header width.
+    A leftover header cell (Size / (voxels)) must not invent an empty column.
+    Padding is reduced by cells already filled from a previous rowspan.
     """
     tbody = table_element.find(".//tbody")
     if tbody is None:
@@ -467,8 +479,8 @@ def expand_tbody_grid(
     rows = tbody.findall("./tr")
     if not rows:
         return []
-
-    width = max(n_cols, 1)
+    body_width = min(tbody_data_width(rows), max(n_cols, 1)) # Prevent excessive empty columns
+    width = max(body_width, 1)
     n_rows = len(rows)
     grid: list[list[str]] = [["" for _ in range(width)] for _ in range(n_rows)]
     occupied: list[list[bool]] = [
@@ -499,16 +511,18 @@ def expand_tbody_grid(
         while column_index < width and occupied[row_index][column_index]:
             column_index += 1
 
-        # Left-pad omitted Region only when the first cell looks like Side/numeric
+        # Left-pad when this row is shorter than other body rows.
+        # Counting occupied cells stops a hemisphere rowspan from stacking
+        # with another leading empty pad.
         span_sum = sum(colspan for _, colspan, _ in raw_cells)
+        occupied_count = sum(1 for flag in occupied[row_index] if flag)
         if (
             column_index == 0
             and raw_cells
-            and span_sum < width
+            and span_sum + occupied_count < body_width
             and not occupied[row_index][0]
-            and looks_like_leading_omission(raw_cells[0][0])
         ):
-            pad = width - span_sum
+            pad = body_width - span_sum - occupied_count
             raw_cells = [("", 1, 1)] * pad + raw_cells
 
         for text, colspan, rowspan in raw_cells:

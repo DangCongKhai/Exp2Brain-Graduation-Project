@@ -27,14 +27,12 @@ _COORD_HEAD_XYZ = re.compile(
     r"(?ix)"
     r"\bxyz\b"
     r"|"
-    # Glued leaves: "MNI coordinatesX Y Z" / "coordinatesXYZ"
-    r"coordinates?\s*x\s*[, ]*\s*y\s*[, ]*\s*z"
+    # "MNI coordinatesX Y Z" / "coordinatesXYZ" / "Coordinates x/y/z"
+    r"coordinates?\s*x[\s,;/]*y[\s,;/]*z"
     r"|"
-    r"coords?\s*x\s*[, ]*\s*y\s*[, ]*\s*z"
+    r"coords?\s*x[\s,;/]*y[\s,;/]*z"
     r"|"
-    r"\bx\s*,\s*y\s*,\s*z\b"
-    r"|"
-    r"\bx\s+y\s+z\b"
+    r"\bx[\s,;/]*y[\s,;/]*z\b"
 )
 
 _COORD_HEAD_NAME = r"""(?ix)
@@ -49,6 +47,10 @@ _COORD_HEAD_NAME = r"""(?ix)
     \btal\b
     |
     \bmni\b
+    |
+    peaks?\s*[\(\[]?\s*(?:mm|mni|tal(?:airach)?)
+    |
+    \bmaxima\b
     )
     .*
     """
@@ -128,7 +130,7 @@ def to_float(value: str | None) -> float | None:
     if not text:
         return None
     try:
-        return round(float(text), 1)
+        return float(text) # No rounding
     except ValueError:
         return None
 

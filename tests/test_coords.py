@@ -75,6 +75,236 @@ def test_left_pad_only_when_continuation():
     assert left_pad_short_row(region_row, 7) == region_row
 
 
+
+
+def test_expand_tbody_grid_left_pads_omitted_contrast_before_region():
+    """Short rows that start with L.STG/R.IFG omitted the contrast column, not Peak Z."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout, expand_tbody_grid
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Condition</th>
+              <th>Cluster location</th>
+              <th>Cluster size</th>
+              <th colspan="3">Peak (MNI)</th>
+              <th>Peak Z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>SO</td>
+              <td>L.aSTG/aSTS</td>
+              <td>142</td>
+              <td>-51</td><td>-6</td><td>-15</td>
+              <td>4.01</td>
+            </tr>
+            <tr>
+              <td>R.aSTG/aSTS</td>
+              <td>43</td>
+              <td>48</td><td>-9</td><td>-12</td>
+              <td>3.75</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    grid = expand_tbody_grid(table, n_cols=7)
+    assert grid[0][3:6] == ["-51", "-6", "-15"]
+    assert grid[1][0] == ""
+    assert grid[1][1] == "R.aSTG/aSTS"
+    assert grid[1][3:6] == ["48", "-9", "-12"]
+    parsed = parse_table_element(table, table_id="t0005")
+    coords = parsed.union_coords()
+    assert (-51.0, -6.0, -15.0) in coords
+    assert (48.0, -9.0, -12.0) in coords
+    assert (-9.0, -12.0, 3.75) not in coords
+
+
+def test_expand_tbody_grid_rowspan_does_not_shift_packed_xyz():
+    """Hemisphere rowspan already fills the missing cell; do not left-pad again."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout, expand_tbody_grid
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Area</th>
+              <th>Hem</th>
+              <th>t value</th>
+              <th>Coordinate (x, y, z mm)</th>
+              <th>NOV</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td></td>
+              <td rowspan="2">L</td>
+              <td>6.06</td>
+              <td>-66, -26, 6</td>
+              <td>1131</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>5.99</td>
+              <td>-56, -16, 2</td>
+              <td></td>
+            </tr>
+            <tr>
+              <td>STG</td>
+              <td></td>
+              <td>5.09</td>
+              <td>46, -20, 2</td>
+              <td>1120</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    grid = expand_tbody_grid(table, n_cols=5)
+    assert grid[0][1] == "L"
+    assert grid[0][3] == "-66, -26, 6"
+    assert grid[1][1] == "L"
+    assert grid[1][2] == "5.99"
+    assert grid[1][3] == "-56, -16, 2"
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups == [(3, 3, 3)]
+    parsed = parse_table_element(table, table_id="tab2")
+    coords = parsed.union_coords()
+    assert (-66.0, -26.0, 6.0) in coords
+    assert (-56.0, -16.0, 2.0) in coords
+    assert (46.0, -20.0, 2.0) in coords
+
+
+def test_expand_tbody_grid_still_left_pads_omitted_region_without_rowspan():
+    from lxml import etree
+
+    from src.tables.classify import expand_tbody_grid
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Region</th><th>Side</th><th>n</th>
+              <th>x</th><th>y</th><th>z</th><th>t</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>L</td><td>5</td><td>-32</td><td>-1</td><td>15</td><td>3.68</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    grid = expand_tbody_grid(table, n_cols=7)
+    assert grid[0] == ["L", "5", "-32", "-1", "15", "3.68"]
+
+
+def test_expand_tbody_grid_left_pads_td_count_mismatch_without_region_heuristic():
+    """Fewer tds than the header width means omitted leading cells, even for FRU."""
+    from lxml import etree
+
+    from src.tables.classify import expand_tbody_grid
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th></th><th>Odor</th><th>T</th>
+              <th>x</th><th>y</th><th>z</th><th>Side</th><th>Area</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1-sample t-tests</td><td>FLO</td><td>4.38</td>
+              <td>-30</td><td>16</td><td>10</td><td>L</td><td>Insula</td>
+            </tr>
+            <tr>
+              <td>4.33</td><td>40</td><td>8</td><td>-8</td>
+              <td>R</td><td>Insula</td>
+            </tr>
+            <tr>
+              <td>FRU</td><td>4.20</td><td>-24</td><td>34</td><td>-16</td>
+              <td>L</td><td>OFC</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    grid = expand_tbody_grid(table, n_cols=8)
+    assert grid[0][3:6] == ["-30", "16", "10"]
+    assert grid[1][0] == ""
+    assert grid[1][1] == ""
+    assert grid[1][3:6] == ["40", "8", "-8"]
+    assert grid[2][0] == ""
+    assert grid[2][1] == "FRU"
+    assert grid[2][3:6] == ["-24", "34", "-16"]
+
+
+def test_expand_tbody_grid_does_not_pad_when_every_row_has_same_td_count():
+    """Header leftovers (Size / (voxels)) must not invent a body column."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout, expand_tbody_grid
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Intrinsic connectivity network</th>
+              <th>Anatomical location of cluster</th>
+              <th>Peak t-statistic MNI coordinates (x,y,z)</th>
+              <th>Size</th>
+              <th>(voxels)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Executive control</td>
+              <td>Left middle occipital gyrus</td>
+              <td>-40, -86, 2</td>
+              <td>223</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Left cuneus</td>
+              <td>-10, -70, 2</td>
+              <td>124</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    grid = expand_tbody_grid(table, n_cols=5)
+    assert grid[0] == [
+        "Executive control",
+        "Left middle occipital gyrus",
+        "-40, -86, 2",
+        "223",
+    ]
+    assert grid[1] == ["", "Left cuneus", "-10, -70, 2", "124"]
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups == [(2, 2, 2)]
+    parsed = parse_table_element(table, table_id="T2")
+    coords = parsed.union_coords()
+    assert (-40.0, -86.0, 2.0) in coords
+    assert (-10.0, -70.0, 2.0) in coords
+
+
 def test_header_group_looks_like_label_patients_controls():
     assert header_group_looks_like_label("Patients (n=26)")
     assert header_group_looks_like_label("Controls (n=22)")
@@ -90,6 +320,16 @@ def test_is_coord_header_accepts_xyz_sequences():
     assert is_coord_header("Egocentric coordinates")
     assert is_coord_header("MNI coordinatesX Y Z")
     assert is_coord_header("MNI coordinatesXYZ")
+    assert is_coord_header("MNI Coordinates x/y/z")
+    assert is_coord_header("x/y/z")
+    assert is_coord_header("x / y / z")
+    assert is_coord_header("Peak (MNI)")
+    assert is_coord_header("peak(mm)")
+    assert is_coord_header("peak(MNI)")
+    assert is_coord_header("maxima")
+    assert is_coord_header("local maxima")
+    assert not is_coord_header("Peak Z")
+    assert not is_coord_header("Peak T value")
     assert not is_coord_header("Region")
     assert not is_coord_header("Right hand x")
     assert not is_coord_header("Talairach coordinates (MNI) X")
@@ -467,6 +707,7 @@ def test_map_label_includes_less_than():
     )
     assert looks_like_map_label("PD compared to controls")
     assert looks_like_map_label("patients compared with healthy controls")
+    assert looks_like_map_label("Regions responding more to faces than to objects")
     assert not looks_like_map_label("Sub-gyral")
     assert not looks_like_map_label("pre-SMA")
     assert not looks_like_map_label("ANTERIOR DEFAULT MODE NETWORK (aDMN)")

@@ -4,6 +4,7 @@ from src.tables.chrome import (
     BannerKind,
     classify_banner_label,
     is_chrome_label,
+    resolve_comparison_cell_label,
     resolve_leaf_label,
 )
 
@@ -12,6 +13,9 @@ def test_operator_labels_are_contrasts():
     assert classify_banner_label("CPH<PPH") == BannerKind.CONTRAST
     assert classify_banner_label("faces > shapes") == BannerKind.CONTRAST
     assert classify_banner_label("Year 5 vs. baseline") == BannerKind.CONTRAST
+    assert classify_banner_label(
+        "Regions responding more to faces than to objects"
+    ) == BannerKind.CONTRAST
     assert classify_banner_label(
         "Inconsistent patients(task>SMC)>consistent controls(task>SMC)"
     ) == BannerKind.CONTRAST
@@ -104,6 +108,15 @@ def test_resolve_leaf_label_keeps_only_allowlisted_contrasts():
     resolved = resolve_leaf_label("a.", caption)
     assert resolved is not None
     assert "hormone" in resolved.lower()
+
+
+def test_resolve_comparison_cell_label_keeps_named_conditions():
+    """Contrast-column cells may be a single condition (Training), not only A vs B."""
+    assert resolve_comparison_cell_label("Training") == "Training"
+    assert resolve_comparison_cell_label("Training vs Control") == "Training vs Control"
+    assert resolve_comparison_cell_label("Contrast") is None
+    assert resolve_comparison_cell_label("SMA") is None
+    assert resolve_comparison_cell_label("LEFT HEMISPHERE") is None
 
 
 def test_cluster_index_is_chrome():

@@ -15,8 +15,14 @@ from src.schemas import (
     TableSectionRole,
     TableStructureHint,
 )
-from src.tables.chrome import BannerKind, classify_banner_label, resolve_leaf_label
+from src.tables.chrome import (
+    BannerKind,
+    classify_banner_label,
+    resolve_comparison_cell_label,
+    resolve_leaf_label,
+)
 from src.tables.classify import (
+    _looks_numeric_or_ns,
     analyze_table_layout,
     cell_text,
     expand_tbody_grid,
@@ -30,6 +36,7 @@ from src.tables.coords import (
     detect_coordinate_space,
     extract_all_xyz_from_cells,
     extract_xyz_from_cells,
+    normalize_text,
     slugify,
     split_header_leaf_label,
     split_xyz_triplet,
@@ -84,6 +91,52 @@ def _join_comparison_cells(cells: list[str], column_indices: list[int]) -> str:
             if text:
                 parts.append(text)
     return " ".join(parts)
+
+
+def _resolved_spanning_cell(
+    text: str,
+    *,
+    headers: list[str],
+    caption: str | None,
+) -> str | None:
+    """Return a leaf label for a leading cell, or None for stats/chrome/headers."""
+    normalized = normalize_text(text)
+    if not normalized or _looks_numeric_or_ns(normalized):
+        return None
+    header_names = {
+        normalize_text(header).lower()
+        for header in headers
+        if normalize_text(header)
+    }
+    if normalized.lower() in header_names:
+        return None
+    return resolve_comparison_cell_label(normalized, caption)
+
+
+def _rightmost_spanning_label(
+    cells: list[str],
+    *,
+    leading_end: int,
+    caption: str | None,
+    headers: list[str],
+    last_spanning_by_column: dict[int, str],
+) -> str | None:
+    """Carry forward leading labels; return the rightmost spanning text.
+
+    When the contrast column is empty, this is the representative label from
+    columns to the left (including prior rows).
+    """
+    for column_index in range(min(leading_end, len(cells))):
+        resolved = _resolved_spanning_cell(
+            cells[column_index], headers=headers, caption=caption
+        )
+        if resolved:
+            last_spanning_by_column[column_index] = resolved
+    for column_index in range(leading_end - 1, -1, -1):
+        label = last_spanning_by_column.get(column_index)
+        if label:
+            return label
+    return None
 
 
 def prefer_neuroquery_coords_for_single_map(
@@ -215,6 +268,14 @@ def parse_table_element(
 
     if not xyz_groups:
         xyz_groups = _guess_xyz_groups_from_body(table_element, n_cols)
+
+    last_spanning_by_column: dict[int, str] = {}
+    if label_cols:
+        leading_end = max(label_cols) + 1
+    elif xyz_groups:
+        leading_end = min(group[0] for group in xyz_groups)
+    else:
+        leading_end = 0
 
     coordinate_space=_coordinate_space_from_table(
         hint=coordinate_space_hint,
@@ -504,7 +565,17 @@ def parse_table_element(
             elif label_cols:
                 map_label = _join_comparison_cells(cells, label_cols) or None
             if map_label:
-                map_label = resolve_leaf_label(map_label, caption)
+                map_label = resolve_comparison_cell_label(map_label, caption)
+            if not comparison_label_by_row:
+                spanning_label = _rightmost_spanning_label(
+                    cells,
+                    leading_end=leading_end,
+                    caption=caption,
+                    headers=headers,
+                    last_spanning_by_column=last_spanning_by_column,
+                )
+                if map_label is None:
+                    map_label = spanning_label
             if map_label and map_label != inner_label:
                 flush()
                 inner_label = map_label
@@ -529,7 +600,7 @@ def parse_table_element(
                 if current_key is not None:
                     current_coords.append(peak)
         else:
-            peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=n_cols)
+            peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=len(cells))
             if peaks:
                 append_peaks(peaks)
 
