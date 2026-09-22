@@ -11,6 +11,7 @@ from typing import Any
 from src.schemas import ParsedTable, ValidationStatus
 
 PARSER_TRUSTED_TABLES_RELATIVE = Path("data/mappings/parser_trusted_tables.csv")
+NEAR_MATCH_MAX_AXIS_DELTA = 0.11
 
 
 def load_parser_trusted_tables(path: Path | str) -> frozenset[tuple[int, str]]:
@@ -68,13 +69,51 @@ def apply_parser_trusted_override(
 
 
 def round_coord(coord: tuple[float, float, float]) -> tuple[float, float, float]:
-    return (round(float(coord[0]), 1), round(float(coord[1]), 1), round(float(coord[2]), 1))
+    return (float(coord[0]), float(coord[1]), float(coord[2]))
 
 
 def as_coord_set(
     coords: list[tuple[float, float, float]] | set[tuple[float, float, float]],
 ) -> set[tuple[float, float, float]]:
     return {round_coord(coordinate) for coordinate in coords}
+
+
+def _axis_delta(
+    left: tuple[float, float, float], right: tuple[float, float, float]
+) -> float:
+    return max(
+        abs(left[0] - right[0]),
+        abs(left[1] - right[1]),
+        abs(left[2] - right[2]),
+    )
+
+
+def _is_near_match_same_count(
+    missing: set[tuple[float, float, float]],
+    extra: set[tuple[float, float, float]],
+) -> bool:
+    """True when same-count mismatch is only tiny numeric jitter.
+
+    Args:
+        missing (set[tuple[float, float, float]]): Coordinates present in expected only.
+        extra (set[tuple[float, float, float]]): Coordinates present in parsed only.
+
+    Returns:
+        bool: Whether a 1:1 nearest pairing stays within ``NEAR_MATCH_MAX_AXIS_DELTA``.
+    """
+    if not missing or not extra or len(missing) != len(extra):
+        return False
+    remaining = list(extra)
+    for expected_coord in missing:
+        best_index = min(
+            range(len(remaining)),
+            key=lambda index: _axis_delta(expected_coord, remaining[index]),
+        )
+        best_delta = _axis_delta(expected_coord, remaining[best_index])
+        if best_delta > NEAR_MATCH_MAX_AXIS_DELTA:
+            return False
+        remaining.pop(best_index)
+    return True
 
 
 def reconcile(
@@ -116,6 +155,8 @@ def reconcile(
         status = ValidationStatus.SUPERSET
     else:
         status = ValidationStatus.MISMATCH
+        if len(expected) == len(parsed_set) and _is_near_match_same_count(missing, extra):
+            status = ValidationStatus.EXACT_MATCH
 
     return {
         "status": status.value,

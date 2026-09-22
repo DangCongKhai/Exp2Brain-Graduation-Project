@@ -29,9 +29,9 @@ def load_neuroquery_coords(
     df = df.rename(columns={"id": "pmid"})
     df["pmid"] = df["pmid"].astype(int)
     df["table_id"] = df["table_id"].astype(str)
-    df["x"] = df["x"].astype(float).round(1)
-    df["y"] = df["y"].astype(float).round(1)
-    df["z"] = df["z"].astype(float).round(1)
+    df["x"] = df["x"].astype(float)
+    df["y"] = df["y"].astype(float)
+    df["z"] = df["z"].astype(float)
     df = df.drop_duplicates(subset=["pmid", "table_id", "x", "y", "z"])
     return df.reset_index(drop=True)
 

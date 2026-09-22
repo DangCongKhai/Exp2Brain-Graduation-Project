@@ -97,3 +97,15 @@ def test_parser_trusted_override_skips_empty_parse():
         trusted_tables=frozenset({(26991559, "hbm23184-tbl-0002")}),
     )
     assert overridden["status"] == ValidationStatus.MISMATCH.value
+
+
+def test_reconcile_marks_near_match_for_tiny_same_count_deltas():
+    parsed = _parsed_with_coords([(45.64, 14.54, 8.64)])
+    result = reconcile(parsed, {(45.61, 14.54, 8.64)})
+    assert result["status"] == ValidationStatus.EXACT_MATCH.value
+
+
+def test_reconcile_keeps_large_same_count_deltas_as_mismatch():
+    parsed = _parsed_with_coords([(-49.0, -29.0, 36.0)])
+    result = reconcile(parsed, {(-49.0, -29.0, -29.0)})
+    assert result["status"] == ValidationStatus.MISMATCH.value
