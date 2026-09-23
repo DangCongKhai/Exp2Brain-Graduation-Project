@@ -148,6 +148,14 @@ def resolve_leaf_label(text: str | None, caption: str | None = None) -> str | No
 _COMPARISON_COLUMN_HEADER = re.compile(
     r"(?i)^(contrasts?|comparisons?|conditions?|protocols?)$"
 )
+_ANATOMY_FOOTNOTE_SUFFIX = re.compile(
+    r"(?i)\b("
+    r"gyrus|gyri|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
+    r"pallidum|pallidus|tectum|globus|caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
+    r"temporal|frontal|prefrontal|lateral|parietal|occipital|cingulate|premotor|angular|"
+    r"sma|sii|fef"
+    r")[a-z]\b"
+)
 
 
 def resolve_comparison_cell_label(
@@ -172,5 +180,9 @@ def resolve_comparison_cell_label(
         return None
     normalized = normalize_text(text)
     if not normalized or _COMPARISON_COLUMN_HEADER.match(normalized):
+        return None
+    # Some papers append footnote letters to anatomy labels (e.g., "gyrusa").
+    # Keep these as region chrome, not map-identity leaves.
+    if _ANATOMY_FOOTNOTE_SUFFIX.search(normalized):
         return None
     return normalized

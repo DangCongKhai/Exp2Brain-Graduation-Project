@@ -1319,3 +1319,18 @@ def test_wide_xyz_span_prefers_dominant_alignment_without_row_rescue():
     assert (64.0, 20.0, 4.0) not in coords
 
 
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4670482_t2_anatomy_rows_do_not_become_inner_labels():
+    """Anatomy entries in the comparison column should not split extra leaves."""
+    parsed = _parse(25648705, "hbm22755-tbl-0002")
+    assert parsed is not None
+    inners = {block.labels.inner or "" for block in parsed.blocks}
+    assert "Novel > Standard" in inners
+    assert "Neutral > Standard" in inners
+    assert "R fusiform gyrusa" not in inners
+    assert "L fusiform gyrusa" not in inners
+    assert "L postcentral gyrusa" not in inners
+    assert "R anterior cingulated (extending to posterior region)" not in inners
+    assert "L culmen" not in inners
+
+

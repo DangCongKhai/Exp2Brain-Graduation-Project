@@ -32,7 +32,7 @@ STATS_CLAUSE = re.compile(  # Use for strip_stats_clauses()
 ANATOMY = re.compile(
     r"(?i)\b("
     r"gyrus|gyri|gyurs|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
-    r"pallidum|pallidus|tectum|globus|caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
+    r"pallidum|pallidus|tectum|globus|caudate|thalamus|cerebellum|culmen|hippocampus|amygdala|sulcus|"
     r"temporal|frontal|prefrontal|lateral|parietal|occipital|cingulate|premotor|angular|"
     r"sma|sii|fef"
     r")\b"
@@ -73,7 +73,7 @@ NETWORK_BANNER = re.compile(
 )
 ANATOMY_IN_CELL = re.compile(
     r"(?i)\b(gyrus|gyurs|cortical|opercularis|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
-    r"pallidum|pallidus|tectum|globus|caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
+    r"pallidum|pallidus|tectum|globus|caudate|thalamus|cerebellum|culmen|hippocampus|amygdala|sulcus|"
     r"temporal|frontal|prefrontal|central|lateral|parietal|occipital|cingulate|limbic|cerebellum|angular)\b"
 )
 LETTERED_PEER_PREFIX = re.compile(r"^\(\s*[a-h]\s*\)\s*", re.I) # Ex: (A)

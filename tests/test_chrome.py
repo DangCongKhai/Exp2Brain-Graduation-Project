@@ -117,6 +117,7 @@ def test_resolve_comparison_cell_label_keeps_named_conditions():
     assert resolve_comparison_cell_label("Contrast") is None
     assert resolve_comparison_cell_label("SMA") is None
     assert resolve_comparison_cell_label("LEFT HEMISPHERE") is None
+    assert resolve_comparison_cell_label("R fusiform gyrusa") is None
 
 
 def test_cluster_index_is_chrome():
