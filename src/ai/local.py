@@ -7,6 +7,7 @@ from typing import Any, Type
 from pydantic import BaseModel
 
 from src.ai.base import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_TEMPERATURE,
     TokenUsage,
     call_with_rate_limit_retry,
@@ -73,6 +74,7 @@ class LocalJSONClient:
         system_prompt: str,
         user_prompt: str,
         temperature: float = DEFAULT_TEMPERATURE,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]:
         if self._client is None:
@@ -90,6 +92,7 @@ class LocalJSONClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": temperature,
+            "max_tokens": max_output_tokens,
             "extra_body" : {"chat_template_kwargs": {
                     "enable_thinking": False
                 }

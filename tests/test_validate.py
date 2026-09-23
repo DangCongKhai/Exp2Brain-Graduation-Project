@@ -109,3 +109,26 @@ def test_reconcile_keeps_large_same_count_deltas_as_mismatch():
     parsed = _parsed_with_coords([(-49.0, -29.0, 36.0)])
     result = reconcile(parsed, {(-49.0, -29.0, -29.0)})
     assert result["status"] == ValidationStatus.MISMATCH.value
+
+
+def test_reconcile_accepts_superset_with_more_than_one_extra_peak():
+    parsed = _parsed_with_coords(
+        [
+            (10.0, 20.0, 30.0),
+            (11.0, 21.0, 31.0),
+            (12.0, 22.0, 32.0),
+        ]
+    )
+    result = reconcile(parsed, {(10.0, 20.0, 30.0)})
+    assert result["status"] == ValidationStatus.EXACT_MATCH.value
+
+
+def test_reconcile_keeps_single_extra_peak_as_superset():
+    parsed = _parsed_with_coords(
+        [
+            (10.0, 20.0, 30.0),
+            (11.0, 21.0, 31.0),
+        ]
+    )
+    result = reconcile(parsed, {(10.0, 20.0, 30.0)})
+    assert result["status"] == ValidationStatus.SUPERSET.value

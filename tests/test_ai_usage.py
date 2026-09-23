@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from lxml import etree
 
 from src.ai.base import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     TokenUsage,
     UsageMeter,
     token_usage_from_gemini_response,
     token_usage_from_openai_response,
 )
+from src.ai.local import LocalJSONClient
 from src.schemas import TableStructureLLMResponse
 from src.tables.llm_structure import extract_table_structure
 
@@ -42,6 +44,39 @@ def test_openai_and_gemini_usage_extractors():
     assert gemini_usage.prompt_tokens == 8
     assert gemini_usage.completion_tokens == 3
     assert gemini_usage.total_tokens == 11
+
+
+def test_default_max_output_tokens_is_2048():
+    assert DEFAULT_MAX_OUTPUT_TOKENS == 2048
+
+
+def test_local_generate_json_sends_max_tokens(monkeypatch):
+    captured = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"ok": true}')
+                    )
+                ],
+                usage=SimpleNamespace(
+                    prompt_tokens=1, completion_tokens=1, total_tokens=2
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    client = LocalJSONClient(api_key="x", base_url="http://localhost:1234/v1")
+    client.generate_json(system_prompt="s", user_prompt='{"q": 1}')
+    assert captured["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
 
 
 def test_usage_meter_accumulates_jobs():

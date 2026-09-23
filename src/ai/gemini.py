@@ -7,6 +7,7 @@ from typing import Any, Type
 from pydantic import BaseModel
 
 from src.ai.base import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_TEMPERATURE,
     TokenUsage,
     call_with_rate_limit_retry,
@@ -19,6 +20,22 @@ from src.ai.base import (
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 
+def get_gemini_schema(model: type) -> dict:
+    """Generates a JSON schema from a Pydantic model and strips additionalProperties."""
+    def remove_additional_props(d):
+        if isinstance(d, dict):
+            d.pop("additionalProperties", None)
+            d.pop("additional_properties", None)
+            for v in d.values():
+                remove_additional_props(v)
+        elif isinstance(d, list):
+            for item in d:
+                remove_additional_props(item)
+    
+    # Export raw schema dictionary from Pydantic
+    schema = model.model_json_schema()
+    remove_additional_props(schema)
+    return schema
 
 class GeminiJSONClient:
     """Call Gemini and parse a JSON object from the response."""
@@ -50,6 +67,7 @@ class GeminiJSONClient:
         system_prompt: str,
         user_prompt: str,
         temperature: float = DEFAULT_TEMPERATURE,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]:
         from google.genai import types
@@ -57,10 +75,11 @@ class GeminiJSONClient:
         config_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
             "response_mime_type": "application/json",
         }
         if response_format is not None:
-            config_kwargs["response_schema"] = response_format
+            config_kwargs["response_schema"] = get_gemini_schema(response_format)
 
         def _request() -> Any:
             return self._client.models.generate_content(

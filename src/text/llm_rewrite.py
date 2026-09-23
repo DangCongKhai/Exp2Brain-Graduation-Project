@@ -38,10 +38,11 @@ Return JSON only. No markdown fences or commentary.
 """
 
 _PAPER_INSTRUCTIONS = """\
-You are given information such as the paper title, abstract, and methods.
+# Role & Task
+You are a precise data extraction assistant. Extract the shared experiment context from the given paper title, abstract, and methods.
 
-Your job is to extract the shared experiment context above information and return ONLY a JSON object with exactly these top-level keys:
-
+# Output Format
+Return valid JSON ONLY. Do not include markdown code blocks or explanations outside the JSON object:
 {
   "experiments": [
     {
@@ -55,74 +56,85 @@ Your job is to extract the shared experiment context above information and retur
   }
 }
 
-Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
-Do not invent stimuli.
+# Critical Constraints
+- experiments: a list of paradigms run or synthesized in THIS paper. Always a list.
+- task: a short paradigm name from methods or article title if relevant. Must not name brain regions.
+- stimuli: a plain string, never a JSON array. Leave empty rather than inventing.
+- Do not copy included-study task lists from a literature-review or ALE catalog table.
+- Peak-table subset names (combination vs generation, verbal vs non-verbal) are map identities, not separate experiments.
 
-abbreviations: verified acronym expansions from methods only. Sibling of experiments. Use {} if none. Do not invent expansions. Do not put expansions into task.
+# Abbreviations
+- Extract verified acronym expansions from the given title, abstract, and methods. Sibling of experiments. Use {} if none.
+- Extract only study-specific acronyms (clinical groups, tasks, conditions).
+- Do NOT extract generic imaging or coordinate-space jargon such as fMRI, MRI, or MNI.
+- Do not invent expansions. Do not put expansions into task.
+- If the given context does not define an acronym, omit it from abbreviations. In task and stimuli, keep the acronym; do not drop the field.
+- Do not blank a real unexpanded abbreviation.
 
-Expand abbreviations using methods context. If you cannot expand an abbreviation, keep the acronym; do not drop the field and do not invent an expansion.
-
-Do not extract subjects, sample size, scanner details, inclusion criteria, BMI, handedness, or medication.
-
-experiments: a list of paradigms run or synthesized in THIS paper. Always a list.
-Do not copy included-study task lists from a literature-review or ALE catalog table.
+# Meta-Analysis (ALE/GingerALE)
 If methods are a meta-analysis, ALE, GingerALE, or "we reviewed N studies", emit exactly one experiment:
-- **task**: a short umbrella name (e.g. creative cognition ALE meta-analysis, resting state functional MRI). Do not leave it as empty
-- **stimuli**: empty unless this paper itself presented stimuli
-Peak-table subset names (combination vs generation, verbal vs non-verbal) are map identities, not separate experiments.
+- task: a short umbrella name (e.g. creative cognition ALE meta-analysis, resting state functional MRI). Do not leave it empty.
+- stimuli: empty unless this paper itself presented stimuli.
 
-Each item:
-- task: a short paradigm name from methods, not a paper title, must not name brain regions, never copy article_title
-- stimuli: plain string, never a JSON array; empty if unknown
-
-Leave stimuli empty rather than inventing. Do not blank a real unexpanded abbreviation.
+# Guardrails (Strict Exclusions)
+- Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
+- Do not invent stimuli.
+- Do not extract subjects, sample size, scanner details, inclusion criteria, BMI, handedness, or medication.
 """
 
 _TABLE_INSTRUCTIONS = """\
-Rewrite each peak-table block into one short query-like sentence. Return JSON only:
-{"blocks": [{"block_id": "...", "text": "..."}, ...]}
+# Role & Task
+You are a precise data extraction assistant. Your task is to rewrite each peak-table block into one short query-like sentence.
 
-Use only block_id values listed in the payload. Do not invent ids.
+# Output Format
+Return valid JSON ONLY. Do not include markdown code blocks or explanations outside the JSON object:
+{"blocks": [{"block_id": "...", "text": "..."}]}
 
-Write text as something a user would type to retrieve this map. Weave:
-- the matching paper_context.experiments task (always include it)
-- stimuli from that experiment when known (do not invent)
-- this block's contrast from block_labels; if labels are empty, extract the contrast from the caption without copying the caption
+# Critical Constraints
+- Use ONLY block_id values listed in the payload. Do not invent ids.
+- Write exactly ONE fluent sentence per block that a user would type to retrieve this map.
+- Text length for each block: Must be between 10 and 40 words without exceeding 50 words.
+- Structure: Do not fragment the sentence into labeled slots (e.g., Task:, Stimuli:), stacked fragments, or table chrome.
 
+# Content Integration Rules
+- Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
+- Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
+- Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Ignore statistical footnotes in 'table_notes'.
+- Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
+- If paper_context.experiments has several items, pick the one that matches this table.
+- Do not invent stimuli.
+
+# Guardrails (Strict Exclusions)
+- Do NOT mention: subjects, sample sizes, scanner details, brain regions, coordinates, BA, clusters, voxels, t-values, p-values, or ALE values.
+- Do NOT use phrases describing the table structure rather than the experiment itself.
+- Do not copy table chrome, section letters, Z/p/k/FWE, or caption prose.
+
+# Examples
 GOOD:
 - "Listening to music with the contrast between normal sound and abnormal sound."
-- "Creative cognition ALE(Activation Likelihood Estimation) meta-analysis with the contrast between combination and generation tasks."
-- "Creative cognition ALE(Activation Likelihood Estimation) meta-analysis of unusual generation tasks."
+- "Creative cognition ALE meta-analysis with the contrast between combination and generation tasks."
+- "Resting-state with the contrast between CPI (chronic primary insomnia) and HC (healthy controls)."
 
-BAD (never write these; they describe the table, not the experiment):
+BAD:
 - "Locations of clusters with significant ALE values for ..."
 - "The table displays ..."
 - "Summary of results for the contrast ..."
 - "Peak activations in ..."
-
-Do not use labeled slots such as Task:, Stimuli:, or Subjects:.
-Do not mention subjects, sample size, or scanner details.
-Do not mention brain regions, coordinates, BA, clusters, voxels, t-values, p-values, or ALE values.
-Do not invent stimuli. Do not copy table chrome, section letters, Z/p/k/FWE, or caption prose.
-
-For ALE / GingerALE / meta-analysis tables: keep the umbrella task from paper_context. The map identity is this block's subset or contrast (combination vs generation, verbal vs non-verbal, unusual generation). Do not write "locations of clusters". Tables that share the same umbrella task must still differ by that subset.
-
-If paper_context.experiments has several items, pick the one that matches this table. Do not blend two experiments.
-Different contrasts in the same table must yield different sentences.
-Expand abbreviations using paper_context.abbreviations and table_notes when possible; otherwise keep the acronym.
-table_notes: abbreviation expansion only; ignore stats footnotes.
 """
 
 _TASK_RETRY_REMINDER = """\
-task is required. Write a short paradigm name from methods only.
-Never copy article_title into task. Do not leave task empty.
+# Retry note
+task is required. Write a short paradigm name from methods or article title if relevant.
+Do not leave task empty.
 Each experiments item must have a non-empty task.
 Do not copy included-study task lists. A meta-analysis needs one umbrella task, not one item per source paper.
 """
 
 _TABLE_TEXT_RETRY_REMINDER = """\
-Every listed block_id must have a non-empty query-like sentence.
+# Retry note
+Every listed block_id must have a non-empty fluent query-like sentence of 10–40 words, never more than 50 words.
 Include the experiment task and this block's contrast.
+Expand study-specific abbreviations when writing; keep the acronym if unknown.
 Do not mention anatomy, clusters, ALE values, or "locations of clusters".
 Do not copy the caption or write "the table displays".
 Do not invent stimuli. Do not leave text empty.
@@ -551,6 +563,7 @@ class LLMRewriter:
         print(f"Paper data for PMID={paper.pmid}: {paper_data}")
         experiments = _paper_context_from_mapping(paper_data)
         if _paper_tasks_missing(experiments, paper.title):
+            print(f"Paper task is missing for PMID={paper.pmid}. Retrying...")
             self.n_task_retries += 1
             retry_payload = {
                 **paper_payload,

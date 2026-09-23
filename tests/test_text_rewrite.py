@@ -11,6 +11,7 @@ from src.schemas import (
     PaperTextBundle,
     TableRewriteLLMResponse,
     TextStructured,
+    construct_abbreviations,
     join_rewrite_text,
 )
 from src.pipeline import _salvage_region_leakage, build_parser
@@ -1182,19 +1183,51 @@ def test_force_rewrite_flag_on_parser():
     assert default.force_rewrite is False
 
 
-def test_paper_instructions_short_subjects_and_keep_acronyms():
+def test_paper_instructions_extract_abbreviations_from_given_context():
     lowered = _PAPER_INSTRUCTIONS.lower()
-    assert "short clause" in lowered
+    assert "# role & task" in lowered
+    assert "# output format" in lowered
+    assert "title" in lowered
+    assert "abstract" in lowered
+    assert "methods only" not in lowered
+    assert "fmri" in lowered
+    assert "mri" in lowered
+    assert "mni" in lowered
     assert "inclusion criteria" in lowered
     assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
 
 
-def test_table_instructions_clean_effect_and_keep_acronyms():
+def test_table_instructions_limit_length_and_expand_abbreviations():
     lowered = _TABLE_INSTRUCTIONS.lower()
+    assert "# role & task" in lowered
+    assert "# output format" in lowered
+    assert "# critical constraints" in lowered
+    assert "# content integration rules" in lowered
+    assert "# guardrails" in lowered
+    assert "# examples" in lowered
+    assert "40 word" in lowered or "40 words" in lowered
+    assert "50 word" in lowered or "50 words" in lowered
+    assert "expand" in lowered
+    assert "fluent" in lowered
     assert "map identity" in lowered
-    assert "slow-5" in lowered or "frequency-band" in lowered
     assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
     assert "table_notes" in lowered or "table notes" in lowered
+
+
+def test_construct_abbreviations_drops_generic_imaging_terms():
+    kept = construct_abbreviations(
+        {
+            "AD": "Alzheimer's disease",
+            "fMRI": "functional magnetic resonance imaging",
+            "MRI": "magnetic resonance imaging",
+            "MNI": "Montreal Neurological Institute",
+            "CN": "cognitively normal",
+        }
+    )
+    assert kept == {
+        "AD": "Alzheimer's disease",
+        "CN": "cognitively normal",
+    }
 
 
 def test_long_subjects_are_kept_without_retry():

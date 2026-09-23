@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, ConfigDict
 
 
 class TableMode(str, Enum):
@@ -169,6 +169,9 @@ class PaperExperimentLLM(BaseModel):
         return join_rewrite_text(value)
     
     
+_GENERIC_IMAGING_ABBREVIATIONS = {"fmri", "mri", "mni"}
+
+
 def construct_abbreviations(raw: dict) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
@@ -176,14 +179,17 @@ def construct_abbreviations(raw: dict) -> dict[str, str]:
     for key, expansion in raw.items():
         abbreviation = str(key).strip()
         text = join_rewrite_text(expansion)
-        if abbreviation and text:
-            out[abbreviation] = text
+        if not abbreviation or not text:
+            continue
+        if abbreviation.lower() in _GENERIC_IMAGING_ABBREVIATIONS:
+            continue
+        out[abbreviation] = text
     return out
 
 
 class PaperContextLLMResponse(BaseModel):
     """JSON shape from the paper-level rewrite LLM (no blocks)."""
-
+    model_config = ConfigDict(extra="ignore") 
     experiments: list[PaperExperimentLLM] = Field(default_factory=list)
     abbreviations: dict[str, str] = Field(default_factory=dict)
 
