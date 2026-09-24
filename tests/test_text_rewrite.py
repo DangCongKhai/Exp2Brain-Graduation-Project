@@ -18,6 +18,7 @@ from src.pipeline import _salvage_region_leakage, build_parser
 from src.text.llm_rewrite import (
     HeuristicRewriter,
     LLMRewriter,
+    REWRITE_MAX_RETRIES,
     _PAPER_INSTRUCTIONS,
     _TABLE_INSTRUCTIONS,
     cached_rewrite_paper,
@@ -510,10 +511,10 @@ def test_llm_task_equal_to_title_is_cleared():
     )
     assert by_key["T1::default"].task == ""
     assert rewriter.n_task_title_rejected == 1
-    assert rewriter.n_task_retries == 1
-    assert meter.job("rewrite_paper")["n_calls"] == 2
-    assert meter.job("rewrite_paper")["prompt_tokens"] == 8
-    assert meter.job("rewrite_table")["n_calls"] == 1
+    assert rewriter.n_task_retries == REWRITE_MAX_RETRIES
+    assert meter.job("rewrite_paper")["n_calls"] == 1 + REWRITE_MAX_RETRIES
+    assert meter.job("rewrite_paper")["prompt_tokens"] == 4 * (1 + REWRITE_MAX_RETRIES)
+    assert meter.job("rewrite_table")["n_calls"] == 1 + REWRITE_MAX_RETRIES
 
 
 def test_llm_retries_when_task_is_empty_then_fills_it():
@@ -623,6 +624,89 @@ def test_llm_retries_when_task_copies_title_then_fills_paradigm():
     assert by_key["T1::default"].task == "auditory looming"
     assert rewriter.n_task_retries == 1
     assert rewriter.n_task_title_rejected == 0
+
+
+def test_llm_retries_paper_context_up_to_three_times_when_task_stays_empty():
+    class _AlwaysEmptyTaskClient:
+        def __init__(self) -> None:
+            self.paper_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "text": "Auditory looming with the contrast between looming and receding.",
+                        }
+                    ]
+                }
+            self.paper_calls += 1
+            return {"experiments": [{"task": "", "stimuli": ""}]}
+
+    client = _AlwaysEmptyTaskClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    assert rewriter.n_task_retries == REWRITE_MAX_RETRIES
+    assert client.paper_calls == 1 + REWRITE_MAX_RETRIES
+
+
+def test_llm_retries_table_text_up_to_three_times_when_sentence_stays_empty():
+    class _EmptyTableTextClient:
+        def __init__(self) -> None:
+            self.table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {"task": "auditory looming", "stimuli": "looming sounds"}
+                    ]
+                }
+            self.table_calls += 1
+            return {"blocks": [{"block_id": "default", "text": ""}]}
+
+    client = _EmptyTableTextClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                    caption="looming > receding",
+                )
+            ],
+        )
+    )
+    assert rewriter.n_table_name_retries == REWRITE_MAX_RETRIES
+    assert rewriter.n_table_rewrites == 1 + REWRITE_MAX_RETRIES
+    assert client.table_calls == 1 + REWRITE_MAX_RETRIES
 
 
 def test_llm_two_experiments_table_picks_experiment_two():
@@ -777,8 +861,8 @@ def test_llm_two_experiments_missing_name_leaves_task_empty():
             ],
         )
     )
-    assert client.table_calls == 2
-    assert rewriter.n_table_name_retries == 1
+    assert client.table_calls == 1 + REWRITE_MAX_RETRIES
+    assert rewriter.n_table_name_retries == REWRITE_MAX_RETRIES
     assert by_key["T3::default"].task == ""
     assert by_key["T3::default"].experimental_effect == "2-back > 0-back"
 

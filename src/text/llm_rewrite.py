@@ -140,6 +140,8 @@ Do not copy the caption or write "the table displays".
 Do not invent stimuli. Do not leave text empty.
 """
 
+REWRITE_MAX_RETRIES = 3
+
 
 class TextRewriter(Protocol):
     def rewrite(self, bundle: BlockTextBundle) -> TextStructured: ...
@@ -560,20 +562,25 @@ class LLMRewriter:
             response_format=PaperContextLLMResponse,
             job="rewrite_paper",
         )
-        print(f"Paper data for PMID={paper.pmid}: {paper_data}")
         experiments = _paper_context_from_mapping(paper_data)
-        if _paper_tasks_missing(experiments, paper.title):
-            print(f"Paper task is missing for PMID={paper.pmid}. Retrying...")
+        retry_payload = {
+            **paper_payload,
+            "instructions": (
+                _PAPER_INSTRUCTIONS.rstrip()
+                + "\n\n"
+                + _TASK_RETRY_REMINDER.strip()
+                + "\n"
+            ),
+        }
+        n_paper_retries = 0
+        while (
+            _paper_tasks_missing(experiments, paper.title)
+            and n_paper_retries < REWRITE_MAX_RETRIES
+        ):
+            
+            n_paper_retries += 1
             self.n_task_retries += 1
-            retry_payload = {
-                **paper_payload,
-                "instructions": (
-                    _PAPER_INSTRUCTIONS.rstrip()
-                    + "\n\n"
-                    + _TASK_RETRY_REMINDER.strip()
-                    + "\n"
-                ),
-            }
+            print(f"Paper task is missing for PMID={paper.pmid}. Retrying {n_paper_retries} time(s)")
             paper_data = self._generate(
                 retry_payload,
                 temperature=temperature,
@@ -581,6 +588,7 @@ class LLMRewriter:
                 job="rewrite_paper",
             )
             experiments = _paper_context_from_mapping(paper_data)
+        print(f"Final paper context data for PMID={paper.pmid}: {paper_data}")
         for experiment in experiments:
             if task_copies_title(experiment["task"], paper.title):
                 experiment["task"] = ""
@@ -674,17 +682,22 @@ class LLMRewriter:
         self.n_table_rewrites += 1
         experiments = paper_context.get("experiments") or []
         lexicon = load_anatomy_lexicon(None)
-        if _table_text_needs_retry(table_data, table_blocks, lexicon):
+        retry_payload = {
+            **table_payload,
+            "instructions": (
+                _TABLE_INSTRUCTIONS.rstrip()
+                + "\n\n"
+                + _TABLE_TEXT_RETRY_REMINDER.strip()
+                + "\n"
+            ),
+        }
+        n_table_retries = 0
+        while (
+            _table_text_needs_retry(table_data, table_blocks, lexicon)
+            and n_table_retries < REWRITE_MAX_RETRIES
+        ):
+            n_table_retries += 1
             self.n_table_name_retries += 1
-            retry_payload = {
-                **table_payload,
-                "instructions": (
-                    _TABLE_INSTRUCTIONS.rstrip()
-                    + "\n\n"
-                    + _TABLE_TEXT_RETRY_REMINDER.strip()
-                    + "\n"
-                ),
-            }
             table_data = self._generate(
                 retry_payload,
                 temperature=temperature,
