@@ -76,7 +76,6 @@ from src.text.llm_rewrite import (
     heuristic_block_sentence,
     load_anatomy_lexicon,
     quality_ok,
-    reject_title_as_task,
     rewrite_cache_fingerprint,
     rewrite_cached_papers
 )
@@ -832,6 +831,7 @@ def step_text(args: argparse.Namespace) -> None:
         show_progress=True,
     )
     structured_by_key: dict[tuple[int, str, str], object] = {}
+    origin_by_key: dict[tuple[int, str, str], str] = {}
     n_rewrite_cache_hits = 0
     n_task_title_rejected = 0
     n_task_retries = 0
@@ -871,6 +871,9 @@ def step_text(args: argparse.Namespace) -> None:
             structured_by_key[(pmid, str(row["table_id"]), str(row["block_id"]))] = (
                 result.blocks[key]
             )
+            origin_by_key[(pmid, str(row["table_id"]), str(row["block_id"]))] = (
+                (result.text_origins or {}).get(key, "")
+            )
     out_records = []
     rejected = []
     for row in parsed_blocks:
@@ -886,14 +889,6 @@ def step_text(args: argparse.Namespace) -> None:
         ok, reason = quality_ok(
             structured, lexicon, require_task=require_task
         )
-        if not ok and reason in {"region_leakage", "caption_chrome"}:
-            structured = _salvage_region_leakage(structured, lexicon)
-            reject_title_as_task(structured, methods.get("title", ""))
-            text = flatten_text(structured)
-            ok, reason = quality_ok(
-                structured, lexicon, require_task=require_task
-            )
-
         results_excerpt = results_by_key.get((pmid, str(row["table_id"])), "")
         record = {
             **row,
@@ -906,11 +901,15 @@ def step_text(args: argparse.Namespace) -> None:
                 "results_excerpt": results_excerpt,
                 "title": methods.get("title", ""),
                 "abstract_excerpt": (methods.get("abstract") or "")[:400],
+                "rewrite_origin": origin_by_key.get(
+                    (pmid, str(row["table_id"]), str(row["block_id"])),
+                    "",
+                ),
             },
             "granularity": "effect",
             "text_quality": reason,
         }
-        if ok:
+        if ok or reason in {"caption_chrome", "region_leakage"}:
             out_records.append(record)
         else:
             rejected.append({**record, "reject_reason": reason})

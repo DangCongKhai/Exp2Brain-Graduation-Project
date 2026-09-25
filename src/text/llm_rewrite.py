@@ -28,9 +28,7 @@ from src.tables.coords import normalize_text
 
 logger = logging.getLogger(__name__)
 
-_COORD_TRIPLET = re.compile(
-    r"[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?"
-)
+
 
 _REWRITE_SYSTEM = """\
 You rewrite neuroimaging paper context into task-level text.
@@ -124,8 +122,9 @@ BAD:
 
 _TASK_RETRY_REMINDER = """\
 # Retry note
-task is required. Write a short paradigm name from methods or article title if relevant.
-Do not leave task empty.
+The previous output is invalid if it is not well-formed JSON of the required shape, if experiments is empty, or if every task is blank.
+task is required. Write a short paradigm name from the methods already in the payload.
+Do not leave task empty. Do not return [] or a broken object.
 Each experiments item must have a non-empty task.
 Do not copy included-study task lists. A meta-analysis needs one umbrella task, not one item per source paper.
 """
@@ -136,11 +135,26 @@ Every listed block_id must have a non-empty fluent query-like sentence of 10–4
 Include the experiment task and this block's contrast.
 Expand study-specific abbreviations when writing; keep the acronym if unknown.
 Do not mention anatomy, clusters, ALE values, or "locations of clusters".
+Do not mention hemisphere, hemispheres, RH, LH, or other anatomy from table_notes.
+table_notes are for task/group acronyms only.
+If block_labels are empty, the caption contrast is the map identity (e.g. JRD > SOP).
+Pick the paper_context.experiments item whose name appears in the caption; do not default to the first experiment.
 Do not copy the caption or write "the table displays".
 Do not invent stimuli. Do not leave text empty.
 """
 
 REWRITE_MAX_RETRIES = 3
+REWRITE_TEMPERATURES = (0.1, 0.2, 0.3, 0.3)
+TEXT_ORIGIN_LLM = "llm"
+TEXT_ORIGIN_HEURISTIC_EMPTY = "heuristic_empty"
+TEXT_ORIGIN_HEURISTIC = "heuristic"
+
+
+def rewrite_temperature(attempt_index: int) -> float:
+    """Return the rewrite sampling temperature for a 0-based attempt."""
+    last_index = len(REWRITE_TEMPERATURES) - 1
+    bounded_index = min(max(int(attempt_index), 0), last_index)
+    return REWRITE_TEMPERATURES[bounded_index]
 
 
 class TextRewriter(Protocol):
@@ -201,6 +215,8 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
         "white matter",
         "gray matter",
         "brodmann",
+        "hemisphere",
+        "hemispheres",
     }
     if termcategories_csv is None or not termcategories_csv.exists():
         return core
@@ -226,8 +242,6 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
 
 def has_region_leakage(text: str, lexicon: set[str]) -> bool:
     lowered = text.lower()
-    if _COORD_TRIPLET.search(text):
-        return True
     for term in lexicon:
         if re.search(rf"\b{re.escape(term)}\b", lowered):
             return True
@@ -379,7 +393,10 @@ def _effect_from_bundle(bundle: BlockTextBundle) -> str:
 
 def _paper_context_from_mapping(data: dict) -> list[dict]:
     experiments: list[dict] = []
-    for item in data.get("experiments") or []:
+    raw_experiments = data.get("experiments") or []
+    if not isinstance(raw_experiments, list):
+        return []
+    for item in raw_experiments:
         if not isinstance(item, dict):
             continue
         experiments.append(
@@ -426,6 +443,38 @@ def _paper_tasks_missing(experiments: list[dict], title: str) -> bool:
     return True
 
 
+_PARSE_STATUS_RAW_TEXT_LIMIT = 4000
+
+
+def _attach_parse_status(data: dict, client: Any) -> dict:
+    """Copy client parse flags onto the JSON dict when the client records them."""
+    payload = dict(data) if isinstance(data, dict) else {}
+    if not hasattr(client, "last_parse_ok"):
+        return payload
+    raw_text = getattr(client, "last_raw_text", "") or ""
+    payload["raw_text"] = raw_text[:_PARSE_STATUS_RAW_TEXT_LIMIT]
+    payload["parse_ok"] = bool(client.last_parse_ok)
+    payload["parse_error"] = getattr(client, "last_parse_error", "") or ""
+    payload["schema_ok"] = bool(getattr(client, "last_schema_ok", True))
+    return payload
+
+
+def _paper_context_needs_retry(paper_data: dict, title: str) -> bool:
+    """True when Call 1 JSON is empty, malformed, or has no usable task."""
+    if not isinstance(paper_data, dict) or not paper_data:
+        return True
+    if paper_data.get("parse_ok") is False:
+        return True
+    if paper_data.get("schema_ok") is False:
+        return True
+    raw_experiments = paper_data.get("experiments")
+    if not isinstance(raw_experiments, list):
+        return True
+    return _paper_tasks_missing(
+        _paper_context_from_mapping(paper_data), title
+    )
+
+
 def _sole_experiment(experiments: list[dict]) -> dict | None:
     if len(experiments) == 1:
         return experiments[0]
@@ -447,16 +496,15 @@ def _block_text_from_table_data(table_data: dict) -> dict[str, str]:
 def _table_text_needs_retry(
     table_data: dict,
     table_blocks: list[BlockTextBundle],
-    lexicon: set[str],
 ) -> bool:
+    if table_data.get("parse_ok") is False:
+        return True
+    if table_data.get("schema_ok") is False:
+        return True
     assigned = _block_text_from_table_data(table_data)
     for block in table_blocks:
         text = assigned.get(block.block_id, "")
-        if (
-            not text.strip()
-            or has_region_leakage(text, lexicon)
-            or has_caption_chrome(text)
-        ):
+        if not text.strip():
             return True
     return False
 
@@ -479,6 +527,7 @@ class HeuristicRewriter:
 
     def __init__(self) -> None:
         self.n_task_title_rejected = 0
+        self.last_text_origins: dict[str, str] = {}
 
     def rewrite(self, bundle: BlockTextBundle) -> TextStructured:
         contrast = _effect_from_bundle(bundle)
@@ -489,12 +538,15 @@ class HeuristicRewriter:
         )
 
     def rewrite_paper(self, paper: PaperTextBundle) -> dict[str, TextStructured]:
+        self.last_text_origins = {}
         out: dict[str, TextStructured] = {}
         for block in paper.blocks:
             structured = self.rewrite(block)
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1
-            out[block_text_key(block.table_id, block.block_id)] = structured
+            key = block_text_key(block.table_id, block.block_id)
+            out[key] = structured
+            self.last_text_origins[key] = TEXT_ORIGIN_HEURISTIC
         return out
 
 
@@ -517,11 +569,12 @@ class LLMRewriter:
         self.n_table_name_retries = 0
         self.last_call1: dict | None = None
         self.last_call2_by_table: dict[str, dict] = {}
+        self.last_text_origins: dict[str, str] = {}
 
     def rewrite(
         self,
         bundle: BlockTextBundle,
-        temperature: float = 0.0,
+        temperature: float = rewrite_temperature(0),
     ) -> TextStructured:
         """Rewrite one block with empty paper context. Prefer ``rewrite_paper``."""
         paper = PaperTextBundle(
@@ -536,13 +589,13 @@ class LLMRewriter:
     def rewrite_paper(
         self,
         paper: PaperTextBundle,
-        temperature: float = 0.0,
+        temperature: float = rewrite_temperature(0),
     ) -> dict[str, TextStructured]:
         """Rewrite all blocks: paper context (Call 1) then one table call each.
 
         Args:
             paper (PaperTextBundle): Shared paper text plus block labels/captions.
-            temperature (float): Sampling temperature for the LLM call.
+            temperature (float): Unused; Call 1/2 follow ``rewrite_temperature``.
 
         Returns:
             dict[str, TextStructured]: Values keyed by ``table_id::block_id``.
@@ -550,6 +603,7 @@ class LLMRewriter:
         heuristic_by_key = self._heuristic.rewrite_paper(paper)
         self.last_call1 = None
         self.last_call2_by_table = {}
+        self.last_text_origins = {}
         paper_payload = {
             "article_title": paper.title,
             "abstract_excerpt": paper.abstract_excerpt[:500],
@@ -558,37 +612,45 @@ class LLMRewriter:
         }
         paper_data = self._generate(
             paper_payload,
-            temperature=temperature,
+            temperature=rewrite_temperature(0),
             response_format=PaperContextLLMResponse,
             job="rewrite_paper",
         )
         experiments = _paper_context_from_mapping(paper_data)
-        retry_payload = {
-            **paper_payload,
-            "instructions": (
-                _PAPER_INSTRUCTIONS.rstrip()
-                + "\n\n"
-                + _TASK_RETRY_REMINDER.strip()
-                + "\n"
-            ),
-        }
         n_paper_retries = 0
         while (
-            _paper_tasks_missing(experiments, paper.title)
+            _paper_context_needs_retry(paper_data, paper.title)
             and n_paper_retries < REWRITE_MAX_RETRIES
         ):
-            
             n_paper_retries += 1
             self.n_task_retries += 1
-            print(f"Paper task is missing for PMID={paper.pmid}. Retrying {n_paper_retries} time(s)")
+            print(
+                f"Paper task is missing for PMID={paper.pmid}. "
+                f"Retrying {n_paper_retries} time(s)"
+            )
+            retry_payload = {
+                **paper_payload,
+                "instructions": (
+                    _PAPER_INSTRUCTIONS.rstrip()
+                    + "\n\n"
+                    + _TASK_RETRY_REMINDER.strip()
+                    + "\n"
+                ),
+                "previous_response": paper_data if isinstance(paper_data, dict) else {},
+                "attempt": n_paper_retries,
+            }
             paper_data = self._generate(
                 retry_payload,
-                temperature=temperature,
+                temperature=rewrite_temperature(n_paper_retries),
                 response_format=PaperContextLLMResponse,
                 job="rewrite_paper",
             )
             experiments = _paper_context_from_mapping(paper_data)
-        print(f"Final paper context data for PMID={paper.pmid}: {paper_data}")
+        print(
+            f"Final paper context data for PMID={paper.pmid}: \n"
+            f" experiments = {experiments} \n"
+            f" abbreviations = {paper_data.get('abbreviations')}"
+        )
         for experiment in experiments:
             if task_copies_title(experiment["task"], paper.title):
                 experiment["task"] = ""
@@ -639,7 +701,9 @@ class LLMRewriter:
             self.usage_meter.add(
                 getattr(self.client, "last_usage", None), job=job
             )
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        return _attach_parse_status(data, self.client)
 
     def _rewrite_table(
         self,
@@ -675,32 +739,35 @@ class LLMRewriter:
         }
         table_data = self._generate(
             table_payload,
-            temperature=temperature,
+            temperature=rewrite_temperature(0),
             response_format=TableRewriteLLMResponse,
             job="rewrite_table",
         )
         self.n_table_rewrites += 1
         experiments = paper_context.get("experiments") or []
-        lexicon = load_anatomy_lexicon(None)
-        retry_payload = {
-            **table_payload,
-            "instructions": (
-                _TABLE_INSTRUCTIONS.rstrip()
-                + "\n\n"
-                + _TABLE_TEXT_RETRY_REMINDER.strip()
-                + "\n"
-            ),
-        }
         n_table_retries = 0
         while (
-            _table_text_needs_retry(table_data, table_blocks, lexicon)
+            _table_text_needs_retry(table_data, table_blocks)
             and n_table_retries < REWRITE_MAX_RETRIES
         ):
             n_table_retries += 1
             self.n_table_name_retries += 1
+            retry_payload = {
+                **table_payload,
+                "instructions": (
+                    _TABLE_INSTRUCTIONS.rstrip()
+                    + "\n\n"
+                    + _TABLE_TEXT_RETRY_REMINDER.strip()
+                    + "\n"
+                ),
+                "previous_response": (
+                    table_data if isinstance(table_data, dict) else {}
+                ),
+                "attempt": n_table_retries,
+            }
             table_data = self._generate(
                 retry_payload,
-                temperature=temperature,
+                temperature=rewrite_temperature(n_table_retries),
                 response_format=TableRewriteLLMResponse,
                 job="rewrite_table",
             )
@@ -714,22 +781,21 @@ class LLMRewriter:
         for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
             text = assigned_text.get(block.block_id, "")
-            if (
-                not text.strip()
-                or has_region_leakage(text, lexicon)
-                or has_caption_chrome(text)
-            ):
+            origin = TEXT_ORIGIN_LLM
+            if not text.strip():
                 text = heuristic_block_sentence(
                     sole.get("task", "") if sole else "",
                     sole.get("stimuli", "") if sole else "",
                     _effect_from_bundle(block),
                 )
+                origin = TEXT_ORIGIN_HEURISTIC_EMPTY
             structured = _structured_from_sentence(
                 text, experiments=experiments
             )
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1
             out[key] = structured
+            self.last_text_origins[key] = origin
         return out
 
 
@@ -817,6 +883,37 @@ def load_rewrite_cache(
     return out
 
 
+def load_rewrite_text_origins(path: Path | str) -> dict[str, str]:
+    """Read optional per-block rewrite origins from a cache file.
+
+    Args:
+        path (Path | str): Per-PMID rewrite cache path.
+
+    Returns:
+        dict[str, str]: ``table_id::block_id`` to ``llm`` / ``heuristic_empty``.
+        Missing or invalid files yield ``{}``.
+    """
+    cache_path = Path(path)
+    if not cache_path.exists():
+        return {}
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    raw_origins = payload.get("text_origins") if isinstance(payload, dict) else None
+    if not isinstance(raw_origins, dict):
+        return {}
+    origins: dict[str, str] = {}
+    for key, value in raw_origins.items():
+        if value in {
+            TEXT_ORIGIN_LLM,
+            TEXT_ORIGIN_HEURISTIC_EMPTY,
+            TEXT_ORIGIN_HEURISTIC,
+        }:
+            origins[str(key)] = str(value)
+    return origins
+
+
 def save_rewrite_cache(
     path: Path | str,
     *,
@@ -826,6 +923,7 @@ def save_rewrite_cache(
     blocks: dict[str, TextStructured],
     call1: dict | None = None,
     call2: dict[str, dict] | None = None,
+    text_origins: dict[str, str] | None = None,
 ) -> Path:
     """Atomically write one paper's rewritten blocks and LLM traces."""
     cache_path = Path(path)
@@ -836,6 +934,7 @@ def save_rewrite_cache(
         "pmid": int(pmid),
         "call1": call1,
         "call2": call2 or {},
+        "text_origins": text_origins or {},
         "blocks": {
             key: structured.model_dump(mode="json")
             for key, structured in blocks.items()
@@ -877,6 +976,8 @@ def cached_rewrite_paper(
             cache_path, fingerprint=fingerprint, input_hash=input_hash
         )
         if cached is not None:
+            if hasattr(rewriter, "last_text_origins"):
+                rewriter.last_text_origins = load_rewrite_text_origins(cache_path)
             return cached, True
     rewritten = rewriter.rewrite_paper(paper)
     save_rewrite_cache(
@@ -887,6 +988,7 @@ def cached_rewrite_paper(
         blocks=rewritten,
         call1=getattr(rewriter, "last_call1", None),
         call2=getattr(rewriter, "last_call2_by_table", None),
+        text_origins=getattr(rewriter, "last_text_origins", None),
     )
     return rewritten, False
 
@@ -895,6 +997,7 @@ class CachedPaperRewrite(BaseModel):
     pmid: int
     blocks: dict[str, TextStructured]
     cache_hit: bool
+    text_origins: dict[str, str] = Field(default_factory=dict)
     n_task_title_rejected: int = 0
     n_task_retries: int = 0
     n_table_rewrites: int = 0
@@ -971,6 +1074,7 @@ def _rewrite_one_cached_paper(
         pmid=paper.pmid,
         blocks=blocks,
         cache_hit=cache_hit,
+        text_origins=dict(getattr(rewriter, "last_text_origins", {}) or {}),
         n_task_title_rejected=int(delta.get("n_task_title_rejected", 0)),
         n_task_retries=int(delta.get("n_task_retries", 0)),
         n_table_rewrites=int(delta.get("n_table_rewrites", 0)),
