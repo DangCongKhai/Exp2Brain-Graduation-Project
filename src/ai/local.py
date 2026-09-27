@@ -7,19 +7,19 @@ from typing import Any, Type
 from pydantic import BaseModel
 
 from src.ai.base import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_TEMPERATURE,
     TokenUsage,
     call_with_rate_limit_retry,
-    coerce_to_response_format,
     env_first,
     is_rate_limit_error,
+    json_response_from_text,
     load_ai_env,
-    parse_json_object,
     token_usage_from_openai_response,
 )
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
-DEFAULT_MODEL = "openai/gpt-oss-20b"
+DEFAULT_MODEL = "qwen/qwen3.5-9b"
 
 
 class LocalJSONClient:
@@ -66,6 +66,10 @@ class LocalJSONClient:
             self._client = None
             self._client_init_error = exc
         self.last_usage = TokenUsage(model=self.model)
+        self.last_raw_text = ""
+        self.last_parse_ok = False
+        self.last_parse_error = ""
+        self.last_schema_ok = True
 
     def generate_json(
         self,
@@ -73,6 +77,7 @@ class LocalJSONClient:
         system_prompt: str,
         user_prompt: str,
         temperature: float = DEFAULT_TEMPERATURE,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]:
         if self._client is None:
@@ -90,6 +95,11 @@ class LocalJSONClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": temperature,
+            "max_tokens": max_output_tokens,
+            "extra_body" : {"chat_template_kwargs": {
+                    "enable_thinking": False
+                }
+            }
         }
 
         format_candidates: list[dict[str, Any] | None] = []
@@ -137,5 +147,9 @@ class LocalJSONClient:
         self.last_usage = token_usage_from_openai_response(
             response, model=self.model
         )
-        data = parse_json_object(content)
-        return coerce_to_response_format(data, response_format)
+        parsed = json_response_from_text(content, response_format)
+        self.last_raw_text = parsed.raw_text
+        self.last_parse_ok = parsed.parse_ok
+        self.last_parse_error = parsed.parse_error
+        self.last_schema_ok = parsed.schema_ok
+        return parsed.data

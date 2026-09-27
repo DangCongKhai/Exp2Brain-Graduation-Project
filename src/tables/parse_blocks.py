@@ -15,13 +15,17 @@ from src.schemas import (
     TableSectionRole,
     TableStructureHint,
 )
-from src.tables.chrome import BannerKind, classify_banner_label, resolve_leaf_label
+from src.tables.chrome import (
+    BannerKind,
+    classify_banner_label,
+    resolve_comparison_cell_label,
+    resolve_leaf_label,
+)
 from src.tables.classify import (
+    _looks_numeric_or_ns,
+    analyze_table_layout,
     cell_text,
-    classify_table,
     expand_tbody_grid,
-    get_headers,
-    infer_n_cols,
     is_note_banner_row,
     is_section_row,
     looks_like_abbreviation_section,
@@ -32,16 +36,33 @@ from src.tables.coords import (
     detect_coordinate_space,
     extract_all_xyz_from_cells,
     extract_xyz_from_cells,
-    find_xyz_column_groups,
-    score_xyz_groups,
+    normalize_text,
     slugify,
     split_header_leaf_label,
     split_xyz_triplet,
     to_float,
     xyz_group_stem,
 )
+from src.tables.llm_coord_space import normalize_coordinate_space
+from src.tables.validate import as_coord_set
 
 _TABLE_NOTES_MAX_CHARS = 800
+
+
+def _coordinate_space_from_table(
+    *,
+    hint: str | None,
+    caption: str | None,
+    table_notes: str,
+    table_label: str | None,
+    headers: list[str],
+) -> str:
+    hinted = normalize_coordinate_space(hint)
+    if hinted in {"MNI", "Talairach"}:
+        return hinted
+    return detect_coordinate_space(
+        caption, table_notes, table_label, " ".join(headers)
+    )
 
 
 def _block_id(mode: TableMode, outer: str | None, inner: str | None) -> str:
@@ -70,6 +91,87 @@ def _join_comparison_cells(cells: list[str], column_indices: list[int]) -> str:
             if text:
                 parts.append(text)
     return " ".join(parts)
+
+
+def _resolved_spanning_cell(
+    text: str,
+    *,
+    headers: list[str],
+    caption: str | None,
+) -> str | None:
+    """Return a leaf label for a leading cell, or None for stats/chrome/headers."""
+    normalized = normalize_text(text)
+    if not normalized or _looks_numeric_or_ns(normalized):
+        return None
+    header_names = {
+        normalize_text(header).lower()
+        for header in headers
+        if normalize_text(header)
+    }
+    if normalized.lower() in header_names:
+        return None
+    return resolve_comparison_cell_label(normalized, caption)
+
+
+def _rightmost_spanning_label(
+    cells: list[str],
+    *,
+    leading_end: int,
+    caption: str | None,
+    headers: list[str],
+    last_spanning_by_column: dict[int, str],
+) -> str | None:
+    """Carry forward leading labels; return the rightmost spanning text.
+
+    When the contrast column is empty, this is the representative label from
+    columns to the left (including prior rows).
+    """
+    for column_index in range(min(leading_end, len(cells))):
+        resolved = _resolved_spanning_cell(
+            cells[column_index], headers=headers, caption=caption
+        )
+        if resolved:
+            last_spanning_by_column[column_index] = resolved
+    for column_index in range(leading_end - 1, -1, -1):
+        label = last_spanning_by_column.get(column_index)
+        if label:
+            return label
+    return None
+
+
+def prefer_neuroquery_coords_for_single_map(
+    parsed: ParsedTable,
+    expected: set[tuple[float, float, float]],
+) -> ParsedTable:
+    """For ``single_map`` tables, replace peak coords with NeuroQuery when present.
+
+    Multi-contrast layouts keep parser coords. When NeuroQuery has no peaks for
+    this table, the parsed coordinates are left unchanged.
+    """
+    if parsed.mode != TableMode.SINGLE_MAP:
+        return parsed
+    coords = sorted(as_coord_set(expected))
+    if not coords:
+        return parsed
+    if parsed.blocks:
+        template = parsed.blocks[0]
+        block = template.model_copy(update={"coordinates": coords})
+    else:
+        block = LeafBlock(
+            block_id="default",
+            labels=BlockLabels(),
+            coordinates=coords,
+        )
+    return parsed.model_copy(
+        update={
+            "blocks": [block],
+            "structure_source": (
+                f"{parsed.structure_source}+neuroquery"
+                if parsed.structure_source
+                else "neuroquery"
+            ),
+        }
+    )
 
 
 def _guess_xyz_groups_from_body(
@@ -116,6 +218,7 @@ def parse_table_element(
     caption: str | None = None,
     table_notes: str = "",
     structure_hint: TableStructureHint | None = None,
+    coordinate_space_hint: str | None = None,
 ) -> ParsedTable:
     """Parse one HTML/XML table into leaf experiment blocks with coordinates.
 
@@ -126,17 +229,23 @@ def parse_table_element(
         caption (str | None): Optional caption text.
         table_notes (str): Optional ``table-wrap-foot`` legend/abbreviations.
         structure_hint (TableStructureHint | None): Optional LLM/heuristic overlay.
+        coordinate_space_hint (str | None): Pubget article-level space, if known.
 
     Returns:
         ParsedTable: Mode, blocks, coordinates, and a row-level debug trace.
     """
-    headers = get_headers(table_element)
-    mode, label_col, xyz_groups = classify_table(table_element, headers=headers)
+    layout = analyze_table_layout(table_element)
+    headers = layout.headers
+    mode, label_col, xyz_groups = (
+        layout.mode,
+        layout.label_col,
+        layout.xyz_groups,
+    )
     label_cols: list[int] = [label_col] if label_col is not None else []
-    n_cols = infer_n_cols(table_element, headers)
+    n_cols = layout.n_cols
     structure_source = "heuristic"
 
-
+    
     if structure_hint is not None:
         structure_source = structure_hint.source or "llm"
         if structure_hint.mode is not None:
@@ -158,14 +267,23 @@ def parse_table_element(
     }
 
     if not xyz_groups:
-        xyz_groups = (
-            score_xyz_groups(headers, find_xyz_column_groups(headers))
-            if headers
-            else []
-        )
-    if not xyz_groups:
         xyz_groups = _guess_xyz_groups_from_body(table_element, n_cols)
 
+    last_spanning_by_column: dict[int, str] = {}
+    if label_cols:
+        leading_end = max(label_cols) + 1
+    elif xyz_groups:
+        leading_end = min(group[0] for group in xyz_groups)
+    else:
+        leading_end = 0
+
+    coordinate_space=_coordinate_space_from_table(
+        hint=coordinate_space_hint,
+        caption=caption,
+        table_notes=table_notes,
+        table_label=table_label,
+        headers=headers,
+    )
     # No coordinate columns → skip peak extraction (empty blocks)
     if not xyz_groups:
         return ParsedTable(
@@ -176,19 +294,17 @@ def parse_table_element(
             mode=mode,
             comparison_cols=label_cols,
             xyz_groups=[],
-            coordinate_space=detect_coordinate_space(
-                caption, table_label, " ".join(headers)
-            ),
+            coordinate_space=coordinate_space,
             blocks=[],
             row_trace=[],
             structure_source=structure_source,
         )
 
-    coordinate_space = detect_coordinate_space(
-        caption, table_label, " ".join(headers)
+    group_labels = (
+        list(layout.xyz_group_labels)
+        if layout.xyz_group_labels and len(layout.xyz_group_labels) == len(xyz_groups)
+        else [xyz_group_stem(headers, group) for group in xyz_groups]
     )
-
-    group_labels = [xyz_group_stem(headers, group) for group in xyz_groups]
     blocks: list[LeafBlock] = []
     row_trace: list[dict[str, Any]] = []
     outer_label: str | None = None
@@ -197,6 +313,10 @@ def parse_table_element(
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
     nested_banner_mode = mode == TableMode.TWO_LEVEL and not label_cols
+    if mode == TableMode.LABEL_SPANS_ROW and label_cols and headers:
+        header_column = label_cols[0] # Headers might contain contrast label
+        if 0 <= header_column < len(headers):
+            inner_label = resolve_leaf_label(headers[header_column], caption)
 
     def flush() -> None:
         nonlocal current_coords, current_key
@@ -445,7 +565,17 @@ def parse_table_element(
             elif label_cols:
                 map_label = _join_comparison_cells(cells, label_cols) or None
             if map_label:
-                map_label = resolve_leaf_label(map_label, caption)
+                map_label = resolve_comparison_cell_label(map_label, caption)
+            if not comparison_label_by_row:
+                spanning_label = _rightmost_spanning_label(
+                    cells,
+                    leading_end=leading_end,
+                    caption=caption,
+                    headers=headers,
+                    last_spanning_by_column=last_spanning_by_column,
+                )
+                if map_label is None:
+                    map_label = spanning_label
             if map_label and map_label != inner_label:
                 flush()
                 inner_label = map_label
@@ -470,7 +600,7 @@ def parse_table_element(
                 if current_key is not None:
                     current_coords.append(peak)
         else:
-            peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=n_cols)
+            peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=len(cells))
             if peaks:
                 append_peaks(peaks)
 

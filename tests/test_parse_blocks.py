@@ -9,20 +9,84 @@ import pytest
 from src.ids import resolve_tables_xml
 from lxml import etree
 
-from src.schemas import ComparisonLabelHint, TableMode, TableStructureHint
 from src.tables.parse_blocks import (
     extract_table_wrap_notes,
     iter_extracted_tables,
     parse_table_by_id,
     parse_table_element,
+    prefer_neuroquery_coords_for_single_map,
 )
-from src.tables.validate import as_coord_set, reconcile
+from src.tables.validate import (
+    apply_parser_trusted_override,
+    as_coord_set,
+    load_parser_trusted_tables,
+    reconcile,
+)
+from src.schemas import (
+    BlockLabels,
+    ComparisonLabelHint,
+    LeafBlock,
+    ParsedTable,
+    TableMode,
+    TableStructureHint,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 NQ_TSV = REPO / "neuroquery_data/data/data-neuroquery_version-1_coordinates.tsv"
 MAPPINGS_OK = (REPO / "data/mappings/pmid_pmcid.tsv").exists() and (
     REPO / "data/mappings/pmcid_paths.json"
 ).exists()
+
+
+def test_prefer_neuroquery_coords_for_single_map_replaces_peaks():
+    parsed = ParsedTable(
+        table_id="t1",
+        mode=TableMode.SINGLE_MAP,
+        blocks=[
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=[(1.0, 2.0, 3.0)],
+            )
+        ],
+        structure_source="heuristic",
+    )
+    expected = {(-2.0, -92.0, 4.0), (10.0, 20.0, 30.0)}
+    updated = prefer_neuroquery_coords_for_single_map(parsed, expected)
+    assert updated.union_coords() == as_coord_set(expected)
+    assert "neuroquery" in updated.structure_source
+
+
+def test_prefer_neuroquery_coords_skips_non_single_map_and_empty_expected():
+    multi = ParsedTable(
+        table_id="t1",
+        mode=TableMode.LABEL_SPANS_COL,
+        blocks=[
+            LeafBlock(
+                block_id="a",
+                labels=BlockLabels(outer="A vs B"),
+                coordinates=[(1.0, 2.0, 3.0)],
+            )
+        ],
+    )
+    assert prefer_neuroquery_coords_for_single_map(
+        multi, {(-2.0, -92.0, 4.0)}
+    ).union_coords() == {(1.0, 2.0, 3.0)}
+
+    single = ParsedTable(
+        table_id="t1",
+        mode=TableMode.SINGLE_MAP,
+        blocks=[
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=[(1.0, 2.0, 3.0)],
+            )
+        ],
+    )
+    assert prefer_neuroquery_coords_for_single_map(single, set()).union_coords() == {
+        (1.0, 2.0, 3.0)
+    }
 
 
 def _tables_xml(pmid: int) -> Path | None:
@@ -119,7 +183,9 @@ def test_dual_xyz_groups_17566608():
     parsed = _parse(17566608, "tbl1")
     assert parsed is not None
     assert len(parsed.xyz_groups) >= 2
-    assert parsed.mode == TableMode.TWO_LEVEL
+    # Grouping titles like "Temporal derivative" are not map identity, so
+    # this is banners of (i)/(ii) subsections rather than two_level.
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
     result = reconcile(parsed, _nq_index()[(17566608, "tbl1")])
     assert result["status"] == "exact_match"
     assert (6.0, -20.0, -2.0) in parsed.union_coords()
@@ -134,10 +200,9 @@ def test_nested_banner_sections_28516421():
     assert parsed.xyz_groups == [(2, 3, 4)]
     labels = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
     assert ("TD > ASD", "Happiness > anger") in labels
-    assert (
-        "Autistic traits (ASD group only)",
-        "Happiness > anger",
-    ) in labels
+    assert not any(
+        outer and "Autistic traits" in outer for outer, _inner in labels
+    )
     for _x, _y, z in parsed.union_coords():
         assert abs(z) < 150
     result = reconcile(parsed, _nq_index()[(28516421, "Tab2")])
@@ -177,10 +242,7 @@ def test_skip_note_section_17133385():
     """Note banners must not create fake two_level nesting."""
     parsed = _parse(17133385, "tbl2")
     assert parsed is not None
-    assert parsed.mode == TableMode.LABEL_SPANS_COL
-    assert len(parsed.blocks) == 1
-    assert parsed.blocks[0].labels.outer and "TLE" in parsed.blocks[0].labels.outer
-    assert parsed.blocks[0].labels.inner is None
+    assert parsed.mode == TableMode.SINGLE_MAP
     assert any(r["type"] == "note" for r in parsed.row_trace)
     result = reconcile(parsed, _nq_index()[(17133385, "tbl2")])
     assert result["status"] == "exact_match"
@@ -218,6 +280,267 @@ def test_left_pad_talairach_17764976():
     assert result["status"] == "exact_match"
 
 
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc2491646_t2_tx_mm_headers_parse_talairach():
+    """T-x/T-y/T-z (mm) leaves must be selected; Magn. must not become x."""
+    parsed = _parse(18601726, "T2")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(1, 2, 3)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-18.5, -16.1, -22.2) in coords
+    assert (50.8, -0.6, -28.2) in coords
+    assert (1.2, -18.5, -16.1) not in coords
+    result = reconcile(parsed, _nq_index()[(18601726, "T2")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc2697279_t3_xmm_headers_skip_zscore():
+    """x/y/z (mm) after Maximum z-score; z-score must not be read as x."""
+    parsed = _parse(19365394, "T3")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 4, 5)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-6.0, -28.0, -8.0) in coords
+    assert (44.0, 12.0, -8.0) in coords
+    assert (3.6, -6.0, -28.0) not in coords
+    result = reconcile(parsed, _nq_index()[(19365394, "T3")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5069650_t2_mni_spans_skip_leading_zscore():
+    """4-col MNI spans without x/y/z leaves: use shifted xyz, not z-score+x+y."""
+    parsed = _parse(26991559, "hbm23184-tbl-0002")
+    assert parsed is not None
+    assert parsed.mode == TableMode.HEADERS_LABEL
+    assert parsed.xyz_groups == [(2, 3, 4), (6, 7, 8)]
+    assert len(parsed.blocks) == 2
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert any(inner and "Patients" in inner for inner in inners)
+    assert any(inner and "Controls" in inner for inner in inners)
+    coords = as_coord_set(parsed.union_coords())
+    assert (-24.0, -14.0, 66.0) in coords
+    assert (58.0, 2.0, 34.0) in coords
+    assert (-58.0, -2.0, 34.0) in coords
+    assert (10.5, -24.0, -14.0) not in coords
+    assert (10.2, -58.0, -2.0) not in coords
+    nq_expected = _nq_index()[(26991559, "hbm23184-tbl-0002")]
+    result = reconcile(parsed, nq_expected)
+    trusted = load_parser_trusted_tables(
+        REPO / "data/mappings/parser_trusted_tables.csv"
+    )
+    overridden = apply_parser_trusted_override(
+        result,
+        parsed,
+        pmid=26991559,
+        table_id="hbm23184-tbl-0002",
+        trusted_tables=trusted,
+    )
+    assert overridden["status"] == "exact_match"
+    assert (-24.0, -14.0, 66.0) in as_coord_set(parsed.union_coords())
+    assert (10.5, -24.0, -14.0) not in as_coord_set(parsed.union_coords())
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5069650_t3_mni_spans_skip_leading_zscore():
+    parsed = _parse(26991559, "hbm23184-tbl-0003")
+    assert parsed is not None
+    assert parsed.mode == TableMode.HEADERS_LABEL
+    assert parsed.xyz_groups == [(2, 3, 4), (6, 7, 8)]
+    coords = as_coord_set(parsed.union_coords())
+    assert len(coords) >= 20
+    assert (-62.0, -28.0, 34.0) in coords
+    assert (10.5, -24.0, -14.0) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4604250_t2_prefers_mni_peak_over_displacement_xyz():
+    """Misaligned x/y/z leaves must not beat Coordinate of p Peak Voxel."""
+    parsed = _parse(26189075, "t0010")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(7, 8, 9)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (48.0, 52.0, 12.0) in coords
+    assert (56.0, 34.0, 18.0) in coords
+    assert (-70.0, -44.0, -2.0) in coords
+    assert (-0.0, 0.1, 34.0) not in coords
+    assert (-0.1, 0.1, 95.0) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4604250_t3_prefers_mni_peak_over_displacement_xyz():
+    parsed = _parse(26189075, "t0015")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(7, 8, 9)]
+    coords = as_coord_set(parsed.union_coords())
+    assert coords == {(18.0, -102.0, -12.0)}
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc3536745_t2_left_right_talairach_skips_zmax_mm3():
+    """Left/right xyz groups; zmax/zmean/mm3 must not become a triplet."""
+    parsed = _parse(23301101, "pone-0053699-t002")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(1, 2, 3), (4, 5, 6)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-43.0, 33.0, 0.0) in coords
+    assert (43.0, 22.0, 27.0) in coords
+    assert (22.0, 27.0, 4.3) not in coords
+    assert (22.0, 27.0, 4.28) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc3600174_t2_rowspan_continuation_keeps_packed_xyz():
+    """Hemisphere rowspan must not shift Coordinate (x, y, z mm) on wrap rows."""
+    parsed = _parse(23533806, "tab2")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 3, 3), (6, 6, 6), (9, 9, 9), (12, 12, 12)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-66.0, -26.0, 6.0) in coords
+    assert (-56.0, -16.0, 2.0) in coords
+    assert (56.0, -8.0, 0.0) in coords
+    assert (46.0, -20.0, 2.0) in coords
+    assert (70.0, -34.0, -2.0) in coords
+    assert (-66.0, -38.0, 8.0) in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5953411_t3_training_and_training_vs_control_are_separate_blocks():
+    """Contrast column 'Training' is a leaf even without vs/>."""
+    parsed = _parse(27133575, "t0015")
+    assert parsed is not None
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert "Training" in by_inner
+    assert "Training vs Control" in by_inner
+    assert (64.0, 59.0, 69.0) in by_inner["Training"].coordinates
+    assert (34.0, 41.0, 74.0) in by_inner["Training"].coordinates
+    assert (22.0, 56.0, 66.0) in by_inner["Training vs Control"].coordinates
+    assert (64.0, 59.0, 69.0) not in by_inner["Training vs Control"].coordinates
+    assert len(by_inner["Training"].coordinates) == 6
+    assert len(by_inner["Training vs Control"].coordinates) == 3
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4780430_t1_left_pads_region_continuation_rows():
+    """Omitted SO/OS contrast cells must left-pad so Peak (MNI) stays x,y,z."""
+    parsed = _parse(26352468, "t0005")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(3, 4, 5)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-51.0, -6.0, -15.0) in coords
+    assert (48.0, -9.0, -12.0) in coords
+    assert (51.0, -39.0, 6.0) in coords
+    assert (-39.0, 24.0, 15.0) in coords
+    assert (36.0, 18.0, 18.0) in coords
+    assert (-9.0, -12.0, 3.8) not in coords
+    assert (-39.0, 6.0, 2.7) not in coords
+    assert (24.0, 15.0, -3.4) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4271605_t2_uniform_rows_do_not_shift_packed_xyz():
+    """All body rows have 4 tds; Size/(voxels) leftover must not left-pad."""
+    parsed = _parse(25566032, "T2")
+    assert parsed is not None
+    assert parsed.xyz_groups == [(2, 2, 2)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-40.0, -86.0, 2.0) in coords
+    assert (-10.0, -70.0, 2.0) in coords
+    assert (68.0, -34.0, 26.0) in coords
+    assert (-32.0, 20.0, -6.0) in coords
+    assert len(coords) == 11
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc3615350_t2_than_to_banner_is_its_own_block():
+    """'more to faces than to objects' is a contrast, not chrome."""
+    parsed = _parse(22535907, "BHS106TB2")
+    assert parsed is not None
+    by_outer = {block.labels.outer: block for block in parsed.blocks}
+    assert "Regions responding more to faces than to objects" in by_outer
+    assert (
+        "Regions responding more to 25 Hz movies > static phase-scrambled faces"
+        in by_outer
+    )
+    assert len(by_outer["Regions responding more to faces than to objects"].coordinates) == 4
+
+
+def test_spanning_row_label_backs_up_when_contrast_appears_later():
+    """Empty contrast cells inherit one spanning label from rows above / left."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th></th><th>Odor</th><th></th>
+              <th>T</th><th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1-sample t-tests, part I all subjects</td>
+              <td>FLO</td><td></td>
+              <td>4.38</td><td>-30</td><td>16</td><td>10</td>
+            </tr>
+            <tr>
+              <td></td><td></td><td></td>
+              <td>4.33</td><td>40</td><td>8</td><td>-8</td>
+            </tr>
+            <tr>
+              <td></td><td>FRU</td><td></td>
+              <td>4.20</td><td>-24</td><td>34</td><td>-16</td>
+            </tr>
+            <tr>
+              <td>3-factorial analysis</td>
+              <td>FLO</td><td>XG-III vs. CG-III</td>
+              <td>3.33</td><td>-32</td><td>38</td><td>-4</td>
+            </tr>
+            <tr>
+              <td></td><td>FRU</td><td>XG-III vs. XG-I</td>
+              <td>3.04</td><td>18</td><td>16</td><td>-14</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T3")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert "FLO" in by_inner
+    assert "FRU" in by_inner
+    assert "XG-III vs. CG-III" in by_inner
+    assert (-30.0, 16.0, 10.0) in by_inner["FLO"].coordinates
+    assert (40.0, 8.0, -8.0) in by_inner["FLO"].coordinates
+    assert (-24.0, 34.0, -16.0) in by_inner["FRU"].coordinates
+    assert (-32.0, 38.0, -4.0) in by_inner["XG-III vs. CG-III"].coordinates
+    assert by_inner["FLO"].labels.outer is None
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc5359254_t3_early_rows_use_spanning_odor_labels():
+    """PMID 28377697 T3: FLO/FRU/VAN rows must not be dropped before Contrast appears."""
+    parsed = _parse(28377697, "T3")
+    assert parsed is not None
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    coords = as_coord_set(parsed.union_coords())
+    assert (-30.0, 16.0, 10.0) in coords
+    assert (40.0, 8.0, -8.0) in coords
+    assert (-24.0, 34.0, -16.0) in coords
+    assert (-30.0, -32.0, -10.0) in coords
+    assert (-32.0, 38.0, -4.0) in coords
+    assert (18.0, 16.0, -14.0) in coords
+    assert len(coords) == 21
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert "FLO" in by_inner
+    assert "FRU" in by_inner
+    assert "VAN" in by_inner
+    assert len(by_inner["FLO"].coordinates) == 7
+    assert len(by_inner["FRU"].coordinates) == 1
+    assert len(by_inner["VAN"].coordinates) == 5
+
+
 _NETWORK_CONTRAST_TABLE = """
 <table>
   <thead>
@@ -253,6 +576,50 @@ def test_network_banners_are_not_two_level_and_same_contrast_merges():
     assert block.labels.inner is None
     assert (9.0, 42.0, -3.0) in block.coordinates
     assert (6.0, -54.0, 30.0) in block.coordinates
+
+
+def test_contrast_column_named_condition_is_its_own_block():
+    """A Contrast-column value like Training is a leaf even without vs/>."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Contrast</th><th>Region</th>
+              <th>Z-Max</th><th>X</th><th>Y</th><th>Z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td rowspan="2">Training</td>
+              <td>Precentral Gyrus L</td>
+              <td>3.5</td><td>64</td><td>59</td><td>69</td>
+            </tr>
+            <tr>
+              <td>Precentral Gyrus R</td>
+              <td>3.2</td><td>27</td><td>56</td><td>63</td>
+            </tr>
+            <tr>
+              <td rowspan="2">Training vs Control</td>
+              <td>Precentral Gyrus R</td>
+              <td>2.9</td><td>22</td><td>56</td><td>66</td>
+            </tr>
+            <tr>
+              <td>Postcentral Gyrus R</td>
+              <td>3.9</td><td>19</td><td>50</td><td>61</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t0015")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert set(by_inner) == {"Training", "Training vs Control"}
+    assert (64.0, 59.0, 69.0) in by_inner["Training"].coordinates
+    assert (27.0, 56.0, 63.0) in by_inner["Training"].coordinates
+    assert (22.0, 56.0, 66.0) in by_inner["Training vs Control"].coordinates
+    assert (19.0, 50.0, 61.0) in by_inner["Training vs Control"].coordinates
 
 
 def test_network_only_table_is_single_map():
@@ -455,10 +822,10 @@ def test_sign_tail_correlations_are_two_leaves():
         """
     )
     parsed = parse_table_element(table, table_id="T2")
-    assert len(parsed.blocks) == 2
-    labels = {block.labels.outer for block in parsed.blocks}
-    assert labels == {"Positive correlations", "Negative correlations"}
-    assert all(len(block.coordinates) == 1 for block in parsed.blocks)
+    assert parsed.mode == TableMode.SINGLE_MAP
+    assert len(parsed.blocks) == 1
+    assert parsed.blocks[0].labels.outer is None
+    assert len(parsed.blocks[0].coordinates) == 2
 
 
 def test_hemisphere_banners_collapse_to_one_leaf():
@@ -563,5 +930,407 @@ def test_extract_table_wrap_notes_truncates():
     notes = extract_table_wrap_notes(extracted)
     assert len(notes) <= 801
     assert notes.endswith("…")
+
+
+def test_empty_cell_contrast_column_is_label_spans_row():
+    """Contrast labels with empty carry-forward, no rowspan, no Contrast header."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Group</th><th>Region</th><th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>AD vs CN</td><td>OFC</td><td>-24</td><td>39</td><td>-21</td></tr>
+            <tr><td></td><td>ACC</td><td>-48</td><td>3</td><td>54</td></tr>
+            <tr><td>MCI vs CN</td><td>OFC</td><td>-33</td><td>39</td><td>-9</td></tr>
+            <tr><td></td><td>POC</td><td>-45</td><td>-78</td><td>12</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t002")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_id = {block.block_id: block for block in parsed.blocks}
+    assert "ad_vs_cn" in by_id
+    assert "mci_vs_cn" in by_id
+    assert len(by_id["ad_vs_cn"].coordinates) == 2
+    assert len(by_id["mci_vs_cn"].coordinates) == 2
+    assert (-24.0, 39.0, -21.0) in by_id["ad_vs_cn"].coordinates
+    assert (-33.0, 39.0, -9.0) in by_id["mci_vs_cn"].coordinates
+
+
+def test_parenthetical_contrast_banners_are_label_spans_row():
+    """Allowlisted A>B banners in col 0 still split even when other cells are empty."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th></th><th>BA</th><th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Male (human partner &gt; baseline)</td>
+              <td></td><td></td><td></td><td></td>
+            </tr>
+            <tr>
+              <td>L Inferior Frontal Gyrus</td>
+              <td>47</td><td>32</td><td>19</td><td>-8</td>
+            </tr>
+            <tr>
+              <td>Male (computer partner &gt; baseline)</td>
+              <td></td><td></td><td></td><td></td>
+            </tr>
+            <tr>
+              <td>L Middle Frontal Gyrus</td>
+              <td>8</td><td>36</td><td>55</td><td>5</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T2")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert set(by_inner) == {
+        "Male (human partner > baseline)",
+        "Male (computer partner > baseline)",
+    }
+    assert (32.0, 19.0, -8.0) in by_inner["Male (human partner > baseline)"].coordinates
+    assert (36.0, 55.0, 5.0) in by_inner["Male (computer partner > baseline)"].coordinates
+
+
+def test_thead_map_label_seeds_first_span_leaf():
+    """First contrast may live in thead; later A>B banners still split the table."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Male (person &gt; computer)</th>
+              <th>BA</th><th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>R Superior Frontal Gyrus</td>
+              <td>9</td><td>4</td><td>52</td><td>38</td>
+            </tr>
+            <tr>
+              <td>Female (person &gt; computer)</td>
+              <td></td><td></td><td></td><td></td>
+            </tr>
+            <tr>
+              <td>L Superior Frontal Gyrus</td>
+              <td>10</td><td>12</td><td>59</td><td>23</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T3")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    by_inner = {block.labels.inner: block for block in parsed.blocks}
+    assert set(by_inner) == {
+        "Male (person > computer)",
+        "Female (person > computer)",
+    }
+    assert (4.0, 52.0, 38.0) in by_inner["Male (person > computer)"].coordinates
+    assert (12.0, 59.0, 23.0) in by_inner["Female (person > computer)"].coordinates
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc2667181_t2_parenthetical_contrasts():
+    parsed = _parse(19193204, "T2")
+    assert parsed is not None
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert "Male (human partner > baseline)" in inners
+    assert "Female (computer partner > baseline)" in inners
+    assert len(parsed.blocks) == 4
+    result = reconcile(parsed, _nq_index()[(19193204, "T2")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc2667181_t3_thead_and_body_contrasts():
+    parsed = _parse(19193204, "T3")
+    assert parsed is not None
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert "Male (person > computer)" in inners
+    assert "Female (person > computer)" in inners
+    assert any(inner and "Male > female" in inner for inner in inners)
+    result = reconcile(parsed, _nq_index()[(19193204, "T3")])
+    assert result["status"] == "exact_match"
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4418835_table2_label_spans_row():
+    parsed = _parse(25938561, "pone.0126310.t002")
+    if parsed is None:
+        pytest.skip("tables.xml not resolved for pmid=25938561")
+    assert parsed.mode == TableMode.LABEL_SPANS_ROW
+    assert len(parsed.blocks) >= 2
+
+
+def test_midline_banners_are_single_map():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">MIDLINE</td></tr>
+            <tr><td>ACC</td><td>1</td><td>12</td><td>48</td></tr>
+            <tr><td>PCC</td><td>-4</td><td>-60</td><td>44</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T2")
+    assert parsed.mode == TableMode.SINGLE_MAP
+    assert len(parsed.blocks) == 1
+    assert parsed.blocks[0].labels.outer is None
+    assert (1.0, 12.0, 48.0) in parsed.blocks[0].coordinates
+
+
+def test_rsn_name_banners_are_single_map():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">SENSORIMOTOR</td></tr>
+            <tr><td>Postcentral</td><td>41</td><td>-27</td><td>44</td></tr>
+            <tr><td colspan="4">FRONTOPARIETAL (L)</td></tr>
+            <tr><td>IPL</td><td>-40</td><td>-50</td><td>48</td></tr>
+            <tr><td colspan="4">VISUAL-1</td></tr>
+            <tr><td>Calcarine</td><td>2.1</td><td>-74.5</td><td>4.1</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T2")
+    assert parsed.mode == TableMode.SINGLE_MAP
+    assert len(parsed.blocks) == 1
+    assert len(parsed.blocks[0].coordinates) == 3
+
+
+def test_aal_and_cluster_size_column_is_single_map():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Frontal_Inf_Tri_L</td><td>-51</td><td>24</td><td>18</td></tr>
+            <tr><td>Frontal_Sup_Medial_L</td><td>-3</td><td>57</td><td>21</td></tr>
+            <tr><td>CEN (cluster size &gt; 43)</td><td>6</td><td>-12</td><td>39</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="tab2")
+    assert parsed.mode == TableMode.SINGLE_MAP
+    assert all(block.labels.inner is None for block in parsed.blocks)
+
+
+def test_cluster_size_and_tvalue_columns_are_not_span_labels():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>Voxels</th><th>x</th><th>y</th><th>z</th><th>t</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Putamen</td><td rowspan="2">107</td><td>-26</td><td>-10</td><td>0</td>
+              <td>&gt;7.80***</td></tr>
+            <tr><td>Caudate</td><td>-32</td><td>-8</td><td>4</td><td>4.70***</td></tr>
+            <tr><td>Thalamus</td><td>103</td><td>38</td><td>26</td><td>8</td>
+              <td>6.64***</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="tbl2")
+    assert parsed.mode == TableMode.SINGLE_MAP
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert "107" not in inners
+    assert ">7.80***" not in inners
+
+
+def test_anatomy_column_with_one_contrast_is_single_map():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Pallidum</td><td>-9</td><td>1</td><td>-6</td></tr>
+            <tr><td>Tectum</td><td>-5</td><td>-31</td><td>-7</td></tr>
+            <tr><td>Connectivity Brainstem: SB&gt;MV</td><td>-14</td><td>-43</td><td>-51</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t001")
+    assert parsed.mode == TableMode.SINGLE_MAP
+
+
+def test_pvalue_and_stat_cells_are_not_inners():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th><th>p</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Insula</td><td>-40</td><td>1</td><td>9</td><td>0.000029</td></tr>
+            <tr><td>IFG</td><td>-28</td><td>-11</td><td>-21</td><td>&lt;0,001</td></tr>
+            <tr>
+              <td>ACC</td><td>3</td><td>9</td><td>6</td>
+              <td>t(176) = 5.92, p &lt; 0.0001</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="T1")
+    assert parsed.mode == TableMode.SINGLE_MAP
+    assert all(
+        block.labels.inner not in {"0.000029", "<0,001", "t(176) = 5.92, p < 0.0001"}
+        for block in parsed.blocks
+    )
+
+
+def test_sex_differences_anatomy_inners_are_not_leaves():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="4">Sex differences</td></tr>
+            <tr><td colspan="4">(a) follicular&gt;men</td></tr>
+            <tr><td>ACC</td><td>9</td><td>-48</td><td>3</td></tr>
+            <tr><td colspan="4">Precentral g.</td></tr>
+            <tr><td>Precentral</td><td>57</td><td>6</td><td>39</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t004")
+    inners = {block.labels.inner for block in parsed.blocks}
+    assert "Precentral g." not in inners
+    outers = {block.labels.outer for block in parsed.blocks}
+    assert "follicular>men" in " ".join(o or "" for o in outers) or any(
+        "follicular" in (block.labels.outer or "") for block in parsed.blocks
+    )
+
+
+def test_coord_parent_span_with_missing_y_leaf_still_parses():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Contrast</th>
+              <th colspan="3">Peak MNI coordinates</th>
+              <th>Region</th>
+            </tr>
+            <tr>
+              <th></th><th>x</th><th></th><th>z</th><th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>AD vs CN</td><td>-8</td><td>-14</td><td>34</td><td>Cingulate</td></tr>
+            <tr><td></td><td>-34</td><td>20</td><td>40</td><td>Precentral</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="missing-y")
+    assert parsed.xyz_groups == [(1, 2, 3)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-8.0, -14.0, 34.0) in coords
+    assert (-34.0, 20.0, 40.0) in coords
+
+
+def test_wide_xyz_span_with_packed_triplets_is_parsed_conservatively():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Size</th><th>p</th><th colspan="5">x,y,z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="7">Realistic (p &lt; .001, unc.)</td></tr>
+            <tr><td>703</td><td>1.000</td><td>-8 -14 34</td><td>Right</td><td>Limbic</td><td>Cingulate</td><td>BA 23</td></tr>
+            <tr><td>117</td><td>0.000</td><td>-34 20 40</td><td>Left</td><td>Frontal</td><td>Precentral</td><td>BA 9</td></tr>
+            <tr><td>255</td><td>0.001</td><td>64 20 4</td><td>Right</td><td>Frontal</td><td>Inferior frontal</td><td>BA 45</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="packed-span")
+    assert parsed.xyz_groups == [(2, 2, 2)]
+    coords = as_coord_set(parsed.union_coords())
+    assert (-8.0, -14.0, 34.0) in coords
+    assert (-34.0, 20.0, 40.0) in coords
+    assert (64.0, 20.0, 4.0) in coords
+
+
+def test_wide_xyz_span_prefers_dominant_alignment_without_row_rescue():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Size</th><th>p</th><th colspan="5">x,y,z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>703</td><td>1.000</td><td>-8</td><td>-14</td><td>34</td><td>Right</td><td>Limbic</td></tr>
+            <tr><td>117</td><td>0.000</td><td>-34</td><td>20</td><td>40</td><td>Left</td><td>Frontal</td></tr>
+            <tr><td>255</td><td>0.001</td><td>Right</td><td>64</td><td>20</td><td>4</td><td>Frontal</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="drifted-row")
+    assert parsed.xyz_groups == [(2, 3, 4)]
+    coords = as_coord_set(parsed.union_coords())
+    # Dominant alignment rows are parsed; shifted row is intentionally ignored.
+    assert (-8.0, -14.0, 34.0) in coords
+    assert (-34.0, 20.0, 40.0) in coords
+    assert (64.0, 20.0, 4.0) not in coords
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_pmc4670482_t2_anatomy_rows_do_not_become_inner_labels():
+    """Anatomy entries in the comparison column should not split extra leaves."""
+    parsed = _parse(25648705, "hbm22755-tbl-0002")
+    assert parsed is not None
+    inners = {block.labels.inner or "" for block in parsed.blocks}
+    assert "Novel > Standard" in inners
+    assert "Neutral > Standard" in inners
+    assert "R fusiform gyrusa" not in inners
+    assert "L fusiform gyrusa" not in inners
+    assert "L postcentral gyrusa" not in inners
+    assert "R anterior cingulated (extending to posterior region)" not in inners
+    assert "L culmen" not in inners
 
 

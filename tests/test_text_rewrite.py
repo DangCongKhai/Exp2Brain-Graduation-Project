@@ -11,22 +11,33 @@ from src.schemas import (
     PaperTextBundle,
     TableRewriteLLMResponse,
     TextStructured,
+    construct_abbreviations,
     join_rewrite_text,
 )
 from src.pipeline import _salvage_region_leakage, build_parser
 from src.text.llm_rewrite import (
     HeuristicRewriter,
     LLMRewriter,
+    REWRITE_MAX_RETRIES,
+    TEXT_ORIGIN_HEURISTIC_EMPTY,
+    TEXT_ORIGIN_LLM,
     _PAPER_INSTRUCTIONS,
+    _REWRITE_SYSTEM,
     _TABLE_INSTRUCTIONS,
+    _TABLE_TEXT_RETRY_REMINDER,
+    _TASK_RETRY_REMINDER,
     cached_rewrite_paper,
     clean_contrast_caption,
     flatten_text,
     get_rewriter,
+    has_caption_chrome,
+    has_region_leakage,
+    load_anatomy_lexicon,
     quality_ok,
     reject_title_as_task,
     rewrite_cache_fingerprint,
     rewrite_cached_papers,
+    rewrite_temperature,
     task_copies_title,
 )
 
@@ -362,7 +373,7 @@ def test_llm_payload_includes_article_title():
     assert "task" not in captured["table_format"].model_fields
 
 
-def test_llm_keeps_model_effect_type_when_label_looks_like_contrast():
+def test_llm_uses_call2_text_not_labels():
     class _TypedClient:
         def generate_json(self, *, user_prompt, **kwargs):
             payload = json.loads(user_prompt)
@@ -508,10 +519,10 @@ def test_llm_task_equal_to_title_is_cleared():
     )
     assert by_key["T1::default"].task == ""
     assert rewriter.n_task_title_rejected == 1
-    assert rewriter.n_task_retries == 1
-    assert meter.job("rewrite_paper")["n_calls"] == 2
-    assert meter.job("rewrite_paper")["prompt_tokens"] == 8
-    assert meter.job("rewrite_table")["n_calls"] == 1
+    assert rewriter.n_task_retries == REWRITE_MAX_RETRIES
+    assert meter.job("rewrite_paper")["n_calls"] == 1 + REWRITE_MAX_RETRIES
+    assert meter.job("rewrite_paper")["prompt_tokens"] == 4 * (1 + REWRITE_MAX_RETRIES)
+    assert meter.job("rewrite_table")["n_calls"] == 1 + REWRITE_MAX_RETRIES
 
 
 def test_llm_retries_when_task_is_empty_then_fills_it():
@@ -621,6 +632,89 @@ def test_llm_retries_when_task_copies_title_then_fills_paradigm():
     assert by_key["T1::default"].task == "auditory looming"
     assert rewriter.n_task_retries == 1
     assert rewriter.n_task_title_rejected == 0
+
+
+def test_llm_retries_paper_context_up_to_three_times_when_task_stays_empty():
+    class _AlwaysEmptyTaskClient:
+        def __init__(self) -> None:
+            self.paper_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "text": "Auditory looming with the contrast between looming and receding.",
+                        }
+                    ]
+                }
+            self.paper_calls += 1
+            return {"experiments": [{"task": "", "stimuli": ""}]}
+
+    client = _AlwaysEmptyTaskClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    assert rewriter.n_task_retries == REWRITE_MAX_RETRIES
+    assert client.paper_calls == 1 + REWRITE_MAX_RETRIES
+
+
+def test_llm_retries_table_text_up_to_three_times_when_sentence_stays_empty():
+    class _EmptyTableTextClient:
+        def __init__(self) -> None:
+            self.table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {"task": "auditory looming", "stimuli": "looming sounds"}
+                    ]
+                }
+            self.table_calls += 1
+            return {"blocks": [{"block_id": "default", "text": ""}]}
+
+    client = _EmptyTableTextClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                    caption="looming > receding",
+                )
+            ],
+        )
+    )
+    assert rewriter.n_table_name_retries == REWRITE_MAX_RETRIES
+    assert rewriter.n_table_rewrites == 1 + REWRITE_MAX_RETRIES
+    assert client.table_calls == 1 + REWRITE_MAX_RETRIES
 
 
 def test_llm_two_experiments_table_picks_experiment_two():
@@ -775,8 +869,8 @@ def test_llm_two_experiments_missing_name_leaves_task_empty():
             ],
         )
     )
-    assert client.table_calls == 2
-    assert rewriter.n_table_name_retries == 1
+    assert client.table_calls == 1 + REWRITE_MAX_RETRIES
+    assert rewriter.n_table_name_retries == REWRITE_MAX_RETRIES
     assert by_key["T3::default"].task == ""
     assert by_key["T3::default"].experimental_effect == "2-back > 0-back"
 
@@ -1005,6 +1099,17 @@ def test_quality_ok_accepts_short_paradigm_name():
     assert reason == "ok"
 
 
+def test_quality_ok_flags_caption_chrome():
+    structured = TextStructured(
+        text="The table displays looming versus receding sounds.",
+        task="auditory looming",
+    )
+    assert has_caption_chrome(structured.text)
+    ok, reason = quality_ok(structured, set(), require_task=True)
+    assert ok is False
+    assert reason == "caption_chrome"
+
+
 def test_quality_ok_rejects_empty_flatten():
     ok, reason = quality_ok(TextStructured(), set(), require_task=False)
     assert ok is False
@@ -1181,19 +1286,51 @@ def test_force_rewrite_flag_on_parser():
     assert default.force_rewrite is False
 
 
-def test_paper_instructions_short_subjects_and_keep_acronyms():
+def test_paper_instructions_extract_abbreviations_from_given_context():
     lowered = _PAPER_INSTRUCTIONS.lower()
-    assert "short clause" in lowered
+    assert "# role & task" in lowered
+    assert "# output format" in lowered
+    assert "title" in lowered
+    assert "abstract" in lowered
+    assert "methods only" not in lowered
+    assert "fmri" in lowered
+    assert "mri" in lowered
+    assert "mni" in lowered
     assert "inclusion criteria" in lowered
     assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
 
 
-def test_table_instructions_clean_effect_and_keep_acronyms():
+def test_table_instructions_limit_length_and_expand_abbreviations():
     lowered = _TABLE_INSTRUCTIONS.lower()
+    assert "# role & task" in lowered
+    assert "# output format" in lowered
+    assert "# critical constraints" in lowered
+    assert "# content integration rules" in lowered
+    assert "# guardrails" in lowered
+    assert "# examples" in lowered
+    assert "40 word" in lowered or "40 words" in lowered
+    assert "50 word" in lowered or "50 words" in lowered
+    assert "expand" in lowered
+    assert "fluent" in lowered
     assert "map identity" in lowered
-    assert "slow-5" in lowered or "frequency-band" in lowered
     assert "keep the acronym" in lowered or "keep the abbreviation" in lowered
     assert "table_notes" in lowered or "table notes" in lowered
+
+
+def test_construct_abbreviations_drops_generic_imaging_terms():
+    kept = construct_abbreviations(
+        {
+            "AD": "Alzheimer's disease",
+            "fMRI": "functional magnetic resonance imaging",
+            "MRI": "magnetic resonance imaging",
+            "MNI": "Montreal Neurological Institute",
+            "CN": "cognitively normal",
+        }
+    )
+    assert kept == {
+        "AD": "Alzheimer's disease",
+        "CN": "cognitively normal",
+    }
 
 
 def test_long_subjects_are_kept_without_retry():
@@ -1253,7 +1390,8 @@ def test_long_subjects_are_kept_without_retry():
     )
     by_key = rewriter.rewrite_paper(paper)
     assert client.n_paper_calls == 1
-    assert "right-handed" in by_key["T1::default"].subjects
+    assert "right-handed" not in by_key["T1::default"].text
+    assert "subjects" not in by_key["T1::default"].model_dump()
 
 
 def test_cached_rewrite_paper_stores_call1_and_call2(tmp_path):
@@ -1269,6 +1407,7 @@ def test_cached_rewrite_paper_stores_call1_and_call2(tmp_path):
     )
     payload = json.loads((tmp_path / "1.json").read_text(encoding="utf-8"))
     assert payload["call1"]["experiments"][0]["task"]
+    assert "subjects" not in payload["call1"]
     assert "T2" in payload["call2"]
     assert payload["call2"]["T2"]["blocks"]
     assert payload["call2"]["T3"]["blocks"]
@@ -1296,9 +1435,7 @@ def test_table_payload_includes_table_notes():
                     "blocks": [
                         {
                             "block_id": "default",
-                            "experimental_effect": "CPI < HC",
-                            "effect_type": "contrast",
-                            "group_comparison": "",
+                            "text": "Resting-state fMRI with the contrast between CPI < HC.",
                         }
                     ],
                 }
@@ -1428,4 +1565,546 @@ def test_rewrite_cached_papers_caps_inflight_workers(tmp_path):
     assert len(results) == 3
     assert max_inflight == 2
     assert {item.pmid for item in results} == {10, 11, 12}
+
+
+def test_rewrite_temperature_schedule():
+    assert rewrite_temperature(0) == 0.1
+    assert rewrite_temperature(1) == 0.2
+    assert rewrite_temperature(2) == 0.3
+    assert rewrite_temperature(3) == 0.3
+    assert rewrite_temperature(9) == 0.3
+
+
+def test_hemisphere_is_region_leakage():
+    lexicon = load_anatomy_lexicon(None)
+    assert has_region_leakage(
+        "Route Learning versus SOP showing activation in the right hemisphere.",
+        lexicon,
+    )
+    assert has_region_leakage(
+        "contrast showing activation in the left hemispheres.",
+        lexicon,
+    )
+    assert not has_region_leakage(
+        "JRD pointing task with the contrast between JRD and SOP.",
+        lexicon,
+    )
+
+
+def test_llm_retries_paper_context_sends_previous_response_and_temps():
+    class _EmptyThenTaskClient:
+        def __init__(self) -> None:
+            self.temps: list[float] = []
+            self.payloads: list[dict] = []
+
+        def generate_json(self, *, user_prompt, temperature=0.0, **kwargs):
+            payload = json.loads(user_prompt)
+            self.temps.append(temperature)
+            self.payloads.append(payload)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "text": "Auditory looming with the contrast between looming and receding.",
+                        }
+                    ]
+                }
+            if len([item for item in self.payloads if "paper_context" not in item]) == 1:
+                return {"experiments": []}
+            return {
+                "experiments": [
+                    {"task": "auditory looming", "stimuli": "looming sounds"}
+                ]
+            }
+
+    client = _EmptyThenTaskClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    paper_payloads = [
+        payload for payload in client.payloads if "paper_context" not in payload
+    ]
+    assert client.temps[0] == rewrite_temperature(0)
+    assert client.temps[1] == rewrite_temperature(1)
+    assert paper_payloads[1]["previous_response"] == {"experiments": []}
+    assert paper_payloads[1]["attempt"] == 1
+    assert rewriter.n_task_retries == 1
+    assert rewriter.last_call1["experiments"][0]["task"] == "auditory looming"
+
+
+def test_llm_retries_parse_failure_sends_raw_text_in_previous_response():
+    class _ParseFailThenTaskClient:
+        last_raw_text = ""
+        last_parse_ok = True
+        last_parse_error = ""
+        last_schema_ok = True
+
+        def __init__(self) -> None:
+            self.payloads: list[dict] = []
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            self.payloads.append(payload)
+            if "paper_context" in payload:
+                self.last_raw_text = '{"blocks":[{"block_id":"default","text":"ok"}]}'
+                self.last_parse_ok = True
+                self.last_parse_error = ""
+                self.last_schema_ok = True
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "text": "Auditory looming with the contrast between looming and receding.",
+                        }
+                    ]
+                }
+            paper_calls = len(
+                [item for item in self.payloads if "paper_context" not in item]
+            )
+            if paper_calls == 1:
+                self.last_raw_text = "Sure, here is {broken"
+                self.last_parse_ok = False
+                self.last_parse_error = "json_decode"
+                self.last_schema_ok = True
+                return {}
+            self.last_raw_text = '{"experiments":[{"task":"auditory looming"}]}'
+            self.last_parse_ok = True
+            self.last_parse_error = ""
+            self.last_schema_ok = True
+            return {
+                "experiments": [
+                    {"task": "auditory looming", "stimuli": "looming sounds"}
+                ]
+            }
+
+    client = _ParseFailThenTaskClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    paper_payloads = [
+        payload for payload in client.payloads if "paper_context" not in payload
+    ]
+    previous = paper_payloads[1]["previous_response"]
+    assert previous["parse_ok"] is False
+    assert previous["parse_error"] == "json_decode"
+    assert previous["raw_text"] == "Sure, here is {broken"
+    assert rewriter.n_task_retries == 1
+    assert rewriter.last_call1["experiments"][0]["task"] == "auditory looming"
+
+
+def test_llm_retries_malformed_paper_context_then_fills_task():
+    class _MalformedThenTaskClient:
+        def __init__(self) -> None:
+            self.payloads: list[dict] = []
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            self.payloads.append(payload)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "text": "Auditory looming with the contrast between looming and receding.",
+                        }
+                    ]
+                }
+            paper_calls = len(
+                [item for item in self.payloads if "paper_context" not in item]
+            )
+            if paper_calls == 1:
+                return {"experiments": "not-a-list"}
+            return {
+                "experiments": [
+                    {"task": "auditory looming", "stimuli": "looming sounds"}
+                ]
+            }
+
+    client = _MalformedThenTaskClient()
+    rewriter = LLMRewriter(client=client)
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    paper_payloads = [
+        payload for payload in client.payloads if "paper_context" not in payload
+    ]
+    assert rewriter.n_task_retries == 1
+    assert paper_payloads[1]["previous_response"] == {"experiments": "not-a-list"}
+    assert rewriter.last_call1["experiments"][0]["task"] == "auditory looming"
+
+
+def test_llm_empty_paper_context_after_three_retries_stays_empty():
+    class _AlwaysEmptyClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "default",
+                            "text": "Auditory looming with the contrast between looming and receding.",
+                        }
+                    ]
+                }
+            return {}
+
+    rewriter = LLMRewriter(client=_AlwaysEmptyClient())
+    rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    assert rewriter.n_task_retries == REWRITE_MAX_RETRIES
+    assert rewriter.last_call1["experiments"] == []
+
+
+def test_llm_keeps_table_text_when_it_names_a_region():
+    class _InsulaContrastClient:
+        def __init__(self) -> None:
+            self.table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {
+                            "task": "resting-state functional connectivity",
+                            "stimuli": "",
+                        }
+                    ]
+                }
+            self.table_calls += 1
+            return {
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "text": (
+                            "Resting-state functional connectivity with the "
+                            "contrast between outer and inner insula subregions."
+                        ),
+                    }
+                ]
+            }
+
+    client = _InsulaContrastClient()
+    rewriter = LLMRewriter(client=client)
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=28701932,
+            pmcid=1,
+            title="Insula subregion connectivity",
+            methods_excerpt="Resting-state functional connectivity of insula seeds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=28701932,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="outer vs inner"),
+                    caption="The name and coordinates of insula subregions.",
+                )
+            ],
+        )
+    )
+    assert rewriter.n_table_name_retries == 0
+    assert client.table_calls == 1
+    assert "insula" in by_key["T1::default"].text.lower()
+    assert "coordinates" not in by_key["T1::default"].text.lower()
+
+
+def test_llm_does_not_replace_region_named_table_text_with_heuristic():
+    class _CortexStimuliClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {
+                            "task": "TMS motor mapping",
+                            "stimuli": (
+                                "transcranial magnetic stimulation of spared "
+                                "regions of the left motor cortex"
+                            ),
+                        }
+                    ]
+                }
+            return {
+                "blocks": [
+                    {
+                        "block_id": "nq_table_fallback",
+                        "text": (
+                            "TMS motor mapping with transcranial magnetic "
+                            "stimulation of spared regions of the left motor cortex."
+                        ),
+                    }
+                ]
+            }
+
+    rewriter = LLMRewriter(client=_CortexStimuliClient())
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=22682434,
+            pmcid=1,
+            title="Cortical stimulation after stroke",
+            methods_excerpt="TMS of spared motor cortex.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=22682434,
+                    pmcid=1,
+                    table_id="T3",
+                    block_id="nq_table_fallback",
+                    block_labels=BlockLabels(),
+                    caption=(
+                        "MNI coordinates and T value for the peak location "
+                        "in a particular anatomical cluster."
+                    ),
+                )
+            ],
+        )
+    )
+    assert rewriter.n_table_name_retries == 0
+    assert "motor cortex" in by_key["T3::nq_table_fallback"].text
+    assert "cluster" not in by_key["T3::nq_table_fallback"].text.lower()
+    assert rewriter.last_text_origins["T3::nq_table_fallback"] == TEXT_ORIGIN_LLM
+
+
+def test_llm_keeps_caption_chrome_sentence_and_marks_llm_origin():
+    class _ChromeClient:
+        def __init__(self) -> None:
+            self.table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {"task": "auditory looming", "stimuli": "looming sounds"}
+                    ]
+                }
+            self.table_calls += 1
+            return {
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "text": (
+                            "The table displays looming versus receding sounds."
+                        ),
+                    }
+                ]
+            }
+
+    client = _ChromeClient()
+    rewriter = LLMRewriter(client=client)
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                    caption="The table displays looming versus receding.",
+                )
+            ],
+        )
+    )
+    assert rewriter.n_table_name_retries == 0
+    assert client.table_calls == 1
+    assert by_key["T1::default"].text.startswith("The table displays")
+    assert rewriter.last_text_origins["T1::default"] == TEXT_ORIGIN_LLM
+    ok, reason = quality_ok(by_key["T1::default"], set(), require_task=True)
+    assert ok is False
+    assert reason == "caption_chrome"
+
+
+def test_llm_marks_heuristic_empty_when_call2_has_no_sentence():
+    class _EmptyTableClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {"task": "auditory looming", "stimuli": "looming sounds"}
+                    ]
+                }
+            return {"blocks": [{"block_id": "default", "text": ""}]}
+
+    rewriter = LLMRewriter(client=_EmptyTableClient())
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=1,
+            pmcid=1,
+            title=_TN_TITLE,
+            methods_excerpt="Patient TN heard looming sounds.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=1,
+                    pmcid=1,
+                    table_id="T1",
+                    block_id="default",
+                    block_labels=BlockLabels(outer="looming > receding"),
+                )
+            ],
+        )
+    )
+    assert rewriter.n_table_name_retries == REWRITE_MAX_RETRIES
+    assert "looming" in by_key["T1::default"].text.lower()
+    assert (
+        rewriter.last_text_origins["T1::default"] == TEXT_ORIGIN_HEURISTIC_EMPTY
+    )
+
+
+def test_cached_rewrite_paper_stores_text_origins(tmp_path):
+    class _OriginClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {"task": "auditory looming", "stimuli": ""}
+                    ]
+                }
+            return {
+                "blocks": [
+                    {
+                        "block_id": "default",
+                        "text": (
+                            "Auditory looming with the contrast between "
+                            "looming and receding."
+                        ),
+                    }
+                ]
+            }
+
+    rewriter = LLMRewriter(client=_OriginClient())
+    paper = PaperTextBundle(
+        pmid=9,
+        pmcid=9,
+        title=_TN_TITLE,
+        methods_excerpt="Patient TN heard looming sounds.",
+        blocks=[
+            BlockTextBundle(
+                pmid=9,
+                pmcid=9,
+                table_id="T1",
+                block_id="default",
+                block_labels=BlockLabels(outer="looming > receding"),
+            )
+        ],
+    )
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        rewriter, paper, cache_dir=tmp_path, fingerprint=fingerprint
+    )
+    payload = json.loads((tmp_path / "9.json").read_text(encoding="utf-8"))
+    assert "text" in payload["blocks"]["T1::default"]
+    assert "rewrite_origin" not in payload["blocks"]["T1::default"]
+    assert payload["text_origins"]["T1::default"] == TEXT_ORIGIN_LLM
+    rewriter.last_text_origins = {}
+    _, cache_hit = cached_rewrite_paper(
+        rewriter, paper, cache_dir=tmp_path, fingerprint=fingerprint
+    )
+    assert cache_hit is True
+    assert rewriter.last_text_origins["T1::default"] == TEXT_ORIGIN_LLM
+
+
+def test_rewrite_cache_fingerprint_excludes_retry_reminders():
+    # Changing reminders must not bust cache.
+    fingerprint_payload = "\n".join(
+        [
+            _REWRITE_SYSTEM,
+            _PAPER_INSTRUCTIONS,
+            _TABLE_INSTRUCTIONS,
+            "locally",
+            "",
+        ]
+    )
+    assert _TASK_RETRY_REMINDER not in fingerprint_payload
+    assert _TABLE_TEXT_RETRY_REMINDER not in fingerprint_payload
+    from src.ai.local import DEFAULT_MODEL
+
+    cache_path = (
+        __import__("pathlib").Path("data/processed/rewrite_cache/23028606.json")
+    )
+    if cache_path.exists():
+        stored = json.loads(cache_path.read_text(encoding="utf-8"))
+        matches_current = False
+        for rewriter_kind, model in (
+            ("locally", DEFAULT_MODEL),
+            ("locally", ""),
+            ("gemini", ""),
+        ):
+            computed = rewrite_cache_fingerprint(
+                rewriter_kind=rewriter_kind, model=model
+            )
+            if stored["fingerprint"] == computed:
+                matches_current = True
+                break
+        assert matches_current, (
+            "Stored rewrite cache fingerprint does not match current "
+            "hashed prompts; _PAPER_INSTRUCTIONS or _TABLE_INSTRUCTIONS changed."
+        )
 

@@ -11,10 +11,11 @@ import time
 from collections.abc import Callable
 from typing import Any, Protocol, Type, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
 DEFAULT_TEMPERATURE = 0.0
+DEFAULT_MAX_OUTPUT_TOKENS = 2048
 
 # Retry when providers throttle (429 / quota). Backoff stays within ~one minute.
 DEFAULT_MAX_RETRIES = 3
@@ -35,6 +36,7 @@ class JSONClient(Protocol):
         system_prompt: str,
         user_prompt: str,
         temperature: float = DEFAULT_TEMPERATURE,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Type[BaseModel] | None = None,
     ) -> dict[str, Any]: ...
 
@@ -118,15 +120,90 @@ def load_ai_env() -> None:
         pass
 
 
-def parse_json_object(text: str | None) -> dict[str, Any]:
-    raw = _FENCE.sub("", (text or "").strip()).strip()
-    if not raw:
-        return {}
+class JsonParseResult(BaseModel):
+    """Decoded model JSON plus whether parse and schema checks succeeded."""
+
+    data: dict[str, Any] = Field(default_factory=dict)
+    raw_text: str = ""
+    parse_ok: bool = False
+    parse_error: str = ""
+    schema_ok: bool = True
+
+
+def decode_json_object(text: str | None) -> JsonParseResult:
+    """Parse a JSON object and keep the raw text plus a failure reason.
+
+    Args:
+        text (str | None): Model output, possibly fenced or empty.
+
+    Returns:
+        JsonParseResult: ``data`` is ``{}`` when parse fails; ``raw_text`` is
+        always the original string so callers can retry with it.
+    """
+    raw_text = text or ""
+    stripped = _FENCE.sub("", raw_text.strip()).strip()
+    if not stripped:
+        return JsonParseResult(
+            data={},
+            raw_text=raw_text,
+            parse_ok=False,
+            parse_error="empty",
+        )
     try:
-        data = json.loads(raw)
+        loaded = json.loads(stripped)
     except json.JSONDecodeError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return JsonParseResult(
+            data={},
+            raw_text=raw_text,
+            parse_ok=False,
+            parse_error="json_decode",
+        )
+    if not isinstance(loaded, dict):
+        return JsonParseResult(
+            data={},
+            raw_text=raw_text,
+            parse_ok=False,
+            parse_error="not_object",
+        )
+    return JsonParseResult(
+        data=loaded,
+        raw_text=raw_text,
+        parse_ok=True,
+    )
+
+
+def parse_json_object(text: str | None) -> dict[str, Any]:
+    return decode_json_object(text).data
+
+
+def json_response_from_text(
+    text: str | None,
+    response_format: Type[BaseModel] | None = None,
+) -> JsonParseResult:
+    """Decode model JSON, then optionally validate against ``response_format``.
+
+    Parse failure stays distinct from a well-formed empty object. Schema
+    failure keeps the decoded dict and sets ``schema_ok`` False.
+
+    Args:
+        text (str | None): Raw model output.
+        response_format (Type[BaseModel] | None): Optional Pydantic schema.
+
+    Returns:
+        JsonParseResult: Decoded ``data`` plus parse/schema flags and raw text.
+    """
+    parsed = decode_json_object(text)
+    if not parsed.parse_ok or response_format is None:
+        return parsed
+    try:
+        parsed.data = response_format.model_validate(parsed.data).model_dump(
+            mode="json"
+        )
+        parsed.schema_ok = True
+    except ValidationError:
+        parsed.schema_ok = False
+        parsed.parse_error = "schema_validation"
+    return parsed
 
 
 def coerce_to_response_format(

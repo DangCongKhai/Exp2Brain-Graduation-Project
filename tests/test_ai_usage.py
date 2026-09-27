@@ -5,12 +5,16 @@ from types import SimpleNamespace
 from lxml import etree
 
 from src.ai.base import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     TokenUsage,
     UsageMeter,
+    json_response_from_text,
     token_usage_from_gemini_response,
     token_usage_from_openai_response,
 )
-from src.schemas import TableStructureLLMResponse
+from src.ai.gemini import GeminiJSONClient
+from src.ai.local import LocalJSONClient
+from src.schemas import PaperContextLLMResponse, TableStructureLLMResponse
 from src.tables.llm_structure import extract_table_structure
 
 
@@ -42,6 +46,172 @@ def test_openai_and_gemini_usage_extractors():
     assert gemini_usage.prompt_tokens == 8
     assert gemini_usage.completion_tokens == 3
     assert gemini_usage.total_tokens == 11
+
+
+def test_default_max_output_tokens_is_2048():
+    assert DEFAULT_MAX_OUTPUT_TOKENS == 2048
+
+
+def test_json_response_from_text_keeps_malformed_raw_text():
+    empty = json_response_from_text("")
+    assert empty.parse_ok is False
+    assert empty.schema_ok is True
+    assert empty.parse_error == "empty"
+    assert empty.data == {}
+    assert empty.raw_text == ""
+
+    malformed = json_response_from_text("Sure, here is {broken")
+    assert malformed.parse_ok is False
+    assert malformed.parse_error == "json_decode"
+    assert malformed.data == {}
+    assert malformed.raw_text == "Sure, here is {broken"
+
+    not_object = json_response_from_text("[1, 2]")
+    assert not_object.parse_ok is False
+    assert not_object.parse_error == "not_object"
+
+    well_formed_empty = json_response_from_text(
+        '{"experiments": [], "abbreviations": {}}',
+        PaperContextLLMResponse,
+    )
+    assert well_formed_empty.parse_ok is True
+    assert well_formed_empty.schema_ok is True
+    assert well_formed_empty.data["experiments"] == []
+    assert well_formed_empty.raw_text.startswith('{"experiments"')
+
+    schema_invalid = json_response_from_text(
+        '{"experiments": "not-a-list"}',
+        PaperContextLLMResponse,
+    )
+    assert schema_invalid.parse_ok is True
+    assert schema_invalid.schema_ok is False
+    assert schema_invalid.parse_error == "schema_validation"
+    assert schema_invalid.data["experiments"] == "not-a-list"
+
+
+def _fake_openai_response(content: str):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
+
+
+def test_local_generate_json_records_malformed_raw_text(monkeypatch):
+    captured = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return _fake_openai_response("Sure, here is {broken")
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    client = LocalJSONClient(api_key="x", base_url="http://localhost:1234/v1")
+    data = client.generate_json(
+        system_prompt="s",
+        user_prompt='{"q": 1}',
+        response_format=PaperContextLLMResponse,
+    )
+    assert data == {}
+    assert client.last_raw_text == "Sure, here is {broken"
+    assert client.last_parse_ok is False
+    assert client.last_parse_error == "json_decode"
+
+
+def test_local_generate_json_records_well_formed_empty_experiments(monkeypatch):
+    class FakeCompletions:
+        def create(self, **kwargs):
+            return _fake_openai_response('{"experiments": [], "abbreviations": {}}')
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    client = LocalJSONClient(api_key="x", base_url="http://localhost:1234/v1")
+    data = client.generate_json(
+        system_prompt="s",
+        user_prompt='{"q": 1}',
+        response_format=PaperContextLLMResponse,
+    )
+    assert data["experiments"] == []
+    assert client.last_raw_text == '{"experiments": [], "abbreviations": {}}'
+    assert client.last_parse_ok is True
+    assert client.last_schema_ok is True
+
+
+def test_gemini_generate_json_records_malformed_raw_text(monkeypatch):
+    import sys
+
+    fake_types = SimpleNamespace(GenerateContentConfig=lambda **kwargs: kwargs)
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            return SimpleNamespace(
+                text="truncated {",
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=1,
+                    candidates_token_count=1,
+                    total_token_count=2,
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.models = FakeModels()
+
+    monkeypatch.setitem(sys.modules, "google.genai", SimpleNamespace(types=fake_types))
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    client = object.__new__(GeminiJSONClient)
+    client.model = "gemini-test"
+    client._client = FakeClient()
+    client.last_usage = TokenUsage(model=client.model)
+    data = client.generate_json(
+        system_prompt="s",
+        user_prompt='{"q": 1}',
+        response_format=PaperContextLLMResponse,
+    )
+    assert data == {}
+    assert client.last_raw_text == "truncated {"
+    assert client.last_parse_ok is False
+    assert client.last_parse_error == "json_decode"
+
+
+def test_local_generate_json_sends_max_tokens(monkeypatch):
+    captured = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"ok": true}')
+                    )
+                ],
+                usage=SimpleNamespace(
+                    prompt_tokens=1, completion_tokens=1, total_tokens=2
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    client = LocalJSONClient(api_key="x", base_url="http://localhost:1234/v1")
+    client.generate_json(system_prompt="s", user_prompt='{"q": 1}')
+    assert captured["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
 
 
 def test_usage_meter_accumulates_jobs():
@@ -219,6 +389,7 @@ def test_step_export_merges_parse_and_text_metrics(tmp_path, monkeypatch):
             seed=0,
             test_ratio=0.10,
             val_ratio=0.15,
+            keyword_split=False,
         )
     )
     summary = json.loads(
@@ -231,6 +402,7 @@ def test_step_export_merges_parse_and_text_metrics(tmp_path, monkeypatch):
     assert summary["splits"]["test"] == 1
     assert summary["splits"]["val"] == 1
     assert summary["splits"]["train"] == 1
+    assert summary["keyword_split"] is False
     exported = json.loads(
         (processed / "experiment_blocks.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )

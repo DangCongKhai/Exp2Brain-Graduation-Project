@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, ConfigDict
 
 
 class TableMode(str, Enum):
@@ -152,12 +152,9 @@ def join_rewrite_text(value: Any) -> str:
 
 
 class TextStructured(BaseModel):
+    text: str = ""
     task: str = ""
-    subjects: str = ""
     stimuli: str = ""
-    experimental_effect: str = ""
-    effect_type: EffectType = EffectType.OTHER
-    group_comparison: str = ""
 
 
 class PaperExperimentLLM(BaseModel):
@@ -170,62 +167,65 @@ class PaperExperimentLLM(BaseModel):
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return join_rewrite_text(value)
+    
+    
+_GENERIC_IMAGING_ABBREVIATIONS = {"fmri", "mri", "mni"}
+
+
+def construct_abbreviations(raw: dict) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, expansion in raw.items():
+        abbreviation = str(key).strip()
+        text = join_rewrite_text(expansion)
+        if not abbreviation or not text:
+            continue
+        if abbreviation.lower() in _GENERIC_IMAGING_ABBREVIATIONS:
+            continue
+        out[abbreviation] = text
+    return out
 
 
 class PaperContextLLMResponse(BaseModel):
     """JSON shape from the paper-level rewrite LLM (no blocks)."""
-
-    subjects: str = ""
+    model_config = ConfigDict(extra="ignore") 
     experiments: list[PaperExperimentLLM] = Field(default_factory=list)
+    abbreviations: dict[str, str] = Field(default_factory=dict)
 
-    @field_validator("subjects", mode="before")
+    @field_validator("abbreviations", mode="before")
     @classmethod
-    def _coerce_text(cls, value: Any) -> str:
-        return join_rewrite_text(value)
+    def _coerce_abbreviations(cls, value: Any) -> dict[str, str]:
+        return construct_abbreviations(value)
+
+
+class CoordinateSpaceLLMResponse(BaseModel):
+    """JSON shape for coordinate-space extraction from caption and notes."""
+
+    coordinate_space: str = "unknown"
+
+    @field_validator("coordinate_space", mode="before")
+    @classmethod
+    def _coerce_space(cls, value: Any) -> str:
+        return join_rewrite_text(value) or "unknown"
 
 
 class TableRewriteBlockLLMResponse(BaseModel):
-    """Per-leaf fields in the table-level rewrite JSON (Call 2)."""
+    """One block sentence from Call 2."""
 
     block_id: str = ""
-    experimental_effect: str = ""
-    effect_type: EffectType = EffectType.OTHER
-    group_comparison: str = ""
-    experiment_id: str = ""
+    text: str = ""
 
-    @field_validator(
-        "experimental_effect",
-        "group_comparison",
-        "block_id",
-        "experiment_id",
-        mode="before",
-    )
+    @field_validator("block_id", "text", mode="before")
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return join_rewrite_text(value)
-
-    @field_validator("effect_type", mode="before")
-    @classmethod
-    def _coerce_effect_type(cls, value: Any) -> EffectType:
-        if isinstance(value, EffectType):
-            return value
-        raw = str(value or "").strip().lower()
-        try:
-            return EffectType(raw) if raw else EffectType.OTHER
-        except ValueError:
-            return EffectType.OTHER
 
 
 class TableRewriteLLMResponse(BaseModel):
-    """JSON shape from one table-level rewrite LLM call (no task)."""
+    """JSON shape from one table-level rewrite LLM call."""
 
-    experiment_id: str = ""
     blocks: list[TableRewriteBlockLLMResponse] = Field(default_factory=list)
-
-    @field_validator("experiment_id", mode="before")
-    @classmethod
-    def _coerce_text(cls, value: Any) -> str:
-        return join_rewrite_text(value)
 
 
 class ExperimentBlockRecord(BaseModel):

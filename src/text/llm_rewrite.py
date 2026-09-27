@@ -8,20 +8,19 @@ import logging
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
     BlockTextBundle,
-    EffectType,
     PaperContextLLMResponse,
     PaperTextBundle,
     TableRewriteLLMResponse,
     TextStructured,
+    construct_abbreviations,
     join_rewrite_text,
 )
 from src.tables.chrome import is_chrome_label
@@ -29,9 +28,7 @@ from src.tables.coords import normalize_text
 
 logger = logging.getLogger(__name__)
 
-_COORD_TRIPLET = re.compile(
-    r"[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?\s*[,;]\s*[-+]?\d+(?:\.\d+)?"
-)
+
 
 _REWRITE_SYSTEM = """\
 You rewrite neuroimaging paper context into task-level text.
@@ -39,82 +36,127 @@ Return JSON only. No markdown fences or commentary.
 """
 
 _PAPER_INSTRUCTIONS = """\
-Extract the shared experiment context from methods. Return JSON only.
+# Role & Task
+You are a precise data extraction assistant. Extract the shared experiment context from the given paper title, abstract, and methods.
 
-Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
-Do not invent stimuli.
+# Output Format
+Return valid JSON ONLY. Do not include markdown code blocks or explanations outside the JSON object:
+{
+  "experiments": [
+    {
+      "task": "...",
+      "stimuli": "..."
+    }
+  ],
+  "abbreviations": {
+    "AD": "Alzheimer's disease",
+    "CN": "cognitively normal"
+  }
+}
 
-Expand abbreviations using methods context. If you cannot expand an abbreviation, keep the acronym; do not drop the field and do not invent an expansion.
+# Critical Constraints
+- experiments: a list of paradigms run or synthesized in THIS paper. Always a list.
+- task: a short paradigm name from methods or article title if relevant. Must not name brain regions.
+- stimuli: a plain string, never a JSON array. Leave empty rather than inventing.
+- Do not copy included-study task lists from a literature-review or ALE catalog table.
+- Peak-table subset names (combination vs generation, verbal vs non-verbal) are map identities, not separate experiments.
 
-subjects: one short clause (about 20 words or fewer): who was scanned and grouping only.
-Do not copy inclusion criteria, BMI cutoffs, handedness, smoking, medication, or questionnaire scores.
-A plain string, never a JSON array.
+# Abbreviations
+- Extract verified acronym expansions from the given title, abstract, and methods. Sibling of experiments. Use {} if none.
+- Extract only study-specific acronyms (clinical groups, tasks, conditions).
+- Do NOT extract generic imaging or coordinate-space jargon such as fMRI, MRI, or MNI.
+- Do not invent expansions. Do not put expansions into task.
+- If the given context does not define an acronym, omit it from abbreviations. In task and stimuli, keep the acronym; do not drop the field.
+- Do not blank a real unexpanded abbreviation.
 
-experiments: a list of paradigms run or synthesized in THIS paper. Always a list.
-Do not copy included-study task lists from a literature-review or ALE catalog table.
+# Meta-Analysis (ALE/GingerALE)
 If methods are a meta-analysis, ALE, GingerALE, or "we reviewed N studies", emit exactly one experiment:
-- task: a short umbrella name (e.g. creative cognition ALE meta-analysis)
-- stimuli: empty unless this paper itself presented stimuli
-Peak-table subset names (combination vs generation, verbal vs non-verbal) are map identities, not separate experiments.
+- task: a short umbrella name (e.g. creative cognition ALE meta-analysis, resting state functional MRI). Do not leave it empty.
+- stimuli: empty unless this paper itself presented stimuli.
 
-Each item:
-- task: a short paradigm name from methods, not a paper title, must not name brain regions, never copy article_title
-- stimuli: plain string, never a JSON array; empty if unknown
-
-Leave stimuli empty rather than inventing. Do not blank a real unexpanded abbreviation.
+# Guardrails (Strict Exclusions)
+- Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
+- Do not invent stimuli.
+- Do not extract subjects, sample size, scanner details, inclusion criteria, BMI, handedness, or medication.
 """
 
 _TABLE_INSTRUCTIONS = """\
-Rewrite peak-table maps. Return JSON only. Do not write task, subjects, or stimuli.
+# Role & Task
+You are a precise data extraction assistant. Your task is to rewrite each peak-table block into one short query-like sentence.
 
-Do NOT mention brain regions, coordinates, BA, clusters, voxels, t-values, or p-values.
+# Output Format
+Return valid JSON ONLY. Do not include markdown code blocks or explanations outside the JSON object:
+{"blocks": [{"block_id": "...", "text": "..."}]}
 
-Expand abbreviations using paper_context and table_notes when possible. If you cannot expand, keep the acronym (e.g. CPI < HC). Do not blank experimental_effect.
+# Critical Constraints
+- Use ONLY block_id values listed in the payload. Do not invent ids.
+- Write exactly ONE fluent sentence per block that a user would type to retrieve this map.
+- Text length for each block: Must be between 10 and 40 words without exceeding 50 words.
+- Structure: Do not fragment the sentence into labeled slots (e.g., Task:, Stimuli:), stacked fragments, or table chrome.
 
-experiment_id: pick exactly one id from paper_context.experiments.
-If there is only one experiment, use that id.
-If the table is resting-state or a localizer, pick the experiment whose task matches rest or localizer.
+# Content Integration Rules
+- Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
+- Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
+- Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Ignore statistical footnotes in 'table_notes'.
+- Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
+- If paper_context.experiments has several items, pick the one that matches this table.
+- Do not invent stimuli.
 
-experimental_effect is the map identity that only contains the following information:
-- A > B, A vs B
-- 'main effect of <factor> (<levels>)'
-- vs rest/baseline
-- a correlation, an interaction, or a conjunction
-- an ALE / meta-analysis subset or contrast (e.g. combination vs baseline, verbal vs non-verbal)
-- **DO NOT INCLUDE IRRELVANT INFORMATION such as ANOVA, p-values, etc.**
+# Guardrails (Strict Exclusions)
+- Do NOT mention: subjects, sample sizes, scanner details, brain regions, coordinates, BA, clusters, voxels, t-values, p-values, or ALE values.
+- Do NOT use phrases describing the table structure rather than the experiment itself.
+- Do not copy table chrome, section letters, Z/p/k/FWE, or caption prose.
 
-If a caption is a prose sentence such as 'Summary of results for the contrast X in Y', extract X only.
-Drop table ids, letters, Z/p/k/FWE, and caption prose such as 'brain regions with stronger activation' or 'Locations of clusters with significant ALE values'.
-For ALE / meta-analysis tables, experimental_effect is the subset or contrast, not a source paper's task from an included-studies table.
-Frequency-band labels such as slow-5 are modifiers, not the effect; keep the group or condition contrast.
+# Examples
+GOOD:
+- "Listening to music with the contrast between normal sound and abnormal sound."
+- "Creative cognition ALE meta-analysis with the contrast between combination and generation tasks."
+- "Resting-state with the contrast between CPI (chronic primary insomnia) and HC (healthy controls)."
 
-table_notes: use for abbreviation expansion only; ignore p/k/FWE and other stats footnotes.
-
-effect_type: set from the block labels and caption; do not leave it empty
-* `contrast`: Direct comparison between two active conditions. (e.g., A > B, A vs B, A minus B)
-* `vs_baseline`: Active condition compared to a passive state. (e.g., vs rest, baseline, fixation)
-* `main_effect`: Overall impact of a factor, averaging all sub-levels. (e.g., main effect of task)
-* `interaction`: The effect of one factor depends on another factor. (e.g., Group × Condition)
-* `parametric`: Continuous scaling, relationship, or seed tracking. (e.g., correlation, regression, parametric, connectivity)
-* `conjunction`: Shared voxels active across multiple tests. (e.g., conjunction, intersection, ∩)
-* `other`: Statistical maps that do not fit any category above.
-
-group_comparison is who the map is from (patient vs controls) if that is not already fully in subjects; else empty.
-
-Leave a field empty rather than inventing a map. Do not blank a real unexpanded abbreviation.
+BAD:
+- "Locations of clusters with significant ALE values for ..."
+- "The table displays ..."
+- "Summary of results for the contrast ..."
+- "Peak activations in ..."
 """
 
 _TASK_RETRY_REMINDER = """\
-task is required. Write a short paradigm name from methods only.
-Never copy article_title into task. Do not leave task empty.
+# Retry note
+The previous output is invalid if it is not well-formed JSON of the required shape, if experiments is empty, or if every task is blank.
+task is required. 
+
+** Write a short paradigm name you found from the methods, paper title, or abstract already in the payload. **
+Do not leave task empty. Do not return [] or a broken object.
 Each experiments item must have a non-empty task.
 Do not copy included-study task lists. A meta-analysis needs one umbrella task, not one item per source paper.
 """
 
-_TABLE_EXPERIMENT_RETRY_REMINDER = """\
-experiment_id is required. Pick exactly one id from paper_context.experiments.
-Do not invent a task string.
+_TABLE_TEXT_RETRY_REMINDER = """\
+# Retry note
+Every listed block_id must have a non-empty fluent query-like sentence of 10–40 words, never more than 50 words.
+Include the experiment task and this block's contrast.
+Expand study-specific abbreviations when writing; keep the acronym if unknown.
+Do not mention anatomy, clusters, ALE values, or "locations of clusters".
+Do not mention hemisphere, hemispheres, RH, LH, or other anatomy from table_notes.
+table_notes are for task/group acronyms only.
+If block_labels are empty, the caption contrast is the map identity (e.g. JRD > SOP).
+Pick the paper_context.experiments item whose name appears in the caption; do not default to the first experiment.
+Do not copy the caption or write "the table displays".
+Do not invent stimuli. Do not leave text empty.
 """
+
+REWRITE_MAX_RETRIES = 3
+REWRITE_TEMPERATURES = (0.1, 0.2, 0.3, 0.3)
+TEXT_ORIGIN_LLM = "llm"
+TEXT_ORIGIN_HEURISTIC_EMPTY = "heuristic_empty"
+TEXT_ORIGIN_HEURISTIC = "heuristic"
+
+
+def rewrite_temperature(attempt_index: int) -> float:
+    """Return the rewrite sampling temperature for a 0-based attempt."""
+    last_index = len(REWRITE_TEMPERATURES) - 1
+    bounded_index = min(max(int(attempt_index), 0), last_index)
+    return REWRITE_TEMPERATURES[bounded_index]
 
 
 class TextRewriter(Protocol):
@@ -175,6 +217,8 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
         "white matter",
         "gray matter",
         "brodmann",
+        "hemisphere",
+        "hemispheres",
     }
     if termcategories_csv is None or not termcategories_csv.exists():
         return core
@@ -200,12 +244,30 @@ def load_anatomy_lexicon(termcategories_csv: Path | None) -> set[str]:
 
 def has_region_leakage(text: str, lexicon: set[str]) -> bool:
     lowered = text.lower()
-    if _COORD_TRIPLET.search(text):
-        return True
     for term in lexicon:
         if re.search(rf"\b{re.escape(term)}\b", lowered):
             return True
     return False
+
+
+_CAPTION_CHROME = re.compile(
+    r"(?i)("
+    r"\blocations of clusters\b|"
+    r"\bsignificant ale values\b|"
+    r"\bale values\b|"
+    r"\bthe table displays\b|"
+    r"\bthis table (?:shows|displays)\b|"
+    r"\bsummary of results\b|"
+    r"\bpeak activations?\b|"
+    r"\bbrain regions\b|"
+    r"\bclusters with\b"
+    r")"
+)
+
+
+def has_caption_chrome(text: str) -> bool:
+    """True when the sentence describes the table instead of the experiment."""
+    return bool(_CAPTION_CHROME.search(text or ""))
 
 
 def quality_ok(
@@ -217,14 +279,14 @@ def quality_ok(
     """Return whether flattened experiment text is usable.
 
     Args:
-        structured (TextStructured): Slots that will be flattened for training.
+        structured (TextStructured): Sentence and optional Call 1 provenance.
         lexicon (set[str]): Anatomy terms used for leakage detection.
-        require_task (bool): If True, blank task is rejected (LLM rewrite path).
+        require_task (bool): If True, blank ``text`` is rejected (LLM rewrite path).
 
     Returns:
         tuple[bool, str]: ``(ok, reason)`` where reason is ``ok`` or a reject code.
     """
-    if require_task and not structured.task.strip():
+    if require_task and not flatten_text(structured).strip():
         return False, "missing_task"
     text = flatten_text(structured)
     if not text.strip():
@@ -233,6 +295,8 @@ def quality_ok(
         return False, "too_long"
     if has_region_leakage(text, lexicon):
         return False, "region_leakage"
+    if has_caption_chrome(text):
+        return False, "caption_chrome"
     return True, "ok"
 
 
@@ -245,6 +309,10 @@ _SUMMARY_MAIN_EFFECT = re.compile(
 _IN_GROUP_TAIL = re.compile(
     r"(?i)\s+in\s+(?:patient\b|the control\b|controls\b|the\b).*$"
 )
+_ALE_CLUSTER_CAPTION = re.compile(
+    r"(?i)^(?:the table displays\s+)?locations of clusters with "
+    r"significant ale values for\s+(.+)$"
+)
 
 
 def clean_contrast_caption(text: str) -> str:
@@ -252,6 +320,9 @@ def clean_contrast_caption(text: str) -> str:
     raw = normalize_text(text)
     if not raw:
         return ""
+    ale_match = _ALE_CLUSTER_CAPTION.match(raw)
+    if ale_match:
+        return ale_match.group(1).strip(" .")
     main_match = _SUMMARY_MAIN_EFFECT.match(raw)
     if main_match:
         body = _IN_GROUP_TAIL.sub("", main_match.group(1)).strip(" .")
@@ -264,6 +335,18 @@ def clean_contrast_caption(text: str) -> str:
     raw = raw.replace("—", " > ").replace("–", " > ")
     raw = re.sub(r"\s+", " ", raw)
     return raw.strip(" .")
+
+
+def heuristic_block_sentence(task: str, stimuli: str, contrast: str) -> str:
+    """Build a natural fallback sentence from Call 1 fields and a contrast."""
+    contrast = join_rewrite_text(contrast) or "the main experimental contrast"
+    task = join_rewrite_text(task)
+    stimuli = join_rewrite_text(stimuli)
+    if task and stimuli:
+        return f"{task} with {stimuli}, contrast {contrast}."
+    if task:
+        return f"{task} with the contrast between {contrast}."
+    return f"fMRI experiment with the contrast between {contrast}."
 
 
 def task_copies_title(task: str, title: str) -> bool:
@@ -298,50 +381,6 @@ def reject_title_as_task(structured: TextStructured, title: str) -> bool:
     return False
 
 
-_MAIN_EFFECT_PHRASE = re.compile(r"(?i)\bmain effect of\b")
-_PARAMETRIC_PHRASE = re.compile(r"(?i)\b(correlation|regression|parametric)\b")
-_VS_BASELINE_PHRASE = re.compile(
-    r"(?i)\b(?:vs\.?|versus)\s+(?:rest|baseline|fixation)\b"
-)
-_INTERACTION_PHRASE = re.compile(r"(?i)\binteraction\b|(?<=\s)[×x](?=\s)")
-_CONJUNCTION_PHRASE = re.compile(r"(?i)\bconjunction\b|∩")
-_CONTRAST_OPERATOR = re.compile(
-    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b)", re.I
-)
-
-
-def infer_effect_type(text: str) -> EffectType:
-    """Guess effect_type from a label or cleaned caption."""
-    raw = normalize_text(text)
-    if not raw:
-        return EffectType.OTHER
-    if _MAIN_EFFECT_PHRASE.search(raw):
-        return EffectType.MAIN_EFFECT
-    if _PARAMETRIC_PHRASE.search(raw):
-        return EffectType.PARAMETRIC
-    if _VS_BASELINE_PHRASE.search(raw):
-        return EffectType.VS_BASELINE
-    if _INTERACTION_PHRASE.search(raw):
-        return EffectType.INTERACTION
-    if _CONJUNCTION_PHRASE.search(raw):
-        return EffectType.CONJUNCTION
-    if _CONTRAST_OPERATOR.search(raw):
-        return EffectType.CONTRAST
-    return EffectType.OTHER
-
-
-def _parse_effect_type(value: object, fallback: EffectType) -> EffectType:
-    if isinstance(value, EffectType):
-        return value
-    raw = str(value or "").strip().lower()
-    if not raw:
-        return fallback
-    try:
-        return EffectType(raw)
-    except ValueError:
-        return fallback
-
-
 def _effect_from_bundle(bundle: BlockTextBundle) -> str:
     labels = bundle.block_labels
     parts: list[str] = []
@@ -354,12 +393,12 @@ def _effect_from_bundle(bundle: BlockTextBundle) -> str:
     return clean_contrast_caption(bundle.caption or "")
 
 
-def _paper_context_from_mapping(
-    data: dict,
-) -> tuple[str, list[dict]]:
-    subjects = join_rewrite_text(data.get("subjects"))
+def _paper_context_from_mapping(data: dict) -> list[dict]:
     experiments: list[dict] = []
-    for item in data.get("experiments") or []:
+    raw_experiments = data.get("experiments") or []
+    if not isinstance(raw_experiments, list):
+        return []
+    for item in raw_experiments:
         if not isinstance(item, dict):
             continue
         experiments.append(
@@ -368,7 +407,12 @@ def _paper_context_from_mapping(
                 "stimuli": join_rewrite_text(item.get("stimuli")),
             }
         )
-    return subjects, experiments
+    return experiments
+
+
+def _abbreviations_from_mapping(data: dict) -> dict[str, str]:
+    raw = data.get("abbreviations") or {}
+    return construct_abbreviations(raw)
 
 
 def _assign_experiment_ids(experiments: list[dict]) -> list[dict]:
@@ -401,15 +445,83 @@ def _paper_tasks_missing(experiments: list[dict], title: str) -> bool:
     return True
 
 
-def _lookup_experiment(experiments: list[dict], experiment_id: str) -> dict | None:
-    key = join_rewrite_text(experiment_id).lower()
-    if key:
-        for experiment in experiments:
-            if join_rewrite_text(experiment.get("experiment_id")).lower() == key:
-                return experiment
+_PARSE_STATUS_RAW_TEXT_LIMIT = 4000
+
+
+def _attach_parse_status(data: dict, client: Any) -> dict:
+    """Copy client parse flags onto the JSON dict when the client records them."""
+    payload = dict(data) if isinstance(data, dict) else {}
+    if not hasattr(client, "last_parse_ok"):
+        return payload
+    raw_text = getattr(client, "last_raw_text", "") or ""
+    payload["raw_text"] = raw_text[:_PARSE_STATUS_RAW_TEXT_LIMIT]
+    payload["parse_ok"] = bool(client.last_parse_ok)
+    payload["parse_error"] = getattr(client, "last_parse_error", "") or ""
+    payload["schema_ok"] = bool(getattr(client, "last_schema_ok", True))
+    return payload
+
+
+def _paper_context_needs_retry(paper_data: dict, title: str) -> bool:
+    """True when Call 1 JSON is empty, malformed, or has no usable task."""
+    if not isinstance(paper_data, dict) or not paper_data:
+        return True
+    if paper_data.get("parse_ok") is False:
+        return True
+    if paper_data.get("schema_ok") is False:
+        return True
+    raw_experiments = paper_data.get("experiments")
+    if not isinstance(raw_experiments, list):
+        return True
+    return _paper_tasks_missing(
+        _paper_context_from_mapping(paper_data), title
+    )
+
+
+def _sole_experiment(experiments: list[dict]) -> dict | None:
     if len(experiments) == 1:
         return experiments[0]
     return None
+
+
+def _block_text_from_table_data(table_data: dict) -> dict[str, str]:
+    assigned: dict[str, str] = {}
+    for item in table_data.get("blocks") or []:
+        if not isinstance(item, dict):
+            continue
+        block_id = str(item.get("block_id") or "")
+        if not block_id:
+            continue
+        assigned[block_id] = join_rewrite_text(item.get("text"))
+    return assigned
+
+
+def _table_text_needs_retry(
+    table_data: dict,
+    table_blocks: list[BlockTextBundle],
+) -> bool:
+    if table_data.get("parse_ok") is False:
+        return True
+    if table_data.get("schema_ok") is False:
+        return True
+    assigned = _block_text_from_table_data(table_data)
+    for block in table_blocks:
+        text = assigned.get(block.block_id, "")
+        if not text.strip():
+            return True
+    return False
+
+
+def _structured_from_sentence(
+    text: str,
+    *,
+    experiments: list[dict],
+) -> TextStructured:
+    sole = _sole_experiment(experiments)
+    return TextStructured(
+        text=text,
+        task=join_rewrite_text(sole.get("task")) if sole else "",
+        stimuli=join_rewrite_text(sole.get("stimuli")) if sole else "",
+    )
 
 
 class HeuristicRewriter:
@@ -417,25 +529,26 @@ class HeuristicRewriter:
 
     def __init__(self) -> None:
         self.n_task_title_rejected = 0
+        self.last_text_origins: dict[str, str] = {}
 
     def rewrite(self, bundle: BlockTextBundle) -> TextStructured:
-        effect = _effect_from_bundle(bundle)
+        contrast = _effect_from_bundle(bundle)
         return TextStructured(
+            text=heuristic_block_sentence("", "", contrast),
             task="",
-            subjects="",
             stimuli="",
-            experimental_effect=effect,
-            effect_type=infer_effect_type(effect),
-            group_comparison="",
         )
 
     def rewrite_paper(self, paper: PaperTextBundle) -> dict[str, TextStructured]:
+        self.last_text_origins = {}
         out: dict[str, TextStructured] = {}
         for block in paper.blocks:
             structured = self.rewrite(block)
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1
-            out[block_text_key(block.table_id, block.block_id)] = structured
+            key = block_text_key(block.table_id, block.block_id)
+            out[key] = structured
+            self.last_text_origins[key] = TEXT_ORIGIN_HEURISTIC
         return out
 
 
@@ -458,11 +571,12 @@ class LLMRewriter:
         self.n_table_name_retries = 0
         self.last_call1: dict | None = None
         self.last_call2_by_table: dict[str, dict] = {}
+        self.last_text_origins: dict[str, str] = {}
 
     def rewrite(
         self,
         bundle: BlockTextBundle,
-        temperature: float = 0.0,
+        temperature: float = rewrite_temperature(0),
     ) -> TextStructured:
         """Rewrite one block with empty paper context. Prefer ``rewrite_paper``."""
         paper = PaperTextBundle(
@@ -477,13 +591,13 @@ class LLMRewriter:
     def rewrite_paper(
         self,
         paper: PaperTextBundle,
-        temperature: float = 0.0,
+        temperature: float = rewrite_temperature(0),
     ) -> dict[str, TextStructured]:
         """Rewrite all blocks: paper context (Call 1) then one table call each.
 
         Args:
             paper (PaperTextBundle): Shared paper text plus block labels/captions.
-            temperature (float): Sampling temperature for the LLM call.
+            temperature (float): Unused; Call 1/2 follow ``rewrite_temperature``.
 
         Returns:
             dict[str, TextStructured]: Values keyed by ``table_id::block_id``.
@@ -491,6 +605,7 @@ class LLMRewriter:
         heuristic_by_key = self._heuristic.rewrite_paper(paper)
         self.last_call1 = None
         self.last_call2_by_table = {}
+        self.last_text_origins = {}
         paper_payload = {
             "article_title": paper.title,
             "abstract_excerpt": paper.abstract_excerpt[:500],
@@ -499,14 +614,22 @@ class LLMRewriter:
         }
         paper_data = self._generate(
             paper_payload,
-            temperature=temperature,
+            temperature=rewrite_temperature(0),
             response_format=PaperContextLLMResponse,
             job="rewrite_paper",
         )
-        print(f"Paper data for PMID={paper.pmid}: {paper_data}")
-        subjects, experiments = _paper_context_from_mapping(paper_data)
-        if _paper_tasks_missing(experiments, paper.title):
+        experiments = _paper_context_from_mapping(paper_data)
+        n_paper_retries = 0
+        while (
+            _paper_context_needs_retry(paper_data, paper.title)
+            and n_paper_retries < REWRITE_MAX_RETRIES
+        ):
+            n_paper_retries += 1
             self.n_task_retries += 1
+            print(
+                f"Paper task is missing for PMID={paper.pmid}. "
+                f"Retrying {n_paper_retries} time(s)"
+            )
             retry_payload = {
                 **paper_payload,
                 "instructions": (
@@ -515,27 +638,35 @@ class LLMRewriter:
                     + _TASK_RETRY_REMINDER.strip()
                     + "\n"
                 ),
+                "previous_response": paper_data if isinstance(paper_data, dict) else {},
+                "attempt": n_paper_retries,
             }
             paper_data = self._generate(
                 retry_payload,
-                temperature=temperature,
+                temperature=rewrite_temperature(n_paper_retries),
                 response_format=PaperContextLLMResponse,
                 job="rewrite_paper",
             )
-            subjects, experiments = _paper_context_from_mapping(paper_data)
+            experiments = _paper_context_from_mapping(paper_data)
+        print(
+            f"Final paper context data for PMID={paper.pmid}: \n"
+            f" experiments = {experiments} \n"
+            f" abbreviations = {paper_data.get('abbreviations')}"
+        )
         for experiment in experiments:
             if task_copies_title(experiment["task"], paper.title):
                 experiment["task"] = ""
                 self.n_task_title_rejected += 1
         experiments = _assign_experiment_ids(experiments)
+        abbreviations = _abbreviations_from_mapping(paper_data)
 
         paper_context = {
-            "subjects": subjects,
             "experiments": experiments,
+            "abbreviations": abbreviations,
         }
         self.last_call1 = {
-            "subjects": subjects,
             "experiments": experiments,
+            "abbreviations": abbreviations,
         }
         blocks_by_table: dict[str, list[BlockTextBundle]] = defaultdict(list)
         for block in paper.blocks:
@@ -551,7 +682,6 @@ class LLMRewriter:
                 heuristic_by_key,
                 temperature=temperature,
             )
-            logger.info(f"Table assigned for PMID={paper.pmid}, : {table_assigned}")
             out.update(table_assigned)
         return out
 
@@ -569,12 +699,13 @@ class LLMRewriter:
             temperature=temperature,
             response_format=response_format,
         )
-        print("Data: ", data)
         if self.usage_meter is not None:
             self.usage_meter.add(
                 getattr(self.client, "last_usage", None), job=job
             )
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        return _attach_parse_status(data, self.client)
 
     def _rewrite_table(
         self,
@@ -610,85 +741,68 @@ class LLMRewriter:
         }
         table_data = self._generate(
             table_payload,
-            temperature=temperature,
+            temperature=rewrite_temperature(0),
             response_format=TableRewriteLLMResponse,
             job="rewrite_table",
         )
         self.n_table_rewrites += 1
         experiments = paper_context.get("experiments") or []
-        table_name = join_rewrite_text(table_data.get("experiment_id"))
-        if len(experiments) > 1 and _lookup_experiment(experiments, table_name) is None:
+        n_table_retries = 0
+        while (
+            _table_text_needs_retry(table_data, table_blocks)
+            and n_table_retries < REWRITE_MAX_RETRIES
+        ):
+            n_table_retries += 1
             self.n_table_name_retries += 1
             retry_payload = {
                 **table_payload,
                 "instructions": (
                     _TABLE_INSTRUCTIONS.rstrip()
                     + "\n\n"
-                    + _TABLE_EXPERIMENT_RETRY_REMINDER.strip()
+                    + _TABLE_TEXT_RETRY_REMINDER.strip()
                     + "\n"
                 ),
+                "previous_response": (
+                    table_data if isinstance(table_data, dict) else {}
+                ),
+                "attempt": n_table_retries,
             }
             table_data = self._generate(
                 retry_payload,
-                temperature=temperature,
+                temperature=rewrite_temperature(n_table_retries),
                 response_format=TableRewriteLLMResponse,
                 job="rewrite_table",
             )
             self.n_table_rewrites += 1
-            table_name = join_rewrite_text(table_data.get("experiment_id"))
 
         self.last_call2_by_table[table_id] = table_data
 
-        assigned_items: dict[str, dict] = {}
-        for item in table_data.get("blocks") or []:
-            if not isinstance(item, dict):
-                continue
-            block_id = str(item.get("block_id") or "")
-            if not block_id:
-                continue
-            assigned_items[block_id] = item
-
+        assigned_text = _block_text_from_table_data(table_data)
+        sole = _sole_experiment(experiments)
         out: dict[str, TextStructured] = {}
-        subjects = join_rewrite_text(paper_context.get("subjects"))
         for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
-            item = assigned_items.get(block.block_id) or {}
-            leaf_name = join_rewrite_text(item.get("experiment_id")) or table_name
-            experiment = _lookup_experiment(experiments, leaf_name)
-            heuristic = heuristic_by_key[key]
-            structured = TextStructured(
-                task=experiment["task"] if experiment else "",
-                subjects=subjects,
-                stimuli=experiment["stimuli"] if experiment else "",
-                experimental_effect=join_rewrite_text(
-                    item.get("experimental_effect") or heuristic.experimental_effect
-                ), # Labels or captions from heuristic writer as fallback
-                effect_type=_parse_effect_type(
-                    item.get("effect_type"), EffectType.OTHER
-                ),
-                group_comparison=join_rewrite_text(
-                    item.get("group_comparison") or heuristic.group_comparison
-                ),
+            text = assigned_text.get(block.block_id, "")
+            origin = TEXT_ORIGIN_LLM
+            if not text.strip():
+                text = heuristic_block_sentence(
+                    sole.get("task", "") if sole else "",
+                    sole.get("stimuli", "") if sole else "",
+                    _effect_from_bundle(block),
+                )
+                origin = TEXT_ORIGIN_HEURISTIC_EMPTY
+            structured = _structured_from_sentence(
+                text, experiments=experiments
             )
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1
             out[key] = structured
+            self.last_text_origins[key] = origin
         return out
 
 
 def flatten_text(structured: TextStructured) -> str:
-    lines: list[str] = []
-    if structured.task:
-        lines.append(f"Task: {structured.task}")
-    if structured.subjects:
-        lines.append(f"Subjects: {structured.subjects}")
-    if structured.stimuli:
-        lines.append(f"Stimuli: {structured.stimuli}")
-    if structured.experimental_effect:
-        lines.append(f"Experimental effect: {structured.experimental_effect}")
-    if structured.group_comparison:
-        lines.append(f"Group comparison: {structured.group_comparison}")
-    return "\n".join(lines).strip()
+    return (structured.text or "").strip()
 
 
 def rewrite_cache_fingerprint(*, rewriter_kind: str, model: str = "") -> str:
@@ -771,6 +885,37 @@ def load_rewrite_cache(
     return out
 
 
+def load_rewrite_text_origins(path: Path | str) -> dict[str, str]:
+    """Read optional per-block rewrite origins from a cache file.
+
+    Args:
+        path (Path | str): Per-PMID rewrite cache path.
+
+    Returns:
+        dict[str, str]: ``table_id::block_id`` to ``llm`` / ``heuristic_empty``.
+        Missing or invalid files yield ``{}``.
+    """
+    cache_path = Path(path)
+    if not cache_path.exists():
+        return {}
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    raw_origins = payload.get("text_origins") if isinstance(payload, dict) else None
+    if not isinstance(raw_origins, dict):
+        return {}
+    origins: dict[str, str] = {}
+    for key, value in raw_origins.items():
+        if value in {
+            TEXT_ORIGIN_LLM,
+            TEXT_ORIGIN_HEURISTIC_EMPTY,
+            TEXT_ORIGIN_HEURISTIC,
+        }:
+            origins[str(key)] = str(value)
+    return origins
+
+
 def save_rewrite_cache(
     path: Path | str,
     *,
@@ -780,6 +925,7 @@ def save_rewrite_cache(
     blocks: dict[str, TextStructured],
     call1: dict | None = None,
     call2: dict[str, dict] | None = None,
+    text_origins: dict[str, str] | None = None,
 ) -> Path:
     """Atomically write one paper's rewritten blocks and LLM traces."""
     cache_path = Path(path)
@@ -790,6 +936,7 @@ def save_rewrite_cache(
         "pmid": int(pmid),
         "call1": call1,
         "call2": call2 or {},
+        "text_origins": text_origins or {},
         "blocks": {
             key: structured.model_dump(mode="json")
             for key, structured in blocks.items()
@@ -831,6 +978,8 @@ def cached_rewrite_paper(
             cache_path, fingerprint=fingerprint, input_hash=input_hash
         )
         if cached is not None:
+            if hasattr(rewriter, "last_text_origins"):
+                rewriter.last_text_origins = load_rewrite_text_origins(cache_path)
             return cached, True
     rewritten = rewriter.rewrite_paper(paper)
     save_rewrite_cache(
@@ -841,21 +990,22 @@ def cached_rewrite_paper(
         blocks=rewritten,
         call1=getattr(rewriter, "last_call1", None),
         call2=getattr(rewriter, "last_call2_by_table", None),
+        text_origins=getattr(rewriter, "last_text_origins", None),
     )
     return rewritten, False
 
 
-@dataclass
-class CachedPaperRewrite:
+class CachedPaperRewrite(BaseModel):
     pmid: int
     blocks: dict[str, TextStructured]
     cache_hit: bool
+    text_origins: dict[str, str] = Field(default_factory=dict)
     n_task_title_rejected: int = 0
     n_task_retries: int = 0
     n_table_rewrites: int = 0
     n_table_name_retries: int = 0
-    usage_paper: dict | None = None
-    usage_table: dict | None = None
+    usage_paper: dict[str, Any] = Field(default_factory=dict)
+    usage_table: dict[str, Any] = Field(default_factory=dict)
 
 
 def _rewriter_metrics_snapshot(rewriter: TextRewriter) -> dict:
@@ -926,6 +1076,7 @@ def _rewrite_one_cached_paper(
         pmid=paper.pmid,
         blocks=blocks,
         cache_hit=cache_hit,
+        text_origins=dict(getattr(rewriter, "last_text_origins", {}) or {}),
         n_task_title_rejected=int(delta.get("n_task_title_rejected", 0)),
         n_task_retries=int(delta.get("n_task_retries", 0)),
         n_table_rewrites=int(delta.get("n_table_rewrites", 0)),

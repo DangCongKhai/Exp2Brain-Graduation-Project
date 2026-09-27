@@ -5,16 +5,34 @@ from __future__ import annotations
 import re
 
 from lxml import etree
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.schemas import TableMode
 from src.tables.coords import (
+    HeaderCellDict,
+    extract_xyz_candidates_from_header_cells,
     find_comparison_column,
-    find_xyz_column_groups,
     header_group_looks_like_label,
-    looks_like_leading_omission,
+    header_looks_like_comparison,
     normalize_text,
-    score_xyz_groups,
+    select_xyz_groups_from_candidates,
+    xyz_group_label_from_header_cells,
     xyz_group_stem,
+)
+from src.tables.label_patterns import (
+    ABBREV_SECTION as _ABBREV_SECTION,
+    ANATOMY_IN_CELL as _ANATOMY_IN_CELL,
+    CONDITION_VS_REST as _CONDITION_VS_REST,
+    CONTRAST_SIDES as _CONTRAST_SIDES,
+    LETTERED as _LETTERED,
+    LETTERED_PEER_PREFIX as _LETTERED_PEER_PREFIX,
+    MAIN_EFFECT as _MAIN_EFFECT,
+    MIDLINE as _MIDLINE,
+    NETWORK_BANNER as _NETWORK_BANNER,
+    PARTICIPANT_BANNER as _PARTICIPANT_BANNER,
+    STATS_CLAUSE as _STATS_CLAUSE,
+    SUBSECTION_LIKE as _SUBSECTION_LIKE,
+    REST_VS_CONDITION as _REST_VS_CONDITION,
 )
 
 
@@ -24,15 +42,67 @@ def cell_text(element: etree._Element | None) -> str:
     return normalize_text("".join(element.itertext()))
 
 
+class TheadExpansion(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    # Canonical header representation.
+    header_cells: list["HeaderCell"]
+    # Derived leaf-view headers for labeling/legacy header-text consumers.
+    headers_text: list[str]
+    max_cols: int
+
+
+class HeaderCell(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str
+    col_index: int
+    col_span: int
+    row_span: int
+    row_index: int
+
+
+class TableLayoutAnalysis(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    headers: list[str]
+    n_cols: int
+    mode: TableMode
+    label_col: int | None
+    xyz_groups: list[tuple[int, int, int]] = Field(default_factory=list)
+    xyz_group_labels: list[str] = Field(default_factory=list)
+
+
+def extract_thead_metadata(table_element: etree._Element) -> TheadExpansion:
+    """Expand thead once into canonical cells + derived header-text view."""
+    header_cells, headers_text, max_cols = _expand_thead(table_element)
+    return TheadExpansion(
+        header_cells=header_cells,
+        headers_text=headers_text,
+        max_cols=max_cols,
+    )
+
+
 def expand_thead_headers(table_element: etree._Element) -> list[str]:
-    """Expand multi-row thead (colspan + rowspan) into flat leaf column labels."""
+    """Return derived per-column header text from canonical header cells."""
+    return extract_thead_metadata(table_element).headers_text
+
+
+def _expand_thead(
+    table_element: etree._Element,
+) -> tuple[
+    list[HeaderCell],
+    list[str],
+    int,
+]:
+    """Return canonical header cells + derived header-text leaf view."""
     thead = table_element.find(".//thead")
     if thead is None:
-        return []
+        return [], [], 0
 
     rows = thead.findall("./tr")
     if not rows:
-        return []
+        return [], [], 0
 
     # First pass: estimate width from explicit colspans (ignoring rowspan holes)
     max_cols = 0
@@ -48,20 +118,17 @@ def expand_thead_headers(table_element: etree._Element) -> list[str]:
         parsed.append(cells)
 
     if max_cols == 0:
-        return []
+        return [], [], 0
 
     n_rows = len(parsed)
-    grid: list[list[str]] = [["" for _ in range(max_cols)] for _ in range(n_rows)]
-    occupied: list[list[bool]] = [
-        [False for _ in range(max_cols)] for _ in range(n_rows)
-    ]
+    occupied: list[list[bool]] = [[False for _ in range(max_cols)] for _ in range(n_rows)]
+    header_cells: list[HeaderCell] = []
 
     def ensure_cols(width: int) -> None:
         nonlocal max_cols
         if width <= max_cols:
             return
         for row_index in range(n_rows):
-            grid[row_index].extend([""] * (width - max_cols))
             occupied[row_index].extend([False] * (width - max_cols))
         max_cols = width
 
@@ -71,31 +138,39 @@ def expand_thead_headers(table_element: etree._Element) -> list[str]:
             while column_index < max_cols and occupied[row_index][column_index]:
                 column_index += 1
             ensure_cols(column_index + colspan)
+            header_cells.append(
+                HeaderCell(
+                    text=text,
+                    col_index=column_index,
+                    col_span=colspan,
+                    row_span=rowspan,
+                    row_index=row_index,
+                )
+            )
             for column_delta in range(colspan):
                 absolute_column = column_index + column_delta
-                grid[row_index][absolute_column] = text
                 for row_delta in range(rowspan):
                     absolute_row = row_index + row_delta
                     if absolute_row < n_rows:
                         ensure_cols(absolute_column + 1)
                         occupied[absolute_row][absolute_column] = True
-            for column_delta in range(colspan):
-                occupied[row_index][column_index + column_delta] = True
             column_index += colspan
-
-    headers: list[str] = []
+    headers_text: list[str] = []
     for column_index in range(max_cols):
-        parts = [
-            grid[row_index][column_index]
-            for row_index in range(n_rows)
-            if grid[row_index][column_index]
+        covering = [
+            cell
+            for cell in header_cells
+            if cell.col_index <= column_index < cell.col_index + cell.col_span
+            and cell.text.strip()
         ]
-        deduped: list[str] = []
-        for part in parts:
-            if not deduped or deduped[-1] != part:
-                deduped.append(part)
-        headers.append(" ".join(deduped).strip())
-    return headers
+        if not covering:
+            headers_text.append("")
+            continue
+        covering.sort(key=lambda cell: (cell.row_index, cell.col_index))
+        # Use one raw leaf label per column (no concatenation across rows).
+        leaf_cell = covering[-1]
+        headers_text.append(leaf_cell.text.strip())
+    return header_cells, headers_text, max_cols
 
 
 def get_headers(table_element: etree._Element) -> list[str]:
@@ -115,8 +190,32 @@ def get_headers(table_element: etree._Element) -> list[str]:
     return headers
 
 
+_PLAIN_NUMBER = re.compile(r"^[-+]?\d+(\.\d+)?$")  # -41, 8.2
+
+
 def _looks_numeric(text: str) -> bool:
-    return bool(re.match(r"^[-+]?\d+(\.\d+)?$", text.replace(" ", "")))
+    compact = text.replace(" ", "").replace(",", ".")
+    return bool(_PLAIN_NUMBER.match(compact))
+
+
+_PVALUE_CELL = re.compile(
+    r"(?i)^(?:p\s*)?[<>≤≥]=?\s*\d*\.?\d+\**(?:\s*\([^)]*\))?$"
+)  # p < 0.001, p<=2.34, <0.001
+_TRAILING_STARS = re.compile(r"\*+$")  # 4.70***
+
+
+_NUMBER_WITH_PARENS = re.compile(
+    r"^[-+]?\d+(\.\d+)?\s*\([^)]*\)$"
+)  # -41 (4), 8.2 (1.3)
+
+
+_CLUSTER_SIZE_COMPARE = re.compile(r"(?i)cluster\s*sizes?\s*[<>≤≥]")
+
+_AAL_REGION = re.compile(
+    r"(?i)^[a-z]+(?:_[a-z0-9]+){1,}_[lr]$"
+)  # Frontal_Inf_Tri_L (Automated Anatomical Labeling)
+
+_NAMED_TOKEN = re.compile(r"[A-Za-z]")
 
 
 def _looks_numeric_or_ns(text: str) -> bool:
@@ -125,9 +224,102 @@ def _looks_numeric_or_ns(text: str) -> bool:
         return True
     if normalized.lower() in {"n.s.", "ns", "n/a", "na", "-", "—"}:
         return True
-    return _looks_numeric(normalized) or bool(
-        re.match(r"^[-+]?\d+(\.\d+)?\s*\([^)]*\)$", normalized)
-    )
+    compact = _TRAILING_STARS.sub("", normalized.replace(" ", "").replace(",", "."))
+    if _looks_numeric(compact) or bool(
+        _NUMBER_WITH_PARENS.match(normalized.replace(",", "."))
+    ):
+        return True
+    return bool(_PVALUE_CELL.match(compact))
+
+
+def _side_is_named_condition(side: str) -> bool:
+    """True when a contrast side names a condition (letters required, not a number)."""
+    side = normalize_text(side)
+    if not side or _looks_numeric_or_ns(side):
+        return False
+    return bool(_NAMED_TOKEN.search(side))
+
+
+def looks_like_map_label(text: str) -> bool:
+    """True for a named contrast or main-effect map label.
+
+    Matches comparisons of two named conditions (AD vs CN, SR > HC,
+    PD compared to controls), condition-vs-rest (All-Rest), and
+    main-effect banners (Main effect of ownership).
+    """
+    normalized = normalize_text(text)
+    if not normalized or _looks_numeric_or_ns(normalized):
+        return False
+    if _CLUSTER_SIZE_COMPARE.search(normalized):
+        return False
+    stripped = _STATS_CLAUSE.sub("", normalized)
+    stripped = re.sub(r"\s+,", ",", stripped).strip(" ,")
+    if not stripped:
+        return False
+    if _MAIN_EFFECT.search(stripped):
+        return True
+    matched = _CONTRAST_SIDES.match(stripped)
+    if matched is not None:
+        left, right = matched.group(1), matched.group(2)
+        return _side_is_named_condition(left) and _side_is_named_condition(right)
+    rest_match = _CONDITION_VS_REST.match(stripped) or _REST_VS_CONDITION.match(stripped)
+    if rest_match is None:
+        return False
+    return _side_is_named_condition(rest_match.group(1))
+
+
+def banner_text_role(text: str) -> str:
+    """Classify banner text into one role category.
+    
+    Returns:
+        str: One of: alias | subsection | lettered | map | note | chrome | other
+        
+    Order:
+        - alias before map (since (SF-W>AF-W) matches both)
+        - subsection (i), (ii)
+        - lettered a., b.
+        - map (AD vs CN)
+        - note (No activations found)
+        - chrome (network / AAL / MIDLINE / anatomy / participant)
+        - other
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return "other"
+    
+    # alias: short parenthetical like (SF-W>AF-W)
+    if _ABBREV_SECTION.match(normalized):
+        # But not roman/numeric subsections
+        if not _SUBSECTION_LIKE.match(normalized):
+            return "alias"
+    
+    # subsection: (i), (ii), (1)
+    if _SUBSECTION_LIKE.match(normalized):
+        return "subsection"
+    
+    # lettered: a., b., (a)
+    if _LETTERED.match(normalized):
+        return "lettered"
+    
+    # map label
+    if looks_like_map_label(normalized):
+        return "map"
+    
+    # note
+    if looks_like_note_section(normalized):
+        return "note"
+    
+    # chrome: network / AAL / MIDLINE / anatomy / participant
+    if _PARTICIPANT_BANNER.search(normalized):
+        return "chrome"
+    if _ANATOMY_IN_CELL.match(normalized):
+        return "chrome"
+    if _MIDLINE.search(normalized) or _AAL_REGION.match(normalized):
+        return "chrome"
+    if _NETWORK_BANNER.search(normalized):
+        return "chrome"
+    
+    return "other"
 
 
 def infer_n_cols(table_element: etree._Element, headers: list[str]) -> int:
@@ -154,13 +346,13 @@ def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
         text = cell_text(tds[0])
         if not text:
             return False
-        if looks_like_note_section(text):
+        
+        role = banner_text_role(text)
+        if role not in {"map", "alias", "subsection", "lettered"}:
             return False
-        if looks_like_non_map_banner(text):
-            return False
-        if colspan >= max(n_cols - 1, 1) or (n_cols >= 4 and colspan >= n_cols - 1):
-            return True
-        if colspan >= 6:
+        
+        # Full-width check (simplified colspan)
+        if colspan >= max(n_cols - 1, 1) or colspan >= 6:
             return True
     return False
 
@@ -174,6 +366,7 @@ def is_note_banner_row(table_row: etree._Element, n_cols: int) -> bool:
     text = cell_text(tds[0])
     if not text or not looks_like_note_section(text):
         return False
+    # Simplified colspan check
     return colspan >= max(n_cols - 1, 1) or colspan >= 6
 
 
@@ -237,97 +430,37 @@ def has_nested_section_rows(table_element: etree._Element, n_cols: int) -> bool:
     return False
 
 
-_MAP_LABEL_OPERATOR = re.compile(
-    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
-)
-_SUBSECTION_LIKE = re.compile(r"^\(\s*([ivxlcdm]+|\d+)\s*\)", re.I)
-# Whole banner is a short parenthetical alias, e.g. "(SF-W>AF-W)"
-_ABBREV_SECTION = re.compile(r"^\([^)]{1,40}\)$")
-_PARTICIPANT_BANNER = re.compile(
-    r"(?i)^\(?\s*(participant|subject|patient|sub)\s*[:.]?\s*\d+"
-)
-_NETWORK_BANNER = re.compile(
-    r"(?i)\b("
-    r"networks?|admn|ipdmn|spdmn|lvcen|rvcen|"
-    r"default[\s-]*mode|salience\s+network|central\s+executive"
-    r")\b"
-)
-_EMBEDDED_MAP_LABEL = re.compile(
-    r"(?i)^(.+?\s*(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b)\s*\S+)"
-    r"(?:\s+(.+))?$"
-)
-_ANATOMY_IN_CELL = re.compile(
-    r"(?i)\b(gyrus|cortical|opercularis|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
-    r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
-    r"temporal|frontal|parietal|occipital|cingulate|limbic|cerebellum)\b"
-)
-
-_LETTERED_PEER_PREFIX = re.compile(r"^\(\s*[a-h]\s*\)\s*", re.I)
-
-
 def strip_lettered_peer_prefix(text: str) -> str:
     """Drop '(a)' / '(b)' peer markers; keep roman '(i)' subsection labels."""
     return _LETTERED_PEER_PREFIX.sub("", normalize_text(text)).strip()
 
 
-def looks_like_map_label(text: str) -> bool:
-    """Heuristic: map-identity labels usually contain a comparison operator."""
-    return bool(_MAP_LABEL_OPERATOR.search(normalize_text(text)))
-
-
 def looks_like_non_map_banner(text: str) -> bool:
     """True for network / participant / lobe banners that are not map labels."""
-    t = normalize_text(text)
-    if not t:
-        return False
-    if looks_like_abbreviation_section(t) or looks_like_inner_section(t):
-        return False
-    if _PARTICIPANT_BANNER.search(t) or _ANATOMY_IN_CELL.match(t):
-        return True
-    return bool(_NETWORK_BANNER.search(t))
-
-
-def extract_cell_map_label(text: str) -> str | None:
-    """Map-identity prefix in a mixed anatomy cell, or None if the cell is not a label.
-
-    Args:
-        text (str): Body cell, often a map label plus a region name.
-
-    Returns:
-        str | None: Map label to carry forward, or None to keep the previous label.
-    """
-    t = normalize_text(text)
-    if not t:
-        return None
-    if looks_like_map_label(t):
-        matched = _EMBEDDED_MAP_LABEL.match(t)
-        if matched is None:
-            return t
-        return normalize_text(matched.group(1))
-    if _ANATOMY_IN_CELL.search(t):
-        return None
-    return t
+    return banner_text_role(text) == "chrome"
 
 
 def looks_like_abbreviation_section(text: str) -> bool:
     """True for alias banners like '(SF-W>AF-W)' after a long map-label title."""
-    t = normalize_text(text)
-    if not t or not _ABBREV_SECTION.match(t):
-        return False
-    # Roman/numeric subsection markers are handled as real inners, not aliases
-    if _SUBSECTION_LIKE.match(t):
-        return False
-    return True
+    return banner_text_role(text) == "alias"
 
 
 def looks_like_inner_section(text: str) -> bool:
     """Inner banner under a group: map-label operators or (i)/(ii) subsections."""
-    t = normalize_text(text)
-    if looks_like_abbreviation_section(t):
-        return False
-    if looks_like_map_label(t):
-        return True
-    return bool(_SUBSECTION_LIKE.match(t))
+    role = banner_text_role(text)
+    return role in {"map", "subsection"}
+
+
+def tbody_data_width(rows: list[etree._Element]) -> int:
+    """Widest multi-cell body row (colspans included). Banner rows are ignored."""
+    widths: list[int] = []
+    for table_row in rows:
+        cells = table_row.xpath("./td|./th")
+        if len(cells) <= 1:
+            continue
+        span_sum = sum(int(cell.get("colspan") or 1) for cell in cells)
+        widths.append(span_sum)
+    return max(widths) if widths else 0
 
 
 def expand_tbody_grid(
@@ -335,8 +468,9 @@ def expand_tbody_grid(
 ) -> list[list[str]]:
     """Expand tbody rowspan/colspan into a dense text grid (one list per row).
 
-    Short continuation rows (missing leading Region) are left-padded so column
-    indices stay aligned with the header.
+    Short rows are left-padded to the widest *body* row, not the header width.
+    A leftover header cell (Size / (voxels)) must not invent an empty column.
+    Padding is reduced by cells already filled from a previous rowspan.
     """
     tbody = table_element.find(".//tbody")
     if tbody is None:
@@ -345,8 +479,8 @@ def expand_tbody_grid(
     rows = tbody.findall("./tr")
     if not rows:
         return []
-
-    width = max(n_cols, 1)
+    body_width = min(tbody_data_width(rows), max(n_cols, 1)) # Prevent excessive empty columns
+    width = max(body_width, 1)
     n_rows = len(rows)
     grid: list[list[str]] = [["" for _ in range(width)] for _ in range(n_rows)]
     occupied: list[list[bool]] = [
@@ -377,16 +511,18 @@ def expand_tbody_grid(
         while column_index < width and occupied[row_index][column_index]:
             column_index += 1
 
-        # Left-pad omitted Region only when the first cell looks like Side/numeric
+        # Left-pad when this row is shorter than other body rows.
+        # Counting occupied cells stops a hemisphere rowspan from stacking
+        # with another leading empty pad.
         span_sum = sum(colspan for _, colspan, _ in raw_cells)
+        occupied_count = sum(1 for flag in occupied[row_index] if flag)
         if (
             column_index == 0
             and raw_cells
-            and span_sum < width
+            and span_sum + occupied_count < body_width
             and not occupied[row_index][0]
-            and looks_like_leading_omission(raw_cells[0][0])
         ):
-            pad = width - span_sum
+            pad = body_width - span_sum - occupied_count
             raw_cells = [("", 1, 1)] * pad + raw_cells
 
         for text, colspan, rowspan in raw_cells:
@@ -412,10 +548,14 @@ def find_rowspan_label_column(
     n_cols: int,
     headers: list[str] | None = None,
 ) -> int | None:
-    """Column whose cells use rowspan to label multiple data rows as one map.
+    """Column whose cells label multiple data rows as one map.
 
-    Prefers non-numeric, map-like labels. Ignores cluster-size style
-    numeric rowspans. Header keywords (Contrast/Protocols/…) are a boost only.
+    Prefers non-numeric, map-like labels, including empty-cell carry-forward
+    when HTML rowspan is 1. Ignores cluster-size style numeric cells.
+    Header keywords (Contrast/Protocols/…) are a boost only.
+    
+    Returns the column if it has rowspan >= 2 map labels OR at least two 
+    allowlisted contrasts (even with anatomy in the same column).
     """
     tbody = table_element.find(".//tbody")
     if tbody is None:
@@ -429,6 +569,20 @@ def find_rowspan_label_column(
     n_rows = len(rows)
     occupied = [[False] * width for _ in range(n_rows)]
     scores = [0.0] * width
+    last_map_like: list[bool] = [False] * width
+    map_like_count = [0] * width
+    has_rowspan_map = [False] * width
+
+    # Count map labels in headers first
+    if headers:
+        for column_index, header in enumerate(headers):
+            if column_index >= width:
+                continue
+            if looks_like_map_label(header):
+                map_like_count[column_index] += 1
+                scores[column_index] += 2.0
+            if header_looks_like_comparison(header):
+                scores[column_index] += 3.0
 
     for row_index, table_row in enumerate(rows):
         column_index = 0
@@ -444,15 +598,22 @@ def find_rowspan_label_column(
                 for occupied_row in occupied:
                     occupied_row.extend([False] * extra)
                 scores.extend([0.0] * extra)
-            if rowspan >= 2 and text and not _looks_numeric_or_ns(text):
-                # Only score map-like labels; ignore anatomy rowspans
-                if looks_like_map_label(text):
+                last_map_like.extend([False] * extra)
+                map_like_count.extend([0] * extra)
+                has_rowspan_map.extend([False] * extra)
+            if colspan == 1 and text and looks_like_map_label(text):
+                map_like_count[column_index] += 1
+                if rowspan >= 2:
                     scores[column_index] += 2.0 * rowspan
-                elif headers and column_index < len(headers) and find_comparison_column(
-                    [headers[column_index]]
-                ) == 0:
-                    # Header says Contrast/Protocols — accept non-operator labels
-                    scores[column_index] += 1.5 * rowspan
+                    has_rowspan_map[column_index] = True
+                else:
+                    scores[column_index] += 1.0
+                last_map_like[column_index] = True
+            elif colspan == 1 and not text and last_map_like[column_index]:
+                scores[column_index] += 1.0
+            else:
+                if colspan == 1 and text:
+                    last_map_like[column_index] = False
             for column_delta in range(colspan):
                 for row_delta in range(rowspan):
                     absolute_row = row_index + row_delta
@@ -460,11 +621,7 @@ def find_rowspan_label_column(
                         occupied[absolute_row][column_index + column_delta] = True
             column_index += colspan
 
-    if headers:
-        for column_index, header in enumerate(headers):
-            if column_index < len(scores) and find_comparison_column([header]) == 0:
-                scores[column_index] += 3.0
-
+                
     best_column: int | None = None
     best_score = 0.0
     for column_index, score in enumerate(scores):
@@ -472,33 +629,28 @@ def find_rowspan_label_column(
             best_score = score
             best_column = column_index
 
+    # Gate: score >= 2 AND (has rowspan map OR at least 2 allowlisted contrasts)
     if best_column is not None and best_score >= 2.0:
-        return best_column
+        if has_rowspan_map[best_column] or map_like_count[best_column] >= 2:
+            return best_column
     return None
 
-
-def find_label_span_column(
-    table_element: etree._Element,
-    n_cols: int,
-    headers: list[str] | None = None,
-) -> int | None:
-    """Column index for label_spans_row: rowspan first, else header keyword."""
-    rowspan_column = find_rowspan_label_column(table_element, n_cols, headers=headers)
-    if rowspan_column is not None:
-        return rowspan_column
-    if headers:
-        return find_comparison_column(headers)
-    return None
 
 
 def is_headers_label_layout(
     headers: list[str],
     xyz_groups: list[tuple[int, int, int]],
+    *,
+    xyz_group_labels: list[str] | None = None,
 ) -> bool:
     """True when multiple xyz groups carry distinct map-identity headers."""
     if len(xyz_groups) < 2 or not headers:
         return False
-    stems = [xyz_group_stem(headers, group) for group in xyz_groups]
+    stems = (
+        list(xyz_group_labels)
+        if xyz_group_labels is not None and len(xyz_group_labels) == len(xyz_groups)
+        else [xyz_group_stem(headers, group) for group in xyz_groups]
+    )
     stems = [stem for stem in stems if stem]
     if len(set(stems)) < 2:
         return False
@@ -506,28 +658,63 @@ def is_headers_label_layout(
     return labelish >= 2
 
 
-def classify_table(
+def analyze_table_layout(
     table_element: etree._Element,
     *,
     headers: list[str] | None = None,
-) -> tuple[TableMode, int | None, list[tuple[int, int, int]]]:
-    """Classify table mode and return (mode, label_col, xyz_groups)."""
-    headers = headers if headers is not None else get_headers(table_element)
+) -> TableLayoutAnalysis:
+    """Compute headers + xyz groups + mode in one pass.
+
+    This is the canonical entrypoint for consumers that need multiple
+    layout artifacts, so we avoid repeating header/thead work.
+
+    XYZ selection pipeline:
+    1) Extract canonical ``header_cells`` with visual geometry.
+    2) Derive xyz candidates from header-cell rules.
+    3) Validate candidates with tbody evidence, preferring coordinate-name
+       spans over misaligned axis leaves.
+    """
+    thead_metadata = extract_thead_metadata(table_element)
+    headers = headers if headers is not None else thead_metadata.headers_text
     n_cols = infer_n_cols(table_element, headers)
-    xyz_groups = find_xyz_column_groups(headers) if headers else []
-    xyz_groups = score_xyz_groups(headers, xyz_groups) if headers else xyz_groups
+    header_cells_payload: list[HeaderCellDict] = [
+        {
+            "text": cell.text,
+            "col_index": cell.col_index,
+            "col_span": cell.col_span,
+            "row_span": cell.row_span,
+            "row_index": cell.row_index,
+        }
+        for cell in thead_metadata.header_cells
+    ]
+    header_xyz_candidates = extract_xyz_candidates_from_header_cells(
+        header_cells_payload, max_cols=max(thead_metadata.max_cols, n_cols)
+    )
+    tbody_grid = expand_tbody_grid(table_element, n_cols)
+    xyz_groups = select_xyz_groups_from_candidates(
+        tbody_grid=tbody_grid,
+        candidates=header_xyz_candidates,
+        header_cells=header_cells_payload,
+    )
+    xyz_group_labels = [
+        xyz_group_label_from_header_cells(header_cells_payload, group)
+        for group in xyz_groups
+    ]
 
     sections = has_section_rows(table_element, n_cols)
     nested_sections = has_nested_section_rows(table_element, n_cols) if sections else False
-    label_col = find_label_span_column(table_element, n_cols, headers=headers)
-
+    label_col = find_rowspan_label_column(table_element, n_cols, headers=headers)
     # Priority (agreed taxonomy):
     # 1. headers_label — only when body does not already define leaves
     # 2. two_level — nested banners, or banner + span column
     # 3. label_spans_row — rowspan / carry-forward column
     # 4. label_spans_col — flat banner rows
     # 5. single_map
-    headers_label = is_headers_label_layout(headers, xyz_groups)
+    headers_label = is_headers_label_layout(
+        headers,
+        xyz_groups,
+        xyz_group_labels=xyz_group_labels,
+    )
 
     if headers_label and not sections and label_col is None:
         mode = TableMode.HEADERS_LABEL
@@ -540,4 +727,21 @@ def classify_table(
     else:
         mode = TableMode.SINGLE_MAP
 
-    return mode, label_col, xyz_groups
+    return TableLayoutAnalysis(
+        headers=headers,
+        n_cols=n_cols,
+        mode=mode,
+        label_col=label_col,
+        xyz_groups=xyz_groups,
+        xyz_group_labels=xyz_group_labels,
+    )
+
+
+def classify_table(
+    table_element: etree._Element,
+    *,
+    headers: list[str] | None = None,
+) -> tuple[TableMode, int | None, list[tuple[int, int, int]]]:
+    """Compatibility wrapper returning (mode, label_col, xyz_groups)."""
+    layout = analyze_table_layout(table_element, headers=headers)
+    return layout.mode, layout.label_col, layout.xyz_groups

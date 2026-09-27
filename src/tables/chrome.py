@@ -6,6 +6,18 @@ from enum import Enum
 import re
 
 from src.tables.coords import normalize_text
+from src.tables.label_patterns import (
+    ANATOMY as _ANATOMY,
+    CLUSTER as _CLUSTER,
+    CONTRAST_OPERATOR as _CONTRAST_OPERATOR,
+    HEMISPHERE as _HEMISPHERE,
+    LETTERED as _LETTERED,
+    LETTER_ID as _LETTER_ID,
+    MIDLINE as _MIDLINE,
+    REGION_ABBREV as _REGION_ABBREV,
+    SIGN_TAIL as _SIGN_TAIL,
+    STATS_CLAUSE as _STATS_CLAUSE,
+)
 
 
 class BannerKind(str, Enum):
@@ -19,37 +31,6 @@ class BannerKind(str, Enum):
     EMPTY = "empty"
 
 
-_CONTRAST_OPERATOR = re.compile(
-    r"(?:>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|\bcontrasted\b)", re.I
-)
-_STATS_CLAUSE = re.compile(
-    r"(?i)(?:,\s*)?(?:"
-    r"(?:^|[\s,;])p\s*[<>=]\s*\S+"
-    r"|(?:^|[\s,;])k\s*[<>=]\s*\S+"
-    r"|(?:^|[\s,;])df\s*=\s*\S+"
-    r")"
-)
-_ANATOMY = re.compile(
-    r"(?i)\b("
-    r"gyrus|gyri|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
-    r"caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
-    r"temporal|frontal|parietal|occipital|cingulate|premotor|"
-    r"sma|sii|fef"
-    r")\b"
-)
-_REGION_ABBREV = re.compile(
-    r"(?i)^(sma|sii|fef|m1|s1|s2|ba\d{1,2})a?$"
-)
-_HEMISPHERE = re.compile(
-    r"(?i)^\(?\s*(left|right|l|r)\s+hemispheres?\s*\)?$"
-)
-_SIGN_TAIL = re.compile(
-    r"(?i)\b(positive|negative)\s+"
-    r"(correlations?|activations?|deactivations?|effects?|responses?)\b"
-)
-_LETTERED = re.compile(r"(?i)^\(?\s*[a-h]\s*\)?\.?$")
-_CLUSTER = re.compile(r"(?i)^clusters?\s*\d+$")
-_LETTER_ID = re.compile(r"(?i)([a-h])")
 _IGNORED_LEAF_KINDS = {
     BannerKind.ANATOMY,
     BannerKind.HEMISPHERE,
@@ -79,7 +60,7 @@ def classify_banner_label(text: str | None) -> BannerKind:
         return BannerKind.EMPTY
     if _LETTERED.match(label):
         return BannerKind.LETTERED
-    if _HEMISPHERE.match(label):
+    if _HEMISPHERE.match(label) or _MIDLINE.search(label):
         return BannerKind.HEMISPHERE
     if _CLUSTER.match(label):
         return BannerKind.CLUSTER
@@ -108,14 +89,20 @@ def caption_clause_for_letter(caption: str, letter: str) -> str | None:
 
     Returns:
         str | None: Normalized clause text, or None if not found.
+        
+    Example:
+        "(a) Positive regression with age. (b) Negative regression with age."
+        For letter='a' returns "Positive regression with age"
     """
     if not caption or not letter:
         return None
-    pattern = re.compile(
+    # Match: (a) <captured text> until next (b)/(c)/etc or end
+    # Example: (a) Positive regression…. (b) Negative…
+    _LETTERED_CAPTION_CLAUSE = re.compile(
         rf"(?is)\(\s*{re.escape(letter)}\s*\)\s*(.+?)"
         rf"(?=\(\s*[a-h]\s*\)|$)"
     )
-    matched = pattern.search(caption)
+    matched = _LETTERED_CAPTION_CLAUSE.search(caption)
     if matched is None:
         return None
     return normalize_text(matched.group(1)).rstrip(" .")
@@ -151,4 +138,51 @@ def resolve_leaf_label(text: str | None, caption: str | None = None) -> str | No
     if kind == BannerKind.LETTERED:
         clause = caption_clause_for_letter(caption or "", letter_id(text))
         return clause or normalize_text(text) or None
-    return normalize_text(text) or None
+    from src.tables.classify import looks_like_map_label
+
+    if looks_like_map_label(text):
+        return normalize_text(text) or None
+    return None
+
+
+_COMPARISON_COLUMN_HEADER = re.compile(
+    r"(?i)^(contrasts?|comparisons?|conditions?|protocols?)$"
+)
+_ANATOMY_FOOTNOTE_SUFFIX = re.compile(
+    r"(?i)\b("
+    r"gyrus|gyri|cortical|subcortical|sub-cortical|cortex|lobe|lobule|precuneus|cuneus|insula|putamen|"
+    r"pallidum|pallidus|tectum|globus|caudate|thalamus|cerebellum|hippocampus|amygdala|sulcus|"
+    r"temporal|frontal|prefrontal|lateral|parietal|occipital|cingulate|premotor|angular|"
+    r"sma|sii|fef"
+    r")[a-z]\b"
+)
+
+
+def resolve_comparison_cell_label(
+    text: str | None, caption: str | None = None
+) -> str | None:
+    """Leaf label for a Contrast/Protocols column cell.
+
+    Named conditions without operators (``Training``) count as leaves here.
+    Anatomy/hemisphere chrome and the column header word itself do not.
+
+    Args:
+        text (str | None): Cell text from the comparison column.
+        caption (str | None): Table caption, used for lettered banners.
+
+    Returns:
+        str | None: Leaf identity, or None to skip grouping.
+    """
+    resolved = resolve_leaf_label(text, caption)
+    if resolved:
+        return resolved
+    if classify_banner_label(text) != BannerKind.OTHER:
+        return None
+    normalized = normalize_text(text)
+    if not normalized or _COMPARISON_COLUMN_HEADER.match(normalized):
+        return None
+    # Some papers append footnote letters to anatomy labels (e.g., "gyrusa").
+    # Keep these as region chrome, not map-identity leaves.
+    if _ANATOMY_FOOTNOTE_SUFFIX.search(normalized):
+        return None
+    return normalized
