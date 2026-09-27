@@ -1,4 +1,4 @@
-"""Dry-run and delete sweep for empty-task and leakage rewrite caches."""
+"""Dry-run and delete sweep for empty-task rewrite caches."""
 
 import json
 
@@ -75,38 +75,30 @@ def test_sweep_rewrite_cache_dry_run_and_delete(tmp_path):
 
     dry = sweep_rewrite_cache(tmp_path, delete=False)
     dry_pmids = {int(item["pmid"]) for item in dry}
-    assert dry_pmids == {2, 3}
+    assert dry_pmids == {2}
     reasons = {int(item["pmid"]): item["reasons"] for item in dry}
-    assert "empty_or_malformed_task" in reasons[2]
-    assert "region_leakage" in reasons[3]
+    assert reasons[2] == ["empty_or_malformed_task"]
     assert (tmp_path / "1.json").exists()
     assert (tmp_path / "2.json").exists()
     assert (tmp_path / "3.json").exists()
 
     deleted = sweep_rewrite_cache(tmp_path, delete=True)
     deleted_pmids = {int(item["pmid"]) for item in deleted}
-    assert deleted_pmids == {2, 3}
+    assert deleted_pmids == {2}
     assert (tmp_path / "1.json").exists()
     assert not (tmp_path / "2.json").exists()
-    assert not (tmp_path / "3.json").exists()
+    assert (tmp_path / "3.json").exists()
 
 
 def test_sweep_summary_counts_and_writes_report(tmp_path):
     records = [
         {"pmid": 2, "path": "2.json", "reasons": ["empty_or_malformed_task"]},
-        {"pmid": 3, "path": "3.json", "reasons": ["region_leakage"]},
-        {
-            "pmid": 4,
-            "path": "4.json",
-            "reasons": ["empty_or_malformed_task", "region_leakage"],
-        },
+        {"pmid": 4, "path": "4.json", "reasons": ["empty_or_malformed_task"]},
     ]
     counts = summarize_sweep_records(records)
     assert counts == {
-        "n_bad": 3,
+        "n_bad": 2,
         "n_empty_or_malformed_task": 2,
-        "n_region_leakage": 2,
-        "n_both": 1,
     }
     report = build_sweep_report(
         records, action="would_delete", cache_dir=tmp_path
@@ -114,6 +106,5 @@ def test_sweep_summary_counts_and_writes_report(tmp_path):
     report_path = write_sweep_report(report, tmp_path / "rewrite_cache_sweep.json")
     saved = json.loads(report_path.read_text(encoding="utf-8"))
     assert saved["n_empty_or_malformed_task"] == 2
-    assert saved["n_region_leakage"] == 2
-    assert saved["n_both"] == 1
-    assert len(saved["files"]) == 3
+    assert "n_region_leakage" not in saved
+    assert len(saved["files"]) == 2

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""List or delete rewrite-cache files with empty/malformed Call 1 or region leakage."""
+"""List or delete rewrite-cache files with empty or malformed Call 1 tasks."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.text.llm_rewrite import has_region_leakage, load_anatomy_lexicon, join_rewrite_text
+from src.text.llm_rewrite import join_rewrite_text
 
 
 def call1_is_empty_or_malformed(payload: dict[str, Any]) -> bool:
@@ -32,53 +32,27 @@ def call1_is_empty_or_malformed(payload: dict[str, Any]) -> bool:
     return True
 
 
-def collected_block_texts(payload: dict[str, Any]) -> list[str]:
-    texts: list[str] = []
-    call2 = payload.get("call2")
-    if isinstance(call2, dict):
-        for table_data in call2.values():
-            if not isinstance(table_data, dict):
-                continue
-            for item in table_data.get("blocks") or []:
-                if isinstance(item, dict):
-                    texts.append(join_rewrite_text(item.get("text")))
-    blocks = payload.get("blocks")
-    if isinstance(blocks, dict):
-        for item in blocks.values():
-            if isinstance(item, dict):
-                texts.append(join_rewrite_text(item.get("text")))
-    return texts
-
-
-def sweep_reasons(payload: dict[str, Any], lexicon: set[str]) -> list[str]:
-    reasons: list[str] = []
+def sweep_reasons(payload: dict[str, Any]) -> list[str]:
     if call1_is_empty_or_malformed(payload):
-        reasons.append("empty_or_malformed_task")
-    for text in collected_block_texts(payload):
-        if text and has_region_leakage(text, lexicon):
-            reasons.append("region_leakage")
-            break
-    return reasons
+        return ["empty_or_malformed_task"]
+    return []
 
 
 def sweep_rewrite_cache(
     cache_dir: Path | str,
     *,
     delete: bool = False,
-    lexicon: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan per-PMID rewrite caches and optionally delete bad files.
+    """Scan per-PMID rewrite caches and optionally delete empty-task files.
 
     Args:
         cache_dir: Directory of ``{pmid}.json`` rewrite caches.
         delete: If True, unlink files that fail the sweep.
-        lexicon: Anatomy terms; defaults to the core rewrite lexicon.
 
     Returns:
         list[dict]: One record per bad file with pmid, path, and reasons.
     """
     directory = Path(cache_dir)
-    lexicon = lexicon if lexicon is not None else load_anatomy_lexicon(None)
     found: list[dict[str, Any]] = []
     if not directory.exists():
         return found
@@ -99,7 +73,7 @@ def sweep_rewrite_cache(
         if not isinstance(payload, dict):
             reasons = ["empty_or_malformed_task"]
         else:
-            reasons = sweep_reasons(payload, lexicon)
+            reasons = sweep_reasons(payload)
         if not reasons:
             continue
         record = {
@@ -115,23 +89,13 @@ def sweep_rewrite_cache(
 
 def summarize_sweep_records(records: list[dict[str, Any]]) -> dict[str, int]:
     n_empty = 0
-    n_leakage = 0
-    n_both = 0
     for record in records:
         reasons = set(record.get("reasons") or [])
-        has_empty = "empty_or_malformed_task" in reasons
-        has_leakage = "region_leakage" in reasons
-        if has_empty:
+        if "empty_or_malformed_task" in reasons:
             n_empty += 1
-        if has_leakage:
-            n_leakage += 1
-        if has_empty and has_leakage:
-            n_both += 1
     return {
         "n_bad": len(records),
         "n_empty_or_malformed_task": n_empty,
-        "n_region_leakage": n_leakage,
-        "n_both": n_both,
     }
 
 
@@ -161,7 +125,7 @@ def write_sweep_report(report: dict[str, Any], report_path: Path | str) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Dry-run or delete empty-task / region-leakage rewrite caches."
+        description="Dry-run or delete rewrite caches with an empty or malformed Call 1 task."
     )
     parser.add_argument(
         "--cache-dir",
@@ -188,8 +152,6 @@ def main() -> None:
     print(
         f"{action}: {report['n_bad']} files\n"
         f"empty_or_malformed_task: {report['n_empty_or_malformed_task']}\n"
-        f"region_leakage: {report['n_region_leakage']}\n"
-        f"both: {report['n_both']}\n"
         f"wrote details → {report_path}"
     )
 

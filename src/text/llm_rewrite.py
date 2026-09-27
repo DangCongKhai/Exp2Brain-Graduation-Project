@@ -123,7 +123,9 @@ BAD:
 _TASK_RETRY_REMINDER = """\
 # Retry note
 The previous output is invalid if it is not well-formed JSON of the required shape, if experiments is empty, or if every task is blank.
-task is required. Write a short paradigm name from the methods already in the payload.
+task is required. 
+
+** Write a short paradigm name you found from the methods, paper title, or abstract already in the payload. **
 Do not leave task empty. Do not return [] or a broken object.
 Each experiments item must have a non-empty task.
 Do not copy included-study task lists. A meta-analysis needs one umbrella task, not one item per source paper.
