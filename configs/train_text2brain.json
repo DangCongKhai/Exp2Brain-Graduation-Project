@@ -1,0 +1,20 @@
+{
+  "seed": 42,
+  "batch_size": 16,
+  "encoder_learning_rate": 1e-5,
+  "decoder_learning_rate": 3e-2,
+  "dropout": 0.5,
+  "fc_channels": 64,
+  "decoder_filters": 32,
+  "decoder_input_shape": [4, 5, 4],
+  "pretrained_bert_dir": "allenai/scibert_scivocab_uncased",
+  "loss_name": "mse",
+  "epochs": 200,
+  "early_stopping_patience": 20,
+  "weight_decay": 1e-6,
+  "num_workers": 4,
+  "checkpoint_dir": "outputs/text2brain",
+  "experiment_blocks_path": "data/processed/experiment_blocks.jsonl",
+  "activation_index_path": "data/processed/activation_maps/index.jsonl",
+  "activation_maps_root": "data/processed/activation_maps"
+}
