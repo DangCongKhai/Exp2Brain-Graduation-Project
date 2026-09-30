@@ -1,0 +1,179 @@
+"""Join experiment blocks to cropped activation maps for Lightning."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+from lightning.pytorch import LightningDataModule
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, Dataset
+from transformers import BertTokenizer
+
+from src.inventory import read_jsonl
+from src.training.config import TrainConfig, resolve_repo_path
+
+TOKENIZE_MAX_LENGTH = 512
+
+
+def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None:
+    """Store unpadded SciBERT token ids on each row.
+
+    Args:
+        rows (list[dict]): Joined experiment-block rows with a ``text`` field.
+        tokenizer (BertTokenizer): Tokenizer matched to the encoder.
+    """
+    for row in rows:
+        row["input_ids"] = tokenizer.encode(
+            row["text"],
+            add_special_tokens=True,
+            truncation=True,
+            max_length=TOKENIZE_MAX_LENGTH,
+        )
+
+
+def collate_token_volume(
+    batch: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+) -> dict[str, torch.Tensor]:
+    input_ids = [item[0] for item in batch]
+    attention_masks = [item[1] for item in batch]
+    volumes = torch.stack([item[2] for item in batch], dim=0)
+    return {
+        "input_ids": pad_sequence(input_ids, batch_first=True),
+        "attention_mask": pad_sequence(attention_masks, batch_first=True),
+        "target": volumes,
+    }
+
+
+class ActivationMapDataset(Dataset):
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        row = self.rows[index]
+        input_ids = torch.tensor(row["input_ids"], dtype=torch.long)
+        attention_mask = torch.ones_like(input_ids)
+        volume = np.load(row["npy_path"])
+        maximum = float(np.max(volume))
+        if maximum <= 0:
+            raise ValueError(f"Activation map is empty: {row['npy_path']}")
+        volume = np.expand_dims(volume / maximum, axis=0).astype(np.float32)
+        return input_ids, attention_mask, torch.from_numpy(volume)
+
+
+def join_blocks_to_maps(
+    experiment_blocks: list[dict],
+    index_rows: list[dict],
+    maps_root: Path | str,
+    *,
+    split: str,
+) -> list[dict]:
+    """Keep rows that have text, a matching map, and the requested split.
+
+    Args:
+        experiment_blocks (list[dict]): Exported experiment-block records.
+        index_rows (list[dict]): Activation-map index rows.
+        maps_root (Path | str): Directory that contains the ``.npy`` files.
+        split (str): ``train``, ``val``, or ``test``.
+
+    Returns:
+        list[dict]: Joined rows with an absolute ``npy_path``.
+    """
+    maps_dir = Path(maps_root)
+    maps_by_key = {
+        (
+            int(row["pmid"]),
+            str(row["table_id"]),
+            str(row["block_id"]),
+        ): row
+        for row in index_rows
+    }
+    joined: list[dict] = []
+    for block in experiment_blocks:
+        if str(block.get("split") or "") != split:
+            continue
+        text = str(block.get("text") or "").strip()
+        if not text:
+            continue
+        key = (
+            int(block["pmid"]),
+            str(block["table_id"]),
+            str(block["block_id"]),
+        )
+        index_row = maps_by_key.get(key)
+        if index_row is None:
+            continue
+        npy_path = maps_dir / index_row["npy_path"]
+        if not npy_path.exists():
+            continue
+        joined.append(
+            {
+                "pmid": key[0],
+                "table_id": key[1],
+                "block_id": key[2],
+                "text": text,
+                "npy_path": str(npy_path),
+                "split": split,
+            }
+        )
+    return joined
+
+
+class Text2BrainDataModule(LightningDataModule):
+    def __init__(self, config: TrainConfig, repo_root: Path | str) -> None:
+        super().__init__()
+        self.config = config
+        self.repo_root = Path(repo_root)
+        self.train_rows: list[dict] = []
+        self.val_rows: list[dict] = []
+        self.test_rows: list[dict] = []
+
+    def setup(self, stage: str | None = None) -> None:
+        blocks_path = resolve_repo_path(
+            self.repo_root, self.config.experiment_blocks_path
+        )
+        index_path = resolve_repo_path(
+            self.repo_root, self.config.activation_index_path
+        )
+        maps_root = resolve_repo_path(
+            self.repo_root, self.config.activation_maps_root
+        )
+        experiment_blocks = read_jsonl(blocks_path)
+        index_rows = read_jsonl(index_path)
+        self.train_rows = join_blocks_to_maps(
+            experiment_blocks, index_rows, maps_root, split="train"
+        )
+        self.val_rows = join_blocks_to_maps(
+            experiment_blocks, index_rows, maps_root, split="val"
+        )
+        self.test_rows = join_blocks_to_maps(
+            experiment_blocks, index_rows, maps_root, split="test"
+        )
+        tokenizer = BertTokenizer.from_pretrained(self.config.pretrained_bert_dir)
+        tokenize_experiment_rows(self.train_rows, tokenizer)
+        tokenize_experiment_rows(self.val_rows, tokenizer)
+        tokenize_experiment_rows(self.test_rows, tokenizer)
+
+    def _dataloader(self, rows: list[dict], *, shuffle: bool) -> DataLoader:
+        num_workers = self.config.num_workers
+        return DataLoader(
+            ActivationMapDataset(rows),
+            batch_size=self.config.batch_size,
+            shuffle=shuffle,
+            num_workers=num_workers,
+            collate_fn=collate_token_volume,
+            persistent_workers=num_workers > 0,
+        )
+
+    def train_dataloader(self) -> DataLoader:
+        return self._dataloader(self.train_rows, shuffle=True)
+
+    def val_dataloader(self) -> DataLoader:
+        return self._dataloader(self.val_rows, shuffle=False)
+
+    def test_dataloader(self) -> DataLoader:
+        return self._dataloader(self.test_rows, shuffle=False)

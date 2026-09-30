@@ -1,0 +1,73 @@
+"""Hyperparameters for text-to-brain training."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+
+class TrainConfig(BaseModel):
+    seed: int = 42
+    batch_size: int = 16
+    encoder_learning_rate: float = 1e-5
+    decoder_learning_rate: float = 3e-2
+    dropout: float = 0.5
+    fc_channels: int = 64
+    decoder_filters: int = 32
+    decoder_input_shape: list[int] = Field(default_factory=lambda: [4, 5, 4])
+    pretrained_bert_dir: str = "allenai/scibert_scivocab_uncased"
+    loss_name: str = "mse"
+    epochs: int = 200
+    early_stopping_patience: int = 20
+    weight_decay: float = 1e-6
+    num_workers: int = 4
+    checkpoint_dir: str = "outputs/text2brain"
+    experiment_blocks_path: str = "data/processed/experiment_blocks.jsonl"
+    activation_index_path: str = "data/processed/activation_maps/index.jsonl"
+    activation_maps_root: str = "data/processed/activation_maps"
+
+
+def load_train_config(path: Path | str) -> TrainConfig:
+    config_path = Path(path)
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    return TrainConfig.model_validate(payload)
+
+
+def resolve_repo_path(repo_root: Path | str, path_value: str | Path) -> Path:
+    path = Path(path_value)
+    if path.is_absolute():
+        return path
+    return Path(repo_root) / path
+
+
+def resolve_resume_checkpoint(
+    checkpoint_dir: Path | str,
+    ckpt_path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> Path | None:
+    """Pick a Lightning checkpoint to resume from.
+
+    An explicit ``ckpt_path`` wins. Otherwise ``last.ckpt`` in ``checkpoint_dir``
+    is used when that file exists.
+
+    Args:
+        checkpoint_dir (Path | str): Directory that holds ``last.ckpt``.
+        ckpt_path (Path | str | None): Optional override, relative to ``repo_root``.
+        repo_root (Path | str | None): Used to resolve a relative ``ckpt_path``.
+
+    Returns:
+        Path | None: Checkpoint to pass to ``Trainer.fit``, or ``None`` to start fresh.
+    """
+    if ckpt_path is not None:
+        path = Path(ckpt_path)
+        if not path.is_absolute() and repo_root is not None:
+            return Path(repo_root) / path
+        return path
+    last_ckpt = Path(checkpoint_dir) / "last.ckpt"
+    if last_ckpt.exists():
+        return last_ckpt
+    return None
+

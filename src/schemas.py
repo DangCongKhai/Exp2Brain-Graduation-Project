@@ -246,3 +246,20 @@ class ExperimentBlockRecord(BaseModel):
     granularity: str = "effect"
     split: str = "train"
     keywords: list[str] = Field(default_factory=list)
+
+
+class ActivationMapIndexRecord(BaseModel):
+    """One cropped activation map written from an experiment block."""
+
+    pmid: int
+    pmcid: int
+    table_id: str
+    block_id: str
+    split: str = "train"
+    coordinate_space: str = "unknown"
+    assumed_mni: bool = False
+    n_coordinates: int = 0
+    n_peaks_in_grid: int = 0
+    n_peaks_out_of_grid: int = 0
+    output_shape: list[int] = Field(default_factory=lambda: [40, 48, 40])
+    npy_path: str = ""

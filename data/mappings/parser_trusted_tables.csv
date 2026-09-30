@@ -1,0 +1,12 @@
+pmid,table_id,reason
+26991559,hbm23184-tbl-0002,NQ used Z-score as x
+26991559,hbm23184-tbl-0003,NQ used Z-score as x
+18797499,pone-0003195-t003,Extract additional mean peaks
+17712786,tbl5,NQ misses one peak that reconciles expected so superset
+22629335,pone-0036838-t006,NQ extracts wrong coordinates
+22535907,BHS106TB2,NQ extracts irrelevant coordinates
+22723888,pone-0038785-t003,Rounding mismatch in both NQ and parser
+22738125,T3,Rounding mismatch in both NQ and parser
+22738125,T4,Rounding mismatch in both NQ and parser
+25583608,t0015,Ignore one additional peak
+23251704,pone-0052267-t001,NQ extracts wrong coordinates

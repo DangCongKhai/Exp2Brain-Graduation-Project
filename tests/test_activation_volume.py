@@ -1,0 +1,105 @@
+"""Cropped 4 mm MNI activation maps from peak coordinates."""
+
+import numpy as np
+from nimare.utils import tal2mni
+
+from src.maps.activation_volume import (
+    CROP_SHAPE,
+    FULL_SHAPE,
+    build_cropped_activation_volume,
+    coordinates_to_mni,
+    crop_activation_volume,
+    millimetres_to_voxel,
+    rasterize_mni_coordinates,
+    voxel_to_millimetres,
+    write_activation_maps,
+)
+from src.models.decoder import BrainDecoder
+import torch
+
+
+def test_crop_activation_volume_has_decoder_shape():
+    full_volume = np.zeros(FULL_SHAPE, dtype=np.float32)
+    cropped = crop_activation_volume(full_volume)
+    assert cropped.shape == CROP_SHAPE
+    assert cropped.shape == (40, 48, 40)
+
+
+def test_mni_peak_on_voxel_center_is_full_grid_maximum():
+    voxel_i, voxel_j, voxel_k = 23, 27, 23
+    peak = voxel_to_millimetres(voxel_i, voxel_j, voxel_k)
+    assert millimetres_to_voxel(*peak) == (voxel_i, voxel_j, voxel_k)
+
+    full_volume, n_in_grid, n_out_of_grid = rasterize_mni_coordinates([peak])
+    assert n_in_grid == 1
+    assert n_out_of_grid == 0
+    assert full_volume.shape == FULL_SHAPE
+    maximum_index = np.unravel_index(int(np.argmax(full_volume)), FULL_SHAPE)
+    assert maximum_index == (voxel_i, voxel_j, voxel_k)
+    assert np.isclose(full_volume[maximum_index], 1.0, atol=1e-5)
+
+
+def test_talairach_peak_moves_relative_to_mni():
+    peak = (0.0, 0.0, 0.0)
+    mni_from_talairach = coordinates_to_mni([peak], "Talairach")[0]
+    expected = tuple(float(value) for value in tal2mni(np.array([peak]))[0])
+    assert mni_from_talairach == expected
+    assert mni_from_talairach != peak
+
+    mni_volume, _, _ = rasterize_mni_coordinates([peak])
+    talairach_volume, _, _ = rasterize_mni_coordinates(
+        coordinates_to_mni([peak], "Talairach")
+    )
+    assert not np.allclose(mni_volume, talairach_volume)
+
+    talairach_maximum = np.unravel_index(int(np.argmax(talairach_volume)), FULL_SHAPE)
+    expected_voxel = millimetres_to_voxel(*expected)
+    assert talairach_maximum == expected_voxel
+
+
+def test_unknown_space_matches_mni_path():
+    peak = voxel_to_millimetres(20, 30, 18)
+    unknown = build_cropped_activation_volume([peak], "unknown")
+    mni = build_cropped_activation_volume([peak], "MNI")
+    assert unknown is not None
+    assert mni is not None
+    unknown_volume, _, _ = unknown
+    mni_volume, _, _ = mni
+    assert np.array_equal(unknown_volume, mni_volume)
+
+
+def test_out_of_grid_peaks_are_skipped():
+    built = build_cropped_activation_volume([(400.0, 400.0, 400.0)], "MNI")
+    assert built is None
+
+
+def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
+    peak = voxel_to_millimetres(23, 27, 23)
+    records = [
+        {
+            "pmid": 123,
+            "pmcid": 456,
+            "table_id": "t1",
+            "block_id": "faces_gt_shapes",
+            "split": "train",
+            "coordinates": [list(peak)],
+            "coordinate_space": "unknown",
+        }
+    ]
+    index_rows = write_activation_maps(records, tmp_path)
+    assert len(index_rows) == 1
+    row = index_rows[0]
+    assert row["assumed_mni"] is True
+    assert row["coordinate_space"] == "unknown"
+    assert row["output_shape"] == [40, 48, 40]
+    npy_path = tmp_path / row["npy_path"]
+    assert npy_path.exists()
+    volume = np.load(npy_path)
+    assert volume.shape == (40, 48, 40)
+    assert volume.dtype == np.float32
+
+
+def test_brain_decoder_matches_cropped_map_shape():
+    decoder = BrainDecoder(64, 1)
+    prediction = decoder(torch.rand(2, 64, 4, 5, 4))
+    assert prediction.shape == (2, 1, 40, 48, 40)
