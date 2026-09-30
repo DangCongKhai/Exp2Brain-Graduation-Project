@@ -1,0 +1,87 @@
+{
+  "n_blocks": 11465,
+  "n_pmids": 3708,
+  "splits": {
+    "train": 8766,
+    "val": 1552,
+    "test": 1147
+  },
+  "n_blocks_original": 11465,
+  "test_ratio": 0.1,
+  "val_ratio": 0.15,
+  "keyword_split": false,
+  "n_pmids_dropped_keyword_overlap": 0,
+  "n_blocks_dropped_keyword_overlap": 0,
+  "n_test_blocks": 1147,
+  "n_val_blocks": 1552,
+  "n_train_blocks": 8766,
+  "parse_metrics": {
+    "n_tables": 6939,
+    "n_exact_match": 6859,
+    "n_tables_failed": 80,
+    "reconciliation_rate": 0.9885,
+    "status_counts": {
+      "exact_match": 6859,
+      "mismatch": 34,
+      "superset": 10,
+      "subset": 35,
+      "no_coords_parsed": 1
+    },
+    "mode_counts": {
+      "single_map": 4677,
+      "label_spans_col": 1088,
+      "headers_label": 114,
+      "label_spans_row": 951,
+      "two_level": 109
+    },
+    "n_parsed_blocks": 11465,
+    "n_llm_structure": 0,
+    "n_llm_structure_exact": 34,
+    "n_llm_structure_cache_hits": 34,
+    "llm_structure": {
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "n_calls": 0,
+      "model": ""
+    },
+    "n_llm_coord_space": 0,
+    "n_llm_coord_space_cache_hits": 424,
+    "llm_coord_space": {
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "n_calls": 0,
+      "model": ""
+    },
+    "parse_time": "61.24 seconds"
+  },
+  "text_metrics": {
+    "n_workers": 1,
+    "n_kept": 11465,
+    "n_rejected": 0,
+    "n_papers": 3708,
+    "n_task_title_rejected": 1,
+    "n_task_retries": 158,
+    "n_table_rewrites": 878,
+    "n_table_name_retries": 6,
+    "n_rewrite_cache_hits": 3230,
+    "llm_rewrite_paper": {
+      "prompt_tokens": 1064602,
+      "completion_tokens": 44188,
+      "total_tokens": 1108790,
+      "n_calls": 636,
+      "model": "qwen/qwen3.5-9b"
+    },
+    "llm_rewrite_table": {
+      "prompt_tokens": 734902,
+      "completion_tokens": 53400,
+      "total_tokens": 788302,
+      "n_calls": 878,
+      "model": "qwen/qwen3.5-9b"
+    },
+    "text_step_time": "19102.88 seconds"
+  },
+  "jsonl": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/processed/experiment_blocks.jsonl",
+  "parquet": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/processed/experiment_blocks.parquet"
+}

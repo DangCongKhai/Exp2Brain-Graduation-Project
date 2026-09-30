@@ -5,27 +5,45 @@ build/
 dist/
 wheels/
 *.egg-info
+**/.DS_Store
 
 # Virtual environments
 .venv
 
-# Ignore neuroquery and pubgetdata
+# Raw corpora (not shipped with this repo)
 neuroquery_data/
 pubget_data/
+nilearn_cache/
 
 # Ignore sandbox file
 sandbox.ipynb
 
-# Pipeline outputs
-data/
-nilearn_cache/
-
 # Ignore .env file
-.env    
+.env
 
 # Ignore local files
 .cursor/*
 
+# Training run artifacts (checkpoints, CSV logs)
+outputs/
 
-# Ignore checkpoints from lightning output
-outputs/**/checkpoints/*
+# Pipeline intermediates. Keep mappings + the exported training table.
+data/quarantine/
+data/processed/activation_maps/
+data/processed/baselines/
+data/processed/blocks_with_text.jsonl
+data/processed/llm_coord_space_cache.json
+data/processed/llm_structure_cache.json
+data/processed/methods_cache/
+data/processed/neuroquery_coords_clean.jsonl
+data/processed/paper_keywords.jsonl
+data/processed/parse_diff.json
+data/processed/parse_metrics.json
+data/processed/parsed_blocks.jsonl
+data/processed/quarantine_summary.jsonl
+data/processed/rewrite_cache/
+data/processed/rewrite_cache_sweep.json
+data/processed/table_inventory.jsonl
+data/processed/text_metrics.json
+data/processed/text_rejected.jsonl
+data/processed/work_queue.jsonl
