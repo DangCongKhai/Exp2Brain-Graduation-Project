@@ -16,7 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.training.config import load_train_config, resolve_repo_path
+from src.training.config import (
+    load_train_config,
+    resolve_repo_path,
+    resolve_resume_checkpoint,
+)
 from src.training.datamodule import Text2BrainDataModule
 from src.training.lightning_module import Text2BrainLightningModule
 
@@ -34,6 +38,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="TrainConfig JSON (default: configs/train_text2brain.json).",
+    )
+    parser.add_argument(
+        "--ckpt-path",
+        type=Path,
+        default=None,
+        help=(
+            "Checkpoint to resume from. Default: <run>/checkpoints/last.ckpt "
+            "when that file exists."
+        ),
     )
     return parser
 
@@ -57,16 +70,20 @@ def main(argv: list[str] | None = None) -> None:
 
     datamodule = Text2BrainDataModule(config, repo_root)
     module = Text2BrainLightningModule(config)
+    checkpoint_dir = run_dir / "checkpoints"
     mse_checkpoint = ModelCheckpoint(
-        dirpath=run_dir / "checkpoints",
-        filename="best_mse",
+        dirpath=checkpoint_dir,
+        filename="best-mse-epoch={epoch}-val_mse={val/mse:.4f}",
+        auto_insert_metric_name=False,
         monitor="val/mse",
         mode="min",
         save_top_k=1,
+        save_last=True,
     )
     corr_checkpoint = ModelCheckpoint(
-        dirpath=run_dir / "checkpoints",
-        filename="best_corr",
+        dirpath=checkpoint_dir,
+        filename="best-corr-epoch={epoch}-val_corr={val/corr:.4f}",
+        auto_insert_metric_name=False,
         monitor="val/corr",
         mode="max",
         save_top_k=1,
@@ -84,7 +101,14 @@ def main(argv: list[str] | None = None) -> None:
         deterministic=True,
         accelerator="auto",
     )
-    trainer.fit(module, datamodule=datamodule)
+    ckpt_path = resolve_resume_checkpoint(
+        checkpoint_dir,
+        args.ckpt_path,
+        repo_root=repo_root,
+    )
+    if ckpt_path is not None:
+        logging.info("Resuming training from %s", ckpt_path)
+    trainer.fit(module, datamodule=datamodule, ckpt_path=ckpt_path)
 
 
 if __name__ == "__main__":

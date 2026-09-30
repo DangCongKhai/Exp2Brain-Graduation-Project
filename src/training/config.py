@@ -40,3 +40,34 @@ def resolve_repo_path(repo_root: Path | str, path_value: str | Path) -> Path:
     if path.is_absolute():
         return path
     return Path(repo_root) / path
+
+
+def resolve_resume_checkpoint(
+    checkpoint_dir: Path | str,
+    ckpt_path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> Path | None:
+    """Pick a Lightning checkpoint to resume from.
+
+    An explicit ``ckpt_path`` wins. Otherwise ``last.ckpt`` in ``checkpoint_dir``
+    is used when that file exists.
+
+    Args:
+        checkpoint_dir (Path | str): Directory that holds ``last.ckpt``.
+        ckpt_path (Path | str | None): Optional override, relative to ``repo_root``.
+        repo_root (Path | str | None): Used to resolve a relative ``ckpt_path``.
+
+    Returns:
+        Path | None: Checkpoint to pass to ``Trainer.fit``, or ``None`` to start fresh.
+    """
+    if ckpt_path is not None:
+        path = Path(ckpt_path)
+        if not path.is_absolute() and repo_root is not None:
+            return Path(repo_root) / path
+        return path
+    last_ckpt = Path(checkpoint_dir) / "last.ckpt"
+    if last_ckpt.exists():
+        return last_ckpt
+    return None
+
