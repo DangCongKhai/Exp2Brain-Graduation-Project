@@ -25,3 +25,7 @@ nilearn_cache/
 
 # Ignore local files
 .cursor/*
+
+
+# Ignore checkpoints from lightning output
+outputs/**/checkpoints/*
