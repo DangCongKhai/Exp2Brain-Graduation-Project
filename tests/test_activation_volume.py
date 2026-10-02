@@ -6,6 +6,7 @@ from nimare.utils import tal2mni
 from src.maps.activation_volume import (
     CROP_SHAPE,
     FULL_SHAPE,
+    apply_brain_mask,
     build_cropped_activation_volume,
     coordinates_to_mni,
     crop_activation_volume,
@@ -73,6 +74,47 @@ def test_out_of_grid_peaks_are_skipped():
     assert built is None
 
 
+def test_apply_brain_mask_zeros_masked_voxels_and_keeps_shape():
+    volume = np.ones(FULL_SHAPE, dtype=np.float32)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    brain_mask[10, 20, 15] = 1.0
+    masked = apply_brain_mask(volume, brain_mask)
+    assert masked.shape == FULL_SHAPE
+    assert masked[10, 20, 15] == 1.0
+    assert float(masked.sum()) == 1.0
+
+
+def test_mask_then_crop_equals_crop_then_mask():
+    volume = np.arange(np.prod(FULL_SHAPE), dtype=np.float32).reshape(FULL_SHAPE)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    brain_mask[5:40, 8:50, 2:40] = 1.0
+    mask_then_crop = crop_activation_volume(apply_brain_mask(volume, brain_mask))
+    crop_then_mask = apply_brain_mask(
+        crop_activation_volume(volume), crop_activation_volume(brain_mask)
+    )
+    assert np.array_equal(mask_then_crop, crop_then_mask)
+
+
+def test_masked_peak_keeps_decoder_shape():
+    peak = voxel_to_millimetres(23, 27, 23)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    brain_mask[20:27, 24:31, 20:27] = 1.0
+    built = build_cropped_activation_volume([peak], "MNI", brain_mask=brain_mask)
+    assert built is not None
+    cropped, n_in_grid, n_out_of_grid = built
+    assert cropped.shape == CROP_SHAPE
+    assert n_in_grid == 1
+    assert n_out_of_grid == 0
+    assert float(np.max(cropped)) > 0
+
+
+def test_volume_all_zero_after_mask_is_skipped():
+    peak = voxel_to_millimetres(23, 27, 23)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    built = build_cropped_activation_volume([peak], "MNI", brain_mask=brain_mask)
+    assert built is None
+
+
 def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
     peak = voxel_to_millimetres(23, 27, 23)
     records = [
@@ -86,7 +128,8 @@ def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
             "coordinate_space": "unknown",
         }
     ]
-    index_rows = write_activation_maps(records, tmp_path)
+    brain_mask = np.ones(FULL_SHAPE, dtype=np.float32)
+    index_rows = write_activation_maps(records, tmp_path, brain_mask=brain_mask)
     assert len(index_rows) == 1
     row = index_rows[0]
     assert row["assumed_mni"] is True
@@ -97,6 +140,12 @@ def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
     volume = np.load(npy_path)
     assert volume.shape == (40, 48, 40)
     assert volume.dtype == np.float32
+    mask_path = tmp_path / "brain_mask.npy"
+    assert mask_path.exists()
+    saved_mask = np.load(mask_path)
+    assert saved_mask.shape == CROP_SHAPE
+    assert saved_mask.dtype == np.float32
+    assert float(saved_mask.min()) == 1.0
 
 
 def test_brain_decoder_matches_cropped_map_shape():

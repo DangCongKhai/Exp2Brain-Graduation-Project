@@ -21,6 +21,7 @@ VOXEL_SIZE_MM = 4.0
 ORIGIN_MM = (-90.0, -126.0, -72.0)
 GAUSSIAN_FWHM_MM = 9.0
 CROP_SLICES = (slice(3, -3), slice(3, -4), slice(None, -6))
+BRAIN_MASK_FILENAME = "brain_mask.npy"
 _FWHM_TO_SIGMA = 2.0 * np.sqrt(2.0 * np.log(2.0))
 
 
@@ -124,6 +125,41 @@ def rasterize_mni_coordinates(
     return volume, n_peaks_in_grid, n_peaks_out_of_grid
 
 
+def full_mni_affine() -> np.ndarray:
+    return np.array(
+        [
+            [VOXEL_SIZE_MM, 0.0, 0.0, ORIGIN_MM[0]],
+            [0.0, VOXEL_SIZE_MM, 0.0, ORIGIN_MM[1]],
+            [0.0, 0.0, VOXEL_SIZE_MM, ORIGIN_MM[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def load_full_brain_mask() -> np.ndarray:
+    """Resample the 4 mm MNI152 brain mask onto the project full grid."""
+    from nilearn.datasets import load_mni152_brain_mask
+    from nilearn.image import resample_img
+
+    source = load_mni152_brain_mask(resolution=4)
+    resampled = resample_img(
+        source,
+        target_affine=full_mni_affine(),
+        target_shape=FULL_SHAPE,
+        interpolation="nearest",
+    )
+    return (np.asanyarray(resampled.dataobj) > 0).astype(np.float32)
+
+
+def apply_brain_mask(volume: np.ndarray, brain_mask: np.ndarray) -> np.ndarray:
+    if volume.shape != brain_mask.shape:
+        raise ValueError(
+            f"Volume shape {volume.shape} does not match mask shape {brain_mask.shape}"
+        )
+    return volume * brain_mask
+
+
 def crop_activation_volume(volume: np.ndarray) -> np.ndarray:
     if volume.shape != FULL_SHAPE:
         raise ValueError(f"Expected full volume {FULL_SHAPE}, got {volume.shape}")
@@ -138,18 +174,22 @@ def build_cropped_activation_volume(
     coordinate_space: str,
     *,
     fwhm_mm: float = GAUSSIAN_FWHM_MM,
+    brain_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int, int] | None:
-    """Rasterize peaks and crop to the decoder target shape.
+    """Rasterize peaks, optionally mask, and crop to the decoder target shape.
 
     Args:
         coordinates (list[list[float]] | list[tuple[float, float, float]]):
             Reported peaks.
         coordinate_space (str): ``MNI``, ``Talairach``, or ``unknown``.
         fwhm_mm (float): Gaussian full width at half maximum.
+        brain_mask (np.ndarray | None): Full-grid mask. ``None`` leaves the
+            rasterized volume unmasked.
 
     Returns:
         tuple[np.ndarray, int, int] | None: Cropped volume and peak counts, or
-        ``None`` when no peak lands inside the full grid.
+        ``None`` when no peak lands inside the full grid or the cropped volume
+        is all zeros after masking.
     """
     mni_coordinates = coordinates_to_mni(coordinates, coordinate_space)
     full_volume, n_peaks_in_grid, n_peaks_out_of_grid = rasterize_mni_coordinates(
@@ -157,11 +197,12 @@ def build_cropped_activation_volume(
     )
     if n_peaks_in_grid == 0:
         return None
-    return (
-        crop_activation_volume(full_volume),
-        n_peaks_in_grid,
-        n_peaks_out_of_grid,
-    )
+    if brain_mask is not None:
+        full_volume = apply_brain_mask(full_volume, brain_mask)
+    cropped = crop_activation_volume(full_volume)
+    if float(np.max(cropped)) <= 0:
+        return None
+    return cropped, n_peaks_in_grid, n_peaks_out_of_grid
 
 
 def activation_map_relative_path(pmid: int, table_id: str, block_id: str) -> Path:
@@ -175,18 +216,26 @@ def _safe_filename_part(value: str) -> str:
 def write_activation_maps(
     records: list[dict[str, Any]],
     output_dir: Path | str,
+    *,
+    brain_mask: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Write one cropped ``.npy`` per block and an index JSONL.
 
     Args:
         records (list[dict[str, Any]]): Experiment-block rows.
         output_dir (Path | str): Directory for maps and ``index.jsonl``.
+        brain_mask (np.ndarray | None): Full-grid mask. ``None`` loads the
+            resampled MNI152 mask.
 
     Returns:
         list[dict[str, Any]]: Index rows that were written.
     """
     maps_dir = Path(output_dir)
     maps_dir.mkdir(parents=True, exist_ok=True)
+    if brain_mask is None:
+        brain_mask = load_full_brain_mask()
+    cropped_mask = crop_activation_volume(brain_mask)
+    np.save(maps_dir / BRAIN_MASK_FILENAME, cropped_mask)
     index_rows: list[dict[str, Any]] = []
     n_skipped_empty = 0
     n_skipped_out_of_grid = 0
@@ -197,7 +246,9 @@ def write_activation_maps(
             n_skipped_empty += 1
             continue
         original_space = normalize_coordinate_space(record.get("coordinate_space"))
-        built = build_cropped_activation_volume(coordinates, original_space)
+        built = build_cropped_activation_volume(
+            coordinates, original_space, brain_mask=brain_mask
+        )
         if built is None:
             n_skipped_out_of_grid += 1
             continue
