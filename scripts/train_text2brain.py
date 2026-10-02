@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     datamodule = Text2BrainDataModule(config, repo_root)
-    module = Text2BrainLightningModule(config)
+    module = Text2BrainLightningModule(config, repo_root)
     checkpoint_dir = run_dir / "checkpoints"
     mse_checkpoint = ModelCheckpoint(
         dirpath=checkpoint_dir,

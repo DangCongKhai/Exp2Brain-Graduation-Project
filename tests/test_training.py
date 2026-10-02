@@ -11,7 +11,7 @@ from src.training.datamodule import (
     collate_token_volume,
     join_blocks_to_maps,
 )
-from src.training.lightning_module import build_loss
+from src.training.lightning_module import build_loss, load_cropped_brain_mask
 from src.training.metrics import mean_pearson_correlation
 
 
@@ -22,6 +22,8 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert config.epochs == 200
     assert config.early_stopping_patience == 20
     assert config.loss_name == "mse"
+    assert config.peak_weight == 10.0
+    assert config.brain_mask_path == "data/processed/activation_maps/brain_mask.npy"
     assert config.decoder_input_shape == [4, 5, 4]
     shipped = load_train_config(
         Path(__file__).resolve().parents[1] / "configs/train_text2brain.json"
@@ -29,6 +31,9 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert shipped.pretrained_bert_dir == "allenai/scibert_scivocab_uncased"
     assert shipped.epochs == 200
     assert shipped.early_stopping_patience == 20
+    assert shipped.loss_name == "brain_masked_mse"
+    assert shipped.peak_weight == 10.0
+    assert shipped.brain_mask_path == "data/processed/activation_maps/brain_mask.npy"
 
     path = tmp_path / "train.json"
     path.write_text(config.model_dump_json(indent=2), encoding="utf-8")
@@ -142,3 +147,59 @@ def test_build_loss_mse_and_pearson():
         torch.arange(16, dtype=torch.float32).reshape(1, 1, 2, 2, 4),
     )
     assert torch.isclose(varied, torch.tensor(1.0), atol=1e-5)
+
+
+def test_pearson_ignores_disagreement_outside_mask():
+    prediction = torch.tensor(
+        [[[[[1.0, 2.0], [3.0, 99.0]], [[4.0, 5.0], [6.0, 88.0]]]]],
+        dtype=torch.float32,
+    )
+    target = torch.tensor(
+        [[[[[1.0, 2.0], [3.0, 0.0]], [[4.0, 5.0], [6.0, 1.0]]]]],
+        dtype=torch.float32,
+    )
+    brain_mask = torch.ones(2, 2, 2)
+    brain_mask[0, 1, 1] = 0
+    brain_mask[1, 1, 1] = 0
+    masked = mean_pearson_correlation(prediction, target, brain_mask)
+    unmasked = mean_pearson_correlation(prediction, target)
+    assert torch.isclose(masked, torch.tensor(1.0), atol=1e-5)
+    assert unmasked < 1.0
+
+
+def test_brain_masked_mse_ignores_error_outside_mask():
+    prediction = torch.zeros(1, 1, 2, 2, 2)
+    target = torch.zeros(1, 1, 2, 2, 2)
+    prediction[0, 0, 0, 0, 0] = 1.0
+    prediction[0, 0, 1, 1, 1] = 5.0
+    brain_mask = torch.zeros(2, 2, 2)
+    brain_mask[0, 0, 0] = 1
+    loss_fn = build_loss("brain_masked_mse")
+    loss = loss_fn(prediction, target, brain_mask)
+    assert torch.isclose(loss, torch.tensor(1.0))
+
+
+def test_peak_weighted_mse_upweights_peak_voxel():
+    prediction = torch.zeros(1, 1, 2, 2, 2)
+    target = torch.zeros(1, 1, 2, 2, 2)
+    target[0, 0, 0, 0, 0] = 1.0
+    mse = build_loss("mse")
+    weighted = build_loss("peak_weighted_mse", peak_weight=10.0)
+    zero_weight = build_loss("peak_weighted_mse", peak_weight=0.0)
+    assert weighted(prediction, target) > mse(prediction, target)
+    assert torch.isclose(zero_weight(prediction, target), mse(prediction, target))
+
+
+def test_load_cropped_brain_mask_reads_npy_and_rejects_missing(tmp_path):
+    mask_path = tmp_path / "brain_mask.npy"
+    np.save(mask_path, np.ones((40, 48, 40), dtype=np.float32))
+    loaded = load_cropped_brain_mask(mask_path)
+    assert loaded.dtype == torch.bool
+    assert loaded.shape == (40, 48, 40)
+    assert bool(loaded.all())
+    try:
+        load_cropped_brain_mask(tmp_path / "missing.npy")
+    except FileNotFoundError as error:
+        assert "Rebuild activation maps" in str(error)
+    else:
+        raise AssertionError("expected FileNotFoundError")

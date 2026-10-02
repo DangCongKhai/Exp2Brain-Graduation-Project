@@ -19,6 +19,7 @@ class TrainConfig(BaseModel):
     decoder_input_shape: list[int] = Field(default_factory=lambda: [4, 5, 4])
     pretrained_bert_dir: str = "allenai/scibert_scivocab_uncased"
     loss_name: str = "mse"
+    peak_weight: float = 10.0
     epochs: int = 200
     early_stopping_patience: int = 20
     weight_decay: float = 1e-6
@@ -27,6 +28,7 @@ class TrainConfig(BaseModel):
     experiment_blocks_path: str = "data/processed/experiment_blocks.jsonl"
     activation_index_path: str = "data/processed/activation_maps/index.jsonl"
     activation_maps_root: str = "data/processed/activation_maps"
+    brain_mask_path: str = "data/processed/activation_maps/brain_mask.npy"
 
 
 def load_train_config(path: Path | str) -> TrainConfig:

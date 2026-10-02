@@ -2,24 +2,79 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from lightning.pytorch import LightningModule
 from transformers import get_linear_schedule_with_warmup
 
+from src.maps.activation_volume import CROP_SHAPE
 from src.models.text2brain_model import Text2BrainModel
-from src.training.config import TrainConfig
+from src.training.config import TrainConfig, resolve_repo_path
 from src.training.metrics import mean_pearson_correlation
 
 
-def build_loss(loss_name: str) -> nn.Module:
+class PeakWeightedMSELoss(nn.Module):
+    def __init__(self, peak_weight: float) -> None:
+        super().__init__()
+        self.peak_weight = peak_weight
+
+    def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        weight = 1.0 + self.peak_weight * target
+        return (weight * (prediction - target) ** 2).mean()
+
+
+class BrainMaskedMSELoss(nn.Module):
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        brain_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        keep = brain_mask.reshape(-1) > 0
+        pred = prediction.reshape(prediction.shape[0], -1)[:, keep]
+        tgt = target.reshape(target.shape[0], -1)[:, keep]
+        return F.mse_loss(pred, tgt)
+
+
+def build_loss(loss_name: str, peak_weight: float = 10.0) -> nn.Module:
     if loss_name == "mse":
         return nn.MSELoss(reduction="mean")
+    if loss_name == "peak_weighted_mse":
+        return PeakWeightedMSELoss(peak_weight)
+    if loss_name == "brain_masked_mse":
+        return BrainMaskedMSELoss()
     raise ValueError(f"Unsupported loss_name: {loss_name}")
 
 
+def load_cropped_brain_mask(
+    brain_mask_path: Path | str,
+    repo_root: Path | str | None = None,
+) -> torch.Tensor:
+    if repo_root is not None:
+        mask_path = resolve_repo_path(repo_root, brain_mask_path)
+    else:
+        mask_path = Path(brain_mask_path)
+    if not mask_path.exists():
+        raise FileNotFoundError(
+            f"Brain mask not found at {mask_path}. "
+            "Rebuild activation maps first (python scripts/build_activation_maps.py)."
+        )
+    mask = np.load(mask_path)
+    if tuple(mask.shape) != CROP_SHAPE:
+        raise ValueError(
+            f"Brain mask shape {mask.shape} does not match cropped map {CROP_SHAPE}"
+        )
+    return torch.from_numpy(np.ascontiguousarray(mask)).bool()
+
+
 class Text2BrainLightningModule(LightningModule):
-    def __init__(self, config: TrainConfig) -> None:
+    def __init__(
+        self, config: TrainConfig, repo_root: Path | str | None = None
+    ) -> None:
         super().__init__()
         self.config = config
         self.save_hyperparameters(config.model_dump())
@@ -31,7 +86,11 @@ class Text2BrainLightningModule(LightningModule):
             drop_p=config.dropout,
             decoder_input_shape=config.decoder_input_shape,
         )
-        self.loss_fn = build_loss(config.loss_name)
+        self.loss_fn = build_loss(config.loss_name, config.peak_weight)
+        self.register_buffer(
+            "brain_mask",
+            load_cropped_brain_mask(config.brain_mask_path, repo_root),
+        )
 
     def forward(
         self, input_ids: torch.Tensor, attention_mask: torch.Tensor
@@ -41,10 +100,19 @@ class Text2BrainLightningModule(LightningModule):
     def _step(self, batch: dict[str, torch.Tensor], stage: str) -> torch.Tensor:
         prediction = self.model(batch["input_ids"], batch["attention_mask"])
         target = batch["target"]
-        loss = self.loss_fn(prediction, target)
-        self.log(f"{stage}/mse", loss, prog_bar=True, on_step=False, on_epoch=True)
+        if isinstance(self.loss_fn, BrainMaskedMSELoss):
+            loss = self.loss_fn(prediction, target, self.brain_mask)
+        else:
+            loss = self.loss_fn(prediction, target)
+        unweighted_mse = F.mse_loss(prediction, target)
+        self.log(f"{stage}/loss", loss, prog_bar=True, on_step=False, on_epoch=True)
+        self.log(
+            f"{stage}/mse", unweighted_mse, prog_bar=True, on_step=False, on_epoch=True
+        )
         if stage != "train":
-            correlation = mean_pearson_correlation(prediction, target)
+            correlation = mean_pearson_correlation(
+                prediction, target, self.brain_mask
+            )
             self.log(
                 f"{stage}/corr",
                 correlation,
