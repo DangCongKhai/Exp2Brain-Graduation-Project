@@ -15,8 +15,7 @@ neuroquery_data/
 pubget_data/
 nilearn_cache/
 
-# Ignore sandbox file
-sandbox.ipynb
+
 
 # Ignore .env file
 .env
