@@ -5,7 +5,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from src.training.config import TrainConfig, load_train_config, resolve_resume_checkpoint
+from src.training.config import (
+    TrainConfig,
+    experiment_run_dir,
+    load_train_config,
+    merge_train_config,
+    resolve_resume_checkpoint,
+)
 from src.training.datamodule import (
     ActivationMapDataset,
     collate_token_volume,
@@ -23,6 +29,8 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert config.early_stopping_patience == 20
     assert config.loss_name == "mse"
     assert config.peak_weight == 10.0
+    assert config.output_activation == "none"
+    assert config.experiment_name == "default"
     assert config.brain_mask_path == "data/processed/activation_maps/brain_mask.npy"
     assert config.decoder_input_shape == [4, 5, 4]
     shipped = load_train_config(
@@ -31,8 +39,10 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert shipped.pretrained_bert_dir == "allenai/scibert_scivocab_uncased"
     assert shipped.epochs == 200
     assert shipped.early_stopping_patience == 20
-    assert shipped.loss_name == "brain_masked_mse"
+    assert shipped.loss_name == "mse"
     assert shipped.peak_weight == 10.0
+    assert shipped.output_activation == "none"
+    assert shipped.experiment_name == "default"
     assert shipped.brain_mask_path == "data/processed/activation_maps/brain_mask.npy"
 
     path = tmp_path / "train.json"
@@ -64,6 +74,23 @@ def test_resolve_resume_checkpoint_prefers_explicit_then_last(tmp_path):
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
     assert resolve_resume_checkpoint(empty_dir) is None
+    assert resolve_resume_checkpoint(checkpoint_dir, no_resume=True) is None
+    assert (
+        resolve_resume_checkpoint(checkpoint_dir, explicit, no_resume=True) == explicit
+    )
+
+
+def test_merge_train_config_sets_experiment_name_and_run_dir(tmp_path):
+    merged = merge_train_config(
+        TrainConfig(),
+        {"output_activation": "sigmoid", "loss_name": "brain_masked_mse"},
+        "sigmoid_brain_masked_mse",
+    )
+    assert merged.experiment_name == "sigmoid_brain_masked_mse"
+    assert merged.output_activation == "sigmoid"
+    assert merged.loss_name == "brain_masked_mse"
+    run_dir = experiment_run_dir(tmp_path, merged.checkpoint_dir, merged.experiment_name, 42)
+    assert run_dir == tmp_path / "outputs/text2brain/sigmoid_brain_masked_mse/seed42"
 
 
 def test_join_blocks_to_maps_keeps_text_and_existing_npy(tmp_path):
@@ -177,6 +204,25 @@ def test_brain_masked_mse_ignores_error_outside_mask():
     loss_fn = build_loss("brain_masked_mse")
     loss = loss_fn(prediction, target, brain_mask)
     assert torch.isclose(loss, torch.tensor(1.0))
+
+
+def test_brain_masked_peak_weighted_mse_uses_mask_and_peak_weight():
+    prediction = torch.zeros(1, 1, 2, 2, 2)
+    target = torch.zeros(1, 1, 2, 2, 2)
+    target[0, 0, 0, 0, 0] = 1.0
+    prediction[0, 0, 1, 1, 1] = 5.0
+    brain_mask = torch.zeros(2, 2, 2)
+    brain_mask[0, 0, 0] = 1
+    masked_mse = build_loss("brain_masked_mse")
+    weighted = build_loss("brain_masked_peak_weighted_mse", peak_weight=10.0)
+    zero_weight = build_loss("brain_masked_peak_weighted_mse", peak_weight=0.0)
+    assert weighted(prediction, target, brain_mask) > masked_mse(
+        prediction, target, brain_mask
+    )
+    assert torch.isclose(
+        zero_weight(prediction, target, brain_mask),
+        masked_mse(prediction, target, brain_mask),
+    )
 
 
 def test_peak_weighted_mse_upweights_peak_voxel():

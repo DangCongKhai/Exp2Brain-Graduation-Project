@@ -17,8 +17,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.training.config import (
+    experiment_run_dir,
     load_train_config,
-    resolve_repo_path,
     resolve_resume_checkpoint,
 )
 from src.training.datamodule import Text2BrainDataModule
@@ -48,6 +48,11 @@ def build_parser() -> argparse.ArgumentParser:
             "when that file exists."
         ),
     )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Do not auto-resume from last.ckpt.",
+    )
     return parser
 
 
@@ -62,7 +67,9 @@ def main(argv: list[str] | None = None) -> None:
 
     seed_everything(config.seed, workers=True)
 
-    run_dir = resolve_repo_path(repo_root, config.checkpoint_dir) / f"seed{config.seed}"
+    run_dir = experiment_run_dir(
+        repo_root, config.checkpoint_dir, config.experiment_name, config.seed
+    )
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "train_config.json").write_text(
         config.model_dump_json(indent=2) + "\n", encoding="utf-8"
@@ -89,7 +96,7 @@ def main(argv: list[str] | None = None) -> None:
         save_top_k=1,
     )
     early_stopping = EarlyStopping(
-        monitor="val/mse",
+        monitor="val/loss",
         mode="min",
         patience=config.early_stopping_patience,
     )
@@ -105,6 +112,7 @@ def main(argv: list[str] | None = None) -> None:
         checkpoint_dir,
         args.ckpt_path,
         repo_root=repo_root,
+        no_resume=args.no_resume,
     )
     if ckpt_path is not None:
         logging.info("Resuming training from %s", ckpt_path)

@@ -15,7 +15,7 @@ from src.maps.activation_volume import (
     voxel_to_millimetres,
     write_activation_maps,
 )
-from src.models.decoder import BrainDecoder
+from src.models.decoder import BrainDecoder, build_output_activation
 import torch
 
 
@@ -152,3 +152,20 @@ def test_brain_decoder_matches_cropped_map_shape():
     decoder = BrainDecoder(64, 1)
     prediction = decoder(torch.rand(2, 64, 4, 5, 4))
     assert prediction.shape == (2, 1, 40, 48, 40)
+
+
+def test_output_activation_ranges():
+    values = torch.tensor([-1.0, 0.5, 2.0])
+    assert torch.equal(build_output_activation("none")(values), values)
+    sigmoid = build_output_activation("sigmoid")(values)
+    assert bool((sigmoid > 0).all() and (sigmoid < 1).all())
+    hardtanh = build_output_activation("hardtanh_0_1")(values)
+    assert float(hardtanh.min()) >= 0.0
+    assert float(hardtanh.max()) <= 1.0
+    for output_activation in ("none", "sigmoid"):
+        prediction = BrainDecoder(64, 1, output_activation=output_activation)(
+            torch.rand(1, 64, 4, 5, 4)
+        )
+        assert prediction.shape == (1, 1, 40, 48, 40)
+        if output_activation == "sigmoid":
+            assert bool((prediction.detach() > 0).all() and (prediction.detach() < 1).all())
