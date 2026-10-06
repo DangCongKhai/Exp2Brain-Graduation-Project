@@ -86,7 +86,7 @@ def destroy_this_instance(*, uploads_ok: bool, keep_alive: bool = False) -> None
     if pod_id:
         logger.info("Deleting RunPod instance %s", pod_id)
         completed = subprocess.run(
-            ["runpodctl", "pod", "delete", pod_id], check=False
+            ["runpodctl", "remove", "pod", pod_id], check=False
         )
         if completed.returncode != 0:
             logger.error("runpodctl failed to delete pod %s", pod_id)
