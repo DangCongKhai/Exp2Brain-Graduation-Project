@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -20,6 +21,8 @@ class TrainConfig(BaseModel):
     pretrained_bert_dir: str = "allenai/scibert_scivocab_uncased"
     loss_name: str = "mse"
     peak_weight: float = 10.0
+    output_activation: Literal["none", "sigmoid"] = "none"
+    experiment_name: str = "default"
     epochs: int = 200
     early_stopping_patience: int = 20
     weight_decay: float = 1e-6
@@ -44,11 +47,30 @@ def resolve_repo_path(repo_root: Path | str, path_value: str | Path) -> Path:
     return Path(repo_root) / path
 
 
+def experiment_run_dir(
+    repo_root: Path | str,
+    checkpoint_dir: str | Path,
+    experiment_name: str,
+    seed: int,
+) -> Path:
+    return resolve_repo_path(repo_root, checkpoint_dir) / experiment_name / f"seed{seed}"
+
+
+def merge_train_config(
+    base: TrainConfig, overlay: dict[str, Any], experiment_name: str
+) -> TrainConfig:
+    payload = base.model_dump()
+    payload.update(overlay)
+    payload["experiment_name"] = experiment_name
+    return TrainConfig.model_validate(payload)
+
+
 def resolve_resume_checkpoint(
     checkpoint_dir: Path | str,
     ckpt_path: Path | str | None = None,
     *,
     repo_root: Path | str | None = None,
+    no_resume: bool = False,
 ) -> Path | None:
     """Pick a Lightning checkpoint to resume from.
 
@@ -59,6 +81,7 @@ def resolve_resume_checkpoint(
         checkpoint_dir (Path | str): Directory that holds ``last.ckpt``.
         ckpt_path (Path | str | None): Optional override, relative to ``repo_root``.
         repo_root (Path | str | None): Used to resolve a relative ``ckpt_path``.
+        no_resume (bool): If True, ignore ``last.ckpt`` unless ``ckpt_path`` is set.
 
     Returns:
         Path | None: Checkpoint to pass to ``Trainer.fit``, or ``None`` to start fresh.
@@ -68,6 +91,8 @@ def resolve_resume_checkpoint(
         if not path.is_absolute() and repo_root is not None:
             return Path(repo_root) / path
         return path
+    if no_resume:
+        return None
     last_ckpt = Path(checkpoint_dir) / "last.ckpt"
     if last_ckpt.exists():
         return last_ckpt

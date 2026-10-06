@@ -34,10 +34,33 @@ class BrainMaskedMSELoss(nn.Module):
         target: torch.Tensor,
         brain_mask: torch.Tensor,
     ) -> torch.Tensor:
-        keep = brain_mask.reshape(-1) > 0
-        pred = prediction.reshape(prediction.shape[0], -1)[:, keep]
-        tgt = target.reshape(target.shape[0], -1)[:, keep]
+        pred, tgt = masked_voxels(prediction, target, brain_mask)
         return F.mse_loss(pred, tgt)
+
+
+class BrainMaskedPeakWeightedMSELoss(nn.Module):
+    def __init__(self, peak_weight: float) -> None:
+        super().__init__()
+        self.peak_weight = peak_weight
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        brain_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        pred, tgt = masked_voxels(prediction, target, brain_mask)
+        weight = 1.0 + self.peak_weight * tgt
+        return (weight * (pred - tgt) ** 2).mean()
+
+
+def masked_voxels(
+    prediction: torch.Tensor, target: torch.Tensor, brain_mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    keep = brain_mask.reshape(-1) > 0
+    pred = prediction.reshape(prediction.shape[0], -1)[:, keep]
+    tgt = target.reshape(target.shape[0], -1)[:, keep]
+    return pred, tgt
 
 
 def build_loss(loss_name: str, peak_weight: float = 10.0) -> nn.Module:
@@ -47,6 +70,8 @@ def build_loss(loss_name: str, peak_weight: float = 10.0) -> nn.Module:
         return PeakWeightedMSELoss(peak_weight)
     if loss_name == "brain_masked_mse":
         return BrainMaskedMSELoss()
+    if loss_name == "brain_masked_peak_weighted_mse":
+        return BrainMaskedPeakWeightedMSELoss(peak_weight)
     raise ValueError(f"Unsupported loss_name: {loss_name}")
 
 
@@ -85,6 +110,7 @@ class Text2BrainLightningModule(LightningModule):
             pretrained_bert_dir=config.pretrained_bert_dir,
             drop_p=config.dropout,
             decoder_input_shape=config.decoder_input_shape,
+            output_activation=config.output_activation,
         )
         self.loss_fn = build_loss(config.loss_name, config.peak_weight)
         self.register_buffer(
@@ -100,7 +126,7 @@ class Text2BrainLightningModule(LightningModule):
     def _step(self, batch: dict[str, torch.Tensor], stage: str) -> torch.Tensor:
         prediction = self.model(batch["input_ids"], batch["attention_mask"])
         target = batch["target"]
-        if isinstance(self.loss_fn, BrainMaskedMSELoss):
+        if isinstance(self.loss_fn, (BrainMaskedMSELoss, BrainMaskedPeakWeightedMSELoss)):
             loss = self.loss_fn(prediction, target, self.brain_mask)
         else:
             loss = self.loss_fn(prediction, target)
