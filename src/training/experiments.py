@@ -67,7 +67,15 @@ def collect_upload_paths(run_dir: Path) -> list[Path]:
 
 def stage_run_for_upload(run_dir: Path, staging_dir: Path) -> Path:
     staging_dir.mkdir(parents=True, exist_ok=True)
-    for path in collect_upload_paths(run_dir):
+    selected = collect_upload_paths(run_dir)
+    logger.info(
+        "Copying %s item(s) from %s to %s: %s",
+        len(selected),
+        run_dir,
+        staging_dir,
+        ", ".join(path.name for path in selected) or "(nothing)",
+    )
+    for path in selected:
         destination = staging_dir / path.name
         if path.is_dir():
             shutil.copytree(path, destination, dirs_exist_ok=True)
@@ -79,12 +87,14 @@ def stage_run_for_upload(run_dir: Path, staging_dir: Path) -> Path:
 def upload_run_dir(staging_dir: Path, hf_repo: str, path_in_repo: str) -> None:
     from huggingface_hub import HfApi
 
+    logger.info("Uploading %s to %s:%s", staging_dir, hf_repo, path_in_repo)
     HfApi().upload_folder(
         folder_path=str(staging_dir),
         repo_id=hf_repo,
         path_in_repo=path_in_repo,
         ignore_patterns=["**/last.ckpt"],
     )
+    logger.info("Finished upload to %s:%s", hf_repo, path_in_repo)
 
 
 def huggingface_settings() -> tuple[str | None, str | None]:
@@ -96,7 +106,10 @@ def huggingface_settings() -> tuple[str | None, str | None]:
 def delete_checkpoints(run_dir: Path) -> None:
     checkpoints_dir = run_dir / "checkpoints"
     if checkpoints_dir.is_dir():
+        logger.info("Deleting %s", checkpoints_dir)
         shutil.rmtree(checkpoints_dir)
+        return
+    logger.info("No checkpoints directory to delete at %s", checkpoints_dir)
 
 
 def destroy_this_instance(*, uploads_ok: bool, keep_alive: bool = False) -> None:
@@ -108,19 +121,25 @@ def destroy_this_instance(*, uploads_ok: bool, keep_alive: bool = False) -> None
         return
     pod_id = os.environ.get("RUNPOD_POD_ID")
     if pod_id:
+        logger.info("Deleting RunPod instance %s", pod_id)
         completed = subprocess.run(
             ["runpodctl", "pod", "delete", pod_id], check=False
         )
         if completed.returncode != 0:
             logger.error("runpodctl failed to delete pod %s", pod_id)
+        else:
+            logger.info("runpodctl delete issued for %s", pod_id)
         return
     vast_id = os.environ.get("CONTAINER_ID")
     if vast_id:
+        logger.info("Destroying Vast instance %s", vast_id)
         completed = subprocess.run(
             ["vastai", "destroy", "instance", vast_id], check=False
         )
         if completed.returncode != 0:
             logger.error("vastai failed to destroy instance %s", vast_id)
+        else:
+            logger.info("vastai destroy issued for %s", vast_id)
         return
     logger.info("Not running on RunPod or Vast; nothing to destroy.")
 
@@ -150,8 +169,12 @@ def start_background_upload(
 
 def wait_for_upload(process: subprocess.Popen | None) -> bool:
     if process is None:
+        logger.info("No upload process to wait for.")
         return False
-    return process.wait() == 0
+    logger.info("Waiting for upload pid %s", process.pid)
+    returncode = process.wait()
+    logger.info("Upload pid %s exited with %s", process.pid, returncode)
+    return returncode == 0
 
 
 def write_experiment_config(config: TrainConfig, path: Path) -> Path:

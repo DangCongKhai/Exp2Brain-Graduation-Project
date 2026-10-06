@@ -71,16 +71,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+        stream=sys.stdout,
+        force=True,
+    )
     args = build_parser().parse_args(argv)
     repo_root = args.repo_root.resolve()
+    logger.info("Starting experiment runner in %s", repo_root)
+    logger.info("keep-alive=%s", args.keep_alive)
     base_config, registry = load_base_and_registry(
         repo_root, args.config, args.experiments
     )
     experiment_names = select_experiment_names(registry, args.only)
+    logger.info(
+        "Will run %s experiment(s): %s",
+        len(experiment_names),
+        ", ".join(experiment_names) or "(none)",
+    )
     token, hf_repo = huggingface_settings()
     can_upload = bool(token and hf_repo)
-    if not can_upload:
+    if can_upload:
+        logger.info("Hugging Face upload enabled for repo %s", hf_repo)
+    else:
         logger.warning(
             "HF_TOKEN or HF_REPO is missing. Skipping Hugging Face upload and "
             "keeping local checkpoints. The instance will not be destroyed."
@@ -92,9 +107,19 @@ def main(argv: list[str] | None = None) -> int:
     training_ok = True
     train_script = repo_root / "scripts/train_text2brain.py"
 
-    for experiment_name in experiment_names:
+    for index, experiment_name in enumerate(experiment_names, start=1):
+        logger.info(
+            "[%s/%s] Preparing %s (output_activation=%s, loss_name=%s)",
+            index,
+            len(experiment_names),
+            experiment_name,
+            registry[experiment_name].get("output_activation"),
+            registry[experiment_name].get("loss_name"),
+        )
         if previous_upload is not None and previous_run_dir is not None:
+            logger.info("Waiting for upload of %s to finish", previous_run_dir)
             if wait_for_upload(previous_upload):
+                logger.info("Upload succeeded for %s; deleting local checkpoints", previous_run_dir)
                 delete_checkpoints(previous_run_dir)
             else:
                 uploads_ok = False
@@ -103,7 +128,11 @@ def main(argv: list[str] | None = None) -> int:
         config = build_experiment_config(base_config, registry, experiment_name)
         config_path = repo_root / "outputs" / "experiment_configs" / f"{experiment_name}.json"
         write_experiment_config(config, config_path)
-        logger.info("Training %s", experiment_name)
+        run_dir = experiment_run_dir(
+            repo_root, config.checkpoint_dir, config.experiment_name, config.seed
+        )
+        logger.info("Wrote config %s", config_path)
+        logger.info("Launching training for %s; run dir %s", experiment_name, run_dir)
         completed = subprocess.run(
             [
                 sys.executable,
@@ -117,37 +146,57 @@ def main(argv: list[str] | None = None) -> int:
             check=False,
         )
         if completed.returncode != 0:
-            logger.error("Training failed for %s", experiment_name)
+            logger.error(
+                "Training failed for %s with exit code %s",
+                experiment_name,
+                completed.returncode,
+            )
             training_ok = False
             uploads_ok = False
             break
+        logger.info("Training finished for %s", experiment_name)
 
-        run_dir = experiment_run_dir(
-            repo_root, config.checkpoint_dir, config.experiment_name, config.seed
-        )
         previous_run_dir = run_dir
         if can_upload:
             staging_dir = run_dir / "_hf_upload"
             stage_run_for_upload(run_dir, staging_dir)
             path_in_repo = f"{config.experiment_name}/seed{config.seed}"
+            logger.info(
+                "Staged %s for upload to %s/%s",
+                staging_dir,
+                hf_repo,
+                path_in_repo,
+            )
             previous_upload = start_background_upload(
                 staging_dir, hf_repo, path_in_repo, cwd=repo_root
             )
+            logger.info("Background upload started (pid %s)", previous_upload.pid)
         else:
+            logger.info("Skipping upload for %s (Hugging Face not configured)", experiment_name)
             previous_upload = None
 
     if previous_upload is not None and previous_run_dir is not None:
+        logger.info("Waiting for last upload of %s to finish", previous_run_dir)
         if wait_for_upload(previous_upload):
+            logger.info("Last upload succeeded; deleting local checkpoints in %s", previous_run_dir)
             delete_checkpoints(previous_run_dir)
         else:
             uploads_ok = False
             logger.error("Upload failed for %s; keeping checkpoints.", previous_run_dir)
 
+    logger.info(
+        "All experiment steps done. training_ok=%s uploads_ok=%s",
+        training_ok,
+        uploads_ok,
+    )
     destroy_this_instance(uploads_ok=uploads_ok, keep_alive=args.keep_alive)
     if not training_ok:
+        logger.error("Exiting with status 1 because training failed.")
         return 1
     if can_upload and not uploads_ok:
+        logger.error("Exiting with status 1 because an upload failed.")
         return 1
+    logger.info("Exiting with status 0.")
     return 0
 
 
