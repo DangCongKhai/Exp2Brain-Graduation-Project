@@ -4,13 +4,13 @@ from pathlib import Path
 
 from src.training.config import load_train_config
 from src.training.experiments import (
+    UPLOAD_IGNORE_PATTERNS,
     build_experiment_config,
-    collect_upload_paths,
     delete_checkpoints,
     destroy_this_instance,
     load_experiment_registry,
     select_experiment_names,
-    stage_run_for_upload,
+    upload_run_dir,
 )
 
 
@@ -43,7 +43,7 @@ def test_build_experiment_config_merges_base_and_overlay():
     assert config.batch_size == base.batch_size
 
 
-def test_collect_and_stage_upload_skips_last_checkpoint(tmp_path):
+def test_upload_run_dir_skips_last_checkpoint_and_delete_keeps_logs(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
     checkpoints = run_dir / "checkpoints"
     logs = run_dir / "logs" / "version_0"
@@ -51,22 +51,20 @@ def test_collect_and_stage_upload_skips_last_checkpoint(tmp_path):
     logs.mkdir(parents=True)
     (run_dir / "train_config.json").write_text("{}", encoding="utf-8")
     (checkpoints / "best-mse.ckpt").write_bytes(b"mse")
-    (checkpoints / "best-corr.ckpt").write_bytes(b"corr")
     (checkpoints / "last.ckpt").write_bytes(b"last")
     (logs / "metrics.csv").write_text("epoch,val/loss\n", encoding="utf-8")
 
-    selected = {path.name for path in collect_upload_paths(run_dir)}
-    assert "last.ckpt" not in selected
-    assert "best-mse.ckpt" in selected
-    assert "best-corr.ckpt" in selected
-    assert "train_config.json" in selected
-    assert "logs" in selected
+    captured: dict[str, object] = {}
 
-    staging = stage_run_for_upload(run_dir, tmp_path / "staging")
-    assert (staging / "best-mse.ckpt").exists()
-    assert (staging / "best-corr.ckpt").exists()
-    assert not (staging / "last.ckpt").exists()
-    assert (staging / "logs" / "version_0" / "metrics.csv").exists()
+    class FakeApi:
+        def upload_folder(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: FakeApi())
+    upload_run_dir(run_dir, "user/repo", "none_mse/seed42")
+    assert captured["folder_path"] == str(run_dir)
+    assert captured["ignore_patterns"] == UPLOAD_IGNORE_PATTERNS
+    assert "**/last.ckpt" in captured["ignore_patterns"]
 
     delete_checkpoints(run_dir)
     assert not checkpoints.exists()

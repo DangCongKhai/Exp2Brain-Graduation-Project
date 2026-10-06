@@ -14,7 +14,7 @@ from src.training.config import TrainConfig, load_train_config, merge_train_conf
 
 logger = logging.getLogger(__name__)
 
-LAST_CHECKPOINT_NAME = "last.ckpt"
+UPLOAD_IGNORE_PATTERNS = ["**/last.ckpt", "**/_hf_upload/**"]
 
 
 def load_experiment_registry(path: Path | str) -> dict[str, dict]:
@@ -47,52 +47,15 @@ def build_experiment_config(
     return merge_train_config(base_config, overlay, experiment_name)
 
 
-def collect_upload_paths(run_dir: Path) -> list[Path]:
-    """best checkpoints, train_config.json, and logs. Skip last.ckpt."""
-    selected: list[Path] = []
-    train_config = run_dir / "train_config.json"
-    if train_config.exists():
-        selected.append(train_config)
-    logs_dir = run_dir / "logs"
-    if logs_dir.is_dir():
-        selected.append(logs_dir)
-    checkpoints_dir = run_dir / "checkpoints"
-    if checkpoints_dir.is_dir():
-        for path in sorted(checkpoints_dir.iterdir()):
-            if path.name == LAST_CHECKPOINT_NAME:
-                continue
-            selected.append(path)
-    return selected
-
-
-def stage_run_for_upload(run_dir: Path, staging_dir: Path) -> Path:
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    selected = collect_upload_paths(run_dir)
-    logger.info(
-        "Copying %s item(s) from %s to %s: %s",
-        len(selected),
-        run_dir,
-        staging_dir,
-        ", ".join(path.name for path in selected) or "(nothing)",
-    )
-    for path in selected:
-        destination = staging_dir / path.name
-        if path.is_dir():
-            shutil.copytree(path, destination, dirs_exist_ok=True)
-        else:
-            shutil.copy2(path, destination)
-    return staging_dir
-
-
-def upload_run_dir(staging_dir: Path, hf_repo: str, path_in_repo: str) -> None:
+def upload_run_dir(run_dir: Path, hf_repo: str, path_in_repo: str) -> None:
     from huggingface_hub import HfApi
 
-    logger.info("Uploading %s to %s:%s", staging_dir, hf_repo, path_in_repo)
+    logger.info("Uploading %s to %s:%s", run_dir, hf_repo, path_in_repo)
     HfApi().upload_folder(
-        folder_path=str(staging_dir),
+        folder_path=str(run_dir),
         repo_id=hf_repo,
         path_in_repo=path_in_repo,
-        ignore_patterns=["**/last.ckpt"],
+        ignore_patterns=UPLOAD_IGNORE_PATTERNS,
     )
     logger.info("Finished upload to %s:%s", hf_repo, path_in_repo)
 
@@ -145,7 +108,7 @@ def destroy_this_instance(*, uploads_ok: bool, keep_alive: bool = False) -> None
 
 
 def start_background_upload(
-    staging_dir: Path,
+    run_dir: Path,
     hf_repo: str,
     path_in_repo: str,
     *,
@@ -160,7 +123,7 @@ def start_background_upload(
             (
                 "from src.training.experiments import upload_run_dir; "
                 "from pathlib import Path; "
-                f"upload_run_dir(Path({str(staging_dir)!r}), {hf_repo!r}, {path_in_repo!r})"
+                f"upload_run_dir(Path({str(run_dir)!r}), {hf_repo!r}, {path_in_repo!r})"
             ),
         ],
         cwd=str(cwd) if cwd is not None else None,

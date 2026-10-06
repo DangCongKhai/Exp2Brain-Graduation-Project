@@ -25,7 +25,6 @@ from src.training.experiments import (
     huggingface_settings,
     load_base_and_registry,
     select_experiment_names,
-    stage_run_for_upload,
     start_background_upload,
     wait_for_upload,
     write_experiment_config,
@@ -158,17 +157,15 @@ def main(argv: list[str] | None = None) -> int:
 
         previous_run_dir = run_dir
         if can_upload:
-            staging_dir = run_dir / "_hf_upload"
-            stage_run_for_upload(run_dir, staging_dir)
             path_in_repo = f"{config.experiment_name}/seed{config.seed}"
             logger.info(
-                "Staged %s for upload to %s/%s",
-                staging_dir,
+                "Uploading %s to %s/%s (skipping last.ckpt)",
+                run_dir,
                 hf_repo,
                 path_in_repo,
             )
             previous_upload = start_background_upload(
-                staging_dir, hf_repo, path_in_repo, cwd=repo_root
+                run_dir, hf_repo, path_in_repo, cwd=repo_root
             )
             logger.info("Background upload started (pid %s)", previous_upload.pid)
         else:
