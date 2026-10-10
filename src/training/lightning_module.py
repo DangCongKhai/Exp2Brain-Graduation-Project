@@ -135,17 +135,16 @@ class Text2BrainLightningModule(LightningModule):
         self.log(
             f"{stage}/mse", unweighted_mse, prog_bar=True, on_step=False, on_epoch=True
         )
-        if stage != "train":
-            correlation = mean_pearson_correlation(
-                prediction, target, self.brain_mask
-            )
-            self.log(
-                f"{stage}/corr",
-                correlation,
-                prog_bar=True,
-                on_step=False,
-                on_epoch=True,
-            )
+        correlation = mean_pearson_correlation(
+            prediction, target, self.brain_mask
+        )
+        self.log(
+            f"{stage}/corr",
+            correlation,
+            prog_bar=True,
+            on_step=False,
+            on_epoch=True,
+        )
         return loss
 
     def training_step(

@@ -18,7 +18,7 @@ from src.training.datamodule import (
     join_blocks_to_maps,
 )
 from src.training.lightning_module import build_loss, load_cropped_brain_mask
-from src.training.metrics import mean_pearson_correlation
+from src.training.metrics import mean_pearson_correlation, pearson_correlations
 
 
 def test_load_train_config_defaults_and_json(tmp_path):
@@ -174,6 +174,23 @@ def test_build_loss_mse_and_pearson():
         torch.arange(16, dtype=torch.float32).reshape(1, 1, 2, 2, 4),
     )
     assert torch.isclose(varied, torch.tensor(1.0), atol=1e-5)
+    per_sample = pearson_correlations(
+        torch.stack(
+            [
+                torch.arange(16, dtype=torch.float32).reshape(1, 2, 2, 4),
+                torch.arange(16, dtype=torch.float32).flip(0).reshape(1, 2, 2, 4),
+            ]
+        ),
+        torch.stack(
+            [
+                torch.arange(16, dtype=torch.float32).reshape(1, 2, 2, 4),
+                torch.arange(16, dtype=torch.float32).reshape(1, 2, 2, 4),
+            ]
+        ),
+    )
+    assert per_sample.shape == (2,)
+    assert torch.isclose(per_sample[0], torch.tensor(1.0), atol=1e-5)
+    assert torch.isclose(per_sample[1], torch.tensor(-1.0), atol=1e-5)
 
 
 def test_pearson_ignores_disagreement_outside_mask():

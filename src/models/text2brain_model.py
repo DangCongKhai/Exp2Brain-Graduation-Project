@@ -45,3 +45,6 @@ class Text2BrainModel(nn.Module):
         out = self.decoder(x)
 
         return out
+    
+    
+        

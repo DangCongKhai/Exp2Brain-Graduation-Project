@@ -22,6 +22,17 @@ class SplitCorrelationSummary(BaseModel):
     n_samples: int
     mean: float
     median: float
+    min: float
+    max: float
+
+
+class SplitPredictionRange(BaseModel):
+    experiment_name: str
+    split: str
+    n_samples: int
+    min: float
+    max: float
+    mean: float
 
 
 def _lightning_version_index(metrics_path: Path) -> int:
@@ -192,7 +203,93 @@ def summarize_correlations(
         n_samples=int(values.size),
         mean=float(np.mean(values)) if values.size else float("nan"),
         median=float(np.median(values)) if values.size else float("nan"),
+        min=float(np.min(values)) if values.size else float("nan"),
+        max=float(np.max(values)) if values.size else float("nan"),
     )
+
+
+def _masked_prediction_voxels(
+    prediction: torch.Tensor, brain_mask: torch.Tensor | None
+) -> torch.Tensor:
+    flat = prediction.reshape(prediction.shape[0], -1)
+    if brain_mask is None:
+        return flat
+    keep = brain_mask.reshape(-1) > 0
+    return flat[:, keep]
+
+
+def _pivot_split_table(
+    rows: list[dict],
+    field_columns: list[tuple[str, str]],
+) -> pd.DataFrame:
+    preferred_splits = ["train", "test"]
+    experiment_order: list[str] = []
+    by_experiment: dict[str, dict[str, dict]] = {}
+    extra_splits: list[str] = []
+    for row in rows:
+        experiment_name = row["experiment_name"]
+        split = row["split"]
+        if experiment_name not in by_experiment:
+            experiment_order.append(experiment_name)
+            by_experiment[experiment_name] = {}
+        by_experiment[experiment_name][split] = row
+        if split not in preferred_splits and split not in extra_splits:
+            extra_splits.append(split)
+    splits = preferred_splits + extra_splits
+    if not rows:
+        columns = ["experiment_name"]
+        for split in preferred_splits:
+            for _, column_suffix in field_columns:
+                columns.append(f"{split}_{column_suffix}")
+        return pd.DataFrame(columns=columns)
+    records: list[dict] = []
+    for experiment_name in experiment_order:
+        record: dict[str, object] = {"experiment_name": experiment_name}
+        for split in splits:
+            payload = by_experiment[experiment_name].get(split)
+            for source_field, column_suffix in field_columns:
+                record[f"{split}_{column_suffix}"] = (
+                    payload[source_field] if payload is not None else None
+                )
+        records.append(record)
+    return pd.DataFrame.from_records(records)
+
+
+def write_experiment_summary_tables(
+    correlation_rows: list[SplitCorrelationSummary],
+    prediction_rows: list[SplitPredictionRange],
+    output_dir: Path | str,
+) -> tuple[Path, Path]:
+    """Write wide train/test correlation and prediction-range CSVs.
+
+    Args:
+        correlation_rows (list[SplitCorrelationSummary]): Per-split Pearson stats.
+        prediction_rows (list[SplitPredictionRange]): Per-split prediction ranges.
+        output_dir (Path | str): Directory for the two CSV files.
+
+    Returns:
+        tuple[Path, Path]: Paths to ``correlation_summary.csv`` and
+        ``prediction_range.csv``.
+    """
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    correlation_path = output / "correlation_summary.csv"
+    prediction_path = output / "prediction_range.csv"
+    _pivot_split_table(
+        [row.model_dump() for row in correlation_rows],
+        [
+            ("n_samples", "n"),
+            ("mean", "mean"),
+            ("median", "median"),
+            ("min", "min"),
+            ("max", "max"),
+        ],
+    ).to_csv(correlation_path, index=False)
+    _pivot_split_table(
+        [row.model_dump() for row in prediction_rows],
+        [("min", "min"), ("max", "max"), ("mean", "mean")],
+    ).to_csv(prediction_path, index=False)
+    return correlation_path, prediction_path
 
 
 def load_trained_module(
@@ -231,28 +328,37 @@ def eval_dataloader_for_split(datamodule, split: str) -> DataLoader:
 
 
 @torch.no_grad()
-def score_split_correlations(
+def score_split(
     module,
     dataloader: DataLoader,
     *,
+    experiment_name: str,
+    split: str,
     device: torch.device | None = None,
-) -> np.ndarray:
-    """Run the model on a split and return one Pearson r per sample.
+) -> tuple[np.ndarray, SplitPredictionRange]:
+    """Run the model on a split; return Pearson r and prediction range.
 
     Args:
         module: Lightning module with ``brain_mask`` and a ``model``.
         dataloader (DataLoader): Batches with ``input_ids``, ``attention_mask``,
             and ``target``.
+        experiment_name (str): Experiment name stored on the range row.
+        split (str): Split name stored on the range row.
         device (torch.device | None): Device for inference. Defaults to the
             module device.
 
     Returns:
-        np.ndarray: Per-sample correlations.
+        tuple[np.ndarray, SplitPredictionRange]: Per-sample correlations and
+        brain-masked prediction min/max/mean.
     """
     module.eval()
     target_device = device or next(module.parameters()).device
     module.to(target_device)
     correlations: list[np.ndarray] = []
+    prediction_min = float("inf")
+    prediction_max = float("-inf")
+    prediction_sum = 0.0
+    prediction_count = 0
     for batch in dataloader:
         input_ids = batch["input_ids"].to(target_device)
         attention_mask = batch["attention_mask"].to(target_device)
@@ -262,9 +368,172 @@ def score_split_correlations(
             prediction, target, module.brain_mask
         )
         correlations.append(batch_correlations.detach().cpu().numpy())
-    if not correlations:
-        return np.zeros((0,), dtype=np.float32)
-    return np.concatenate(correlations, axis=0)
+        voxels = _masked_prediction_voxels(prediction, module.brain_mask)
+        if voxels.numel() == 0:
+            continue
+        prediction_min = min(prediction_min, float(voxels.min().item()))
+        prediction_max = max(prediction_max, float(voxels.max().item()))
+        prediction_sum += float(voxels.sum().item())
+        prediction_count += int(voxels.numel())
+    if correlations:
+        correlation_values = np.concatenate(correlations, axis=0)
+    else:
+        correlation_values = np.zeros((0,), dtype=np.float32)
+    if prediction_count == 0:
+        prediction_min = float("nan")
+        prediction_max = float("nan")
+        prediction_mean = float("nan")
+    else:
+        prediction_mean = prediction_sum / prediction_count
+    prediction_range = SplitPredictionRange(
+        experiment_name=experiment_name,
+        split=split,
+        n_samples=int(correlation_values.size),
+        min=prediction_min,
+        max=prediction_max,
+        mean=prediction_mean,
+    )
+    return correlation_values, prediction_range
+
+
+def score_split_correlations(
+    module,
+    dataloader: DataLoader,
+    *,
+    device: torch.device | None = None,
+) -> np.ndarray:
+    correlations, _ = score_split(
+        module,
+        dataloader,
+        experiment_name="",
+        split="",
+        device=device,
+    )
+    return correlations
+
+
+@torch.no_grad()
+def predict_text_samples(
+    module,
+    rows: list[dict],
+    tokenizer,
+    *,
+    device: torch.device | None = None,
+) -> np.ndarray:
+    """Predict cropped maps from ``{\"text\": ...}`` rows.
+
+    Args:
+        module: Lightning module with a ``model``.
+        rows (list[dict]): Sample dicts that each contain ``text``.
+        tokenizer: SciBERT tokenizer used at train time.
+        device (torch.device | None): Device for inference.
+
+    Returns:
+        np.ndarray: Predicted maps, shape ``(n, 40, 48, 40)``.
+    """
+    from torch.nn.utils.rnn import pad_sequence
+
+    from src.training.datamodule import tokenize_experiment_rows
+
+    tokenized_rows = [dict(row) for row in rows]
+    tokenize_experiment_rows(tokenized_rows, tokenizer)
+    module.eval()
+    target_device = device or next(module.parameters()).device
+    module.to(target_device)
+    input_ids = [
+        torch.tensor(row["input_ids"], dtype=torch.long) for row in tokenized_rows
+    ]
+    attention_masks = [torch.ones_like(ids) for ids in input_ids]
+    batched_ids = pad_sequence(input_ids, batch_first=True).to(target_device)
+    batched_masks = pad_sequence(attention_masks, batch_first=True).to(target_device)
+    prediction = module.model(batched_ids, batched_masks)
+    volumes = prediction.detach().cpu().numpy()
+    if volumes.ndim == 5 and volumes.shape[1] == 1:
+        volumes = volumes[:, 0]
+    return volumes
+
+
+def plot_predicted_maps(
+    volumes: np.ndarray,
+    titles: list[str],
+    *,
+    output_path: Path | str | None = None,
+    max_title_length: int = 60,
+) -> list:
+    """Plot each predicted map as a nilearn glass brain and ortho stat map.
+
+    Color limits are shared across the batch. ``vmax`` is the batch maximum so
+    low-amplitude predictions stay visible; threshold is 0.15 of that max,
+    matching the sandbox 0.15 cutoff on a 0-1 scale.
+    """
+    import nibabel as nib
+    from nilearn import plotting
+
+    from src.maps.activation_volume import cropped_mni_affine
+
+    maps = np.asarray(volumes)
+    if maps.ndim == 3:
+        maps = maps[np.newaxis, ...]
+    n_samples = maps.shape[0]
+    map_min = float(np.min(maps)) if maps.size else 0.0
+    vmax = float(np.max(maps)) if maps.size else 1.0
+    vmin = 0.0 if map_min >= 0.0 else map_min
+    threshold = 0.15 * vmax if vmax > 0 else 0.0
+    affine = cropped_mni_affine()
+    images = [
+        nib.Nifti1Image(maps[sample_index].astype(np.float32), affine)
+        for sample_index in range(n_samples)
+    ]
+    cut_coords = None
+    if images:
+        cut_coords = plotting.find_xyz_cut_coords(images[0])
+    displays = []
+    for sample_index, image in enumerate(images):
+        title = (
+            titles[sample_index]
+            if sample_index < len(titles)
+            else f"sample {sample_index}"
+        )
+        if len(title) > max_title_length:
+            title = title[: max_title_length - 1] + "…"
+        glass_display = plotting.plot_glass_brain(
+            image,
+            display_mode="lyrz",
+            colorbar=True,
+            cmap="hot",
+            vmin=vmin,
+            vmax=vmax,
+            threshold=threshold,
+            plot_abs=False,
+            title=title,
+            figure=plt.figure(figsize=(14, 3.4)),
+        )
+        displays.append(glass_display)
+        try:
+            ortho_display = plotting.plot_stat_map(
+                image,
+                display_mode="ortho",
+                cut_coords=cut_coords,
+                colorbar=True,
+                cmap="hot",
+                vmin=vmin,
+                vmax=vmax,
+                threshold=threshold,
+                title=title,
+                figure=plt.figure(figsize=(10, 3.2)),
+            )
+            displays.append(ortho_display)
+        except Exception as error:
+            print(f"Orthogonal view skipped for {title}: {error}")
+    if output_path is not None:
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        for display_index, display in enumerate(displays):
+            display.savefig(
+                output.with_name(f"{output.stem}_{display_index}{output.suffix}"),
+                dpi=150,
+            )
+    return displays
 
 
 def load_run_config(run_dir: Path | str) -> TrainConfig:

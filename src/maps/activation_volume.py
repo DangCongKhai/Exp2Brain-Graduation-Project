@@ -137,6 +137,25 @@ def full_mni_affine() -> np.ndarray:
     )
 
 
+def cropped_mni_affine() -> np.ndarray:
+    """Affine of the cropped 4 mm grid, mapping voxel index to MNI millimetres."""
+    start_voxel = [
+        0 if crop_slice.start is None else int(crop_slice.start)
+        for crop_slice in CROP_SLICES
+    ]
+    origin = [
+        ORIGIN_MM[axis] + VOXEL_SIZE_MM * start_voxel[axis] for axis in range(3)
+    ]
+    affine = np.eye(4, dtype=np.float64)
+    affine[0, 0] = VOXEL_SIZE_MM
+    affine[1, 1] = VOXEL_SIZE_MM
+    affine[2, 2] = VOXEL_SIZE_MM
+    affine[0, 3] = origin[0]
+    affine[1, 3] = origin[1]
+    affine[2, 3] = origin[2]
+    return affine
+
+
 def load_full_brain_mask() -> np.ndarray:
     """Resample the 4 mm MNI152 brain mask onto the project full grid."""
     from nilearn.datasets import load_mni152_brain_mask

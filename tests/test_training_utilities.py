@@ -12,13 +12,19 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.training.utilities import (
+    SplitCorrelationSummary,
+    SplitPredictionRange,
     eval_dataloader_for_split,
     find_best_corr_checkpoint,
     find_latest_metrics_csv,
     plot_correlation_distribution,
     plot_learning_curves,
+    plot_predicted_maps,
+    predict_text_samples,
+    score_split,
     score_split_correlations,
     summarize_correlations,
+    write_experiment_summary_tables,
 )
 
 
@@ -68,6 +74,8 @@ def test_plot_learning_curves_and_correlation_distribution(tmp_path):
     assert summary.n_samples == 5
     assert abs(summary.mean - float(np.mean(correlations))) < 1e-9
     assert abs(summary.median - float(np.median(correlations))) < 1e-9
+    assert abs(summary.min - float(np.min(correlations))) < 1e-9
+    assert abs(summary.max - float(np.max(correlations))) < 1e-9
 
 
 def test_eval_dataloader_for_split_does_not_shuffle_train():
@@ -126,3 +134,147 @@ def test_score_split_correlations_returns_one_value_per_sample():
     assert np.isclose(correlations[0], 1.0)
     assert np.isclose(correlations[1], 1.0)
     assert np.isclose(correlations[2], -1.0)
+    _, prediction_range = score_split(
+        TinyModule(),
+        dataloader,
+        experiment_name="none_mse",
+        split="train",
+    )
+    assert prediction_range.n_samples == 3
+    assert np.isclose(prediction_range.min, 0.0)
+    assert np.isclose(prediction_range.max, 7.0)
+    assert np.isclose(prediction_range.mean, 3.5)
+
+
+def test_write_experiment_summary_tables(tmp_path):
+    correlation_rows = [
+        SplitCorrelationSummary(
+            experiment_name="none_mse",
+            split="train",
+            n_samples=5,
+            mean=0.2,
+            median=0.1,
+            min=-0.1,
+            max=0.5,
+        ),
+        SplitCorrelationSummary(
+            experiment_name="none_mse",
+            split="test",
+            n_samples=2,
+            mean=0.1,
+            median=0.1,
+            min=0.0,
+            max=0.2,
+        ),
+        SplitCorrelationSummary(
+            experiment_name="sigmoid_mse",
+            split="train",
+            n_samples=1,
+            mean=0.3,
+            median=0.3,
+            min=0.3,
+            max=0.3,
+        ),
+    ]
+    prediction_rows = [
+        SplitPredictionRange(
+            experiment_name="none_mse",
+            split="train",
+            n_samples=5,
+            min=0.0,
+            max=1.0,
+            mean=0.2,
+        ),
+        SplitPredictionRange(
+            experiment_name="none_mse",
+            split="test",
+            n_samples=2,
+            min=-0.1,
+            max=0.4,
+            mean=0.05,
+        ),
+        SplitPredictionRange(
+            experiment_name="sigmoid_mse",
+            split="train",
+            n_samples=1,
+            min=0.0,
+            max=0.5,
+            mean=0.2,
+        ),
+    ]
+    correlation_path, prediction_path = write_experiment_summary_tables(
+        correlation_rows, prediction_rows, tmp_path
+    )
+    correlation_table = pd.read_csv(correlation_path)
+    prediction_table = pd.read_csv(prediction_path)
+    assert list(correlation_table.columns) == [
+        "experiment_name",
+        "train_n",
+        "train_mean",
+        "train_median",
+        "train_min",
+        "train_max",
+        "test_n",
+        "test_mean",
+        "test_median",
+        "test_min",
+        "test_max",
+    ]
+    assert list(prediction_table.columns) == [
+        "experiment_name",
+        "train_min",
+        "train_max",
+        "train_mean",
+        "test_min",
+        "test_max",
+        "test_mean",
+    ]
+    none_mse = correlation_table.set_index("experiment_name").loc["none_mse"]
+    assert none_mse["train_n"] == 5
+    assert none_mse["test_max"] == 0.2
+    sigmoid = prediction_table.set_index("experiment_name").loc["sigmoid_mse"]
+    assert sigmoid["train_max"] == 0.5
+    assert pd.isna(sigmoid["test_min"])
+
+
+def test_plot_predicted_maps_and_predict_text_samples(tmp_path):
+    volumes = np.zeros((2, 40, 48, 40), dtype=np.float32)
+    volumes[0, 20, 24, 20] = 1.0
+    volumes[1, 20, 24, 20] = 0.4
+    output_path = tmp_path / "sample_maps.png"
+    displays = plot_predicted_maps(
+        volumes,
+        ["False-belief tale vs mechanistic taile", "False-belief story vs mechanistic story"],
+        output_path=output_path,
+    )
+    saved = list(tmp_path.glob("sample_maps_*.png"))
+    assert saved
+    assert len(displays) >= 2
+    for display in displays:
+        display.close()
+
+    class TinyModel(torch.nn.Module):
+        def forward(self, input_ids, attention_mask):
+            del attention_mask
+            batch_size = input_ids.shape[0]
+            ramp = torch.arange(8, dtype=torch.float32).reshape(1, 1, 2, 2, 2)
+            return ramp.expand(batch_size, -1, -1, -1, -1)
+
+    class TinyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = TinyModel()
+            self.unused = torch.nn.Parameter(torch.zeros(1))
+
+    class FakeTokenizer:
+        def encode(self, text, add_special_tokens=True, truncation=True, max_length=512):
+            del add_special_tokens, truncation, max_length
+            return [101, hash(text) % 100, 102]
+
+    predicted = predict_text_samples(
+        TinyModule(),
+        [{"text": "tale"}, {"text": "story"}],
+        FakeTokenizer(),
+    )
+    assert predicted.shape == (2, 2, 2, 2)
+    assert np.allclose(predicted[0], np.arange(8).reshape(2, 2, 2))
