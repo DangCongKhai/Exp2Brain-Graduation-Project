@@ -8,7 +8,7 @@
     "lr_schedule": "constant",
     "train_subset_size": 1024,
     "encoder_learning_rate": 1e-5,
-    "decoder_learning_rate": 1e-4
+    "decoder_learning_rate": 1e-2
   },
   "overfit_subset1024_peak_weighted_mse": {
     "output_activation": "none",
@@ -19,7 +19,7 @@
     "lr_schedule": "constant",
     "train_subset_size": 1024,
     "encoder_learning_rate": 1e-5,
-    "decoder_learning_rate": 1e-4
+    "decoder_learning_rate": 1e-2
   },
   "overfit_full_mse": {
     "output_activation": "none",
