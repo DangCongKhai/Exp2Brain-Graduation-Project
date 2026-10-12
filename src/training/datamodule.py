@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import numpy as np
@@ -65,6 +66,49 @@ class ActivationMapDataset(Dataset):
         return input_ids, attention_mask, torch.from_numpy(volume)
 
 
+def select_train_subset(rows: list[dict], subset_size: int, seed: int) -> list[dict]:
+    """Shuffle training rows with ``seed`` and keep ``subset_size`` of them.
+
+    The same seed and the same input order always return the same rows.
+    A subset that covers every row keeps the original order.
+
+    Args:
+        rows (list[dict]): Joined training rows in blocks-file order.
+        subset_size (int): Number of rows to keep. Must be at least 1.
+        seed (int): Shuffle seed.
+
+    Returns:
+        list[dict]: Selected training rows.
+    """
+    if subset_size < 1:
+        raise ValueError(f"train_subset_size must be at least 1, got {subset_size}")
+    if subset_size >= len(rows):
+        return list(rows)
+    chosen = list(rows)
+    random.Random(seed).shuffle(chosen)
+    return chosen[:subset_size]
+
+
+def train_subset_manifest_records(rows: list[dict]) -> list[dict]:
+    """Keep the identity and peak count of each selected training row.
+
+    Args:
+        rows (list[dict]): Training rows that include peak counts.
+
+    Returns:
+        list[dict]: Records written to ``train_subset.jsonl``.
+    """
+    return [
+        {
+            "pmid": int(row["pmid"]),
+            "table_id": str(row["table_id"]),
+            "block_id": str(row["block_id"]),
+            "n_peaks_in_grid": int(row.get("n_peaks_in_grid") or 0),
+        }
+        for row in rows
+    ]
+
+
 def join_blocks_to_maps(
     experiment_blocks: list[dict],
     index_rows: list[dict],
@@ -118,6 +162,7 @@ def join_blocks_to_maps(
                 "text": text,
                 "npy_path": str(npy_path),
                 "split": split,
+                "n_peaks_in_grid": int(index_row.get("n_peaks_in_grid") or 0),
             }
         )
     return joined
@@ -147,6 +192,12 @@ class Text2BrainDataModule(LightningDataModule):
         self.train_rows = join_blocks_to_maps(
             experiment_blocks, index_rows, maps_root, split="train"
         )
+        if self.config.train_subset_size is not None:
+            self.train_rows = select_train_subset(
+                self.train_rows,
+                self.config.train_subset_size,
+                self.config.seed,
+            )
         self.val_rows = join_blocks_to_maps(
             experiment_blocks, index_rows, maps_root, split="val"
         )

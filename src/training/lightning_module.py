@@ -63,6 +63,40 @@ def masked_voxels(
     return pred, tgt
 
 
+def learning_rate_schedule(optimizer, lr_schedule: str, total_steps: int):
+    """Return AdamW alone, or AdamW with linear warmup.
+
+    ``constant`` leaves the learning rates in the optimizer unchanged for
+    every step. ``linear_warmup`` warms up for one third of ``total_steps``
+    and then decays to zero.
+
+    Args:
+        optimizer: Optimizer whose learning rates are already set.
+        lr_schedule (str): ``constant`` or ``linear_warmup``.
+        total_steps (int): Optimizer steps across the whole fit.
+
+    Returns:
+        Optimizer or a Lightning optimizer-config dict.
+    """
+    if lr_schedule == "constant":
+        return optimizer
+    if lr_schedule != "linear_warmup":
+        raise ValueError(f"Unsupported lr_schedule: {lr_schedule}")
+    warmup_steps = max(int(total_steps) // 3, 0)
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=warmup_steps,
+        num_training_steps=max(int(total_steps), 1),
+    )
+    return {
+        "optimizer": optimizer,
+        "lr_scheduler": {
+            "scheduler": scheduler,
+            "interval": "step",
+        },
+    }
+
+
 def build_loss(loss_name: str, peak_weight: float = 10.0) -> nn.Module:
     if loss_name == "mse":
         return nn.MSELoss(reduction="mean")
@@ -177,17 +211,8 @@ class Text2BrainLightningModule(LightningModule):
             ],
             weight_decay=self.config.weight_decay,
         )
-        total_steps = int(self.trainer.estimated_stepping_batches)
-        warmup_steps = max(total_steps // 3, 0)
-        scheduler = get_linear_schedule_with_warmup(
+        return learning_rate_schedule(
             optimizer,
-            num_warmup_steps=warmup_steps,
-            num_training_steps=max(total_steps, 1),
+            self.config.lr_schedule,
+            total_steps=int(self.trainer.estimated_stepping_batches),
         )
-        return {
-            "optimizer": optimizer,
-            "lr_scheduler": {
-                "scheduler": scheduler,
-                "interval": "step",
-            },
-        }

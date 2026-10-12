@@ -14,7 +14,7 @@ from src.training.config import TrainConfig, load_train_config, merge_train_conf
 
 logger = logging.getLogger(__name__)
 
-UPLOAD_IGNORE_PATTERNS = ["**/last.ckpt", "**/_hf_upload/**"]
+UPLOAD_IGNORE_PATTERNS = ["**/_hf_upload/**"]
 
 
 def load_experiment_registry(path: Path | str) -> dict[str, dict]:
@@ -75,12 +75,20 @@ def delete_checkpoints(run_dir: Path) -> None:
     logger.info("No checkpoints directory to delete at %s", checkpoints_dir)
 
 
-def destroy_this_instance(*, uploads_ok: bool, keep_alive: bool = False) -> None:
+def destroy_this_instance(
+    *,
+    uploads_ok: bool,
+    keep_alive: bool = False,
+    analysis_ok: bool = True,
+) -> None:
     if keep_alive:
         logger.info("Keeping the instance alive (--keep-alive).")
         return
     if not uploads_ok:
         logger.warning("Skipping destroy because uploads did not all succeed.")
+        return
+    if not analysis_ok:
+        logger.warning("Skipping destroy because analysis did not succeed.")
         return
     pod_id = os.environ.get("RUNPOD_POD_ID")
     if pod_id:

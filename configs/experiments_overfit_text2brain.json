@@ -1,0 +1,44 @@
+{
+  "overfit_subset1024_mse": {
+    "output_activation": "none",
+    "loss_name": "mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 1024,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-4
+  },
+  "overfit_subset1024_peak_weighted_mse": {
+    "output_activation": "none",
+    "loss_name": "peak_weighted_mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 1024,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-4
+  },
+  "overfit_full_mse": {
+    "output_activation": "none",
+    "loss_name": "mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-4
+  },
+  "overfit_full_peak_weighted_mse": {
+    "output_activation": "none",
+    "loss_name": "peak_weighted_mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-4
+  }
+}

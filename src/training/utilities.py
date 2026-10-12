@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -67,6 +68,51 @@ def find_best_corr_checkpoint(run_dir: Path | str) -> Path | None:
     if not matches:
         return None
     return matches[-1]
+
+
+def find_last_checkpoint(run_dir: Path | str) -> Path | None:
+    path = Path(run_dir) / "checkpoints" / "last.ckpt"
+    if path.is_file():
+        return path
+    return None
+
+
+def find_named_checkpoint(run_dir: Path | str, checkpoint_name: str) -> Path | None:
+    """Resolve ``best-corr`` or ``last`` inside a run directory.
+
+    Args:
+        run_dir (Path | str): Experiment run directory.
+        checkpoint_name (str): ``best-corr`` or ``last``.
+
+    Returns:
+        Path | None: Checkpoint file, or ``None`` when it is missing.
+    """
+    if checkpoint_name == "best-corr":
+        return find_best_corr_checkpoint(run_dir)
+    if checkpoint_name == "last":
+        return find_last_checkpoint(run_dir)
+    raise ValueError(f"Unsupported checkpoint name: {checkpoint_name}")
+
+
+def checkpoint_output_dir(run_dir: Path | str, checkpoint_name: str) -> Path:
+    """Directory for plots and summaries of one checkpoint.
+
+    Best validation correlation stays in ``analysis/``. The final weights
+    go in ``analysis/last/`` so the two scores are not overwritten.
+
+    Args:
+        run_dir (Path | str): Experiment run directory.
+        checkpoint_name (str): ``best-corr`` or ``last``.
+
+    Returns:
+        Path: Output directory for that checkpoint.
+    """
+    analysis_dir = Path(run_dir) / "analysis"
+    if checkpoint_name == "best-corr":
+        return analysis_dir
+    if checkpoint_name == "last":
+        return analysis_dir / "last"
+    raise ValueError(f"Unsupported checkpoint name: {checkpoint_name}")
 
 
 def load_experiment_metrics(metrics_path: Path | str) -> pd.DataFrame:
@@ -185,6 +231,118 @@ def plot_correlation_distribution(
     axis.set_ylabel("Count")
     axis.set_title(title or "Correlation distribution")
     axis.legend(fontsize=8)
+    fig.tight_layout()
+    if output_path is not None:
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output, dpi=150, bbox_inches="tight")
+    return fig
+
+
+PEAK_COUNT_BIN_EDGES = (1, 2, 3, 4, 5, 6, 11, 21, 51)
+PEAK_COUNT_BIN_LABELS = (
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6-10",
+    "11-20",
+    "21-50",
+    "51+",
+)
+
+
+def group_correlations_by_peak_count(
+    correlations: np.ndarray,
+    peak_counts: np.ndarray,
+) -> list[tuple[str, np.ndarray]]:
+    """Group Pearson r by how many peaks fell inside the MNI grid.
+
+    Bins are 1, 2, 3, 4, 5, 6-10, 11-20, 21-50, and 51+. Counts below 1
+    are kept in a separate ``<1`` group. Empty bins are omitted.
+
+    Args:
+        correlations (np.ndarray): One Pearson r per experiment block.
+        peak_counts (np.ndarray): In-grid peak counts, same order and length.
+
+    Returns:
+        list[tuple[str, np.ndarray]]: Bin label and the correlations in that bin.
+    """
+    correlation_values = np.asarray(correlations, dtype=np.float64).reshape(-1)
+    counts = np.asarray(peak_counts).reshape(-1)
+    if correlation_values.shape != counts.shape:
+        raise ValueError(
+            "correlations and peak_counts must have the same length, "
+            f"got {correlation_values.size} and {counts.size}"
+        )
+    bin_index = np.digitize(counts, PEAK_COUNT_BIN_EDGES, right=False)
+    groups: list[tuple[str, np.ndarray]] = []
+    below_one = bin_index == 0
+    if np.any(below_one):
+        groups.append(("<1", correlation_values[below_one]))
+    for label_index, label in enumerate(PEAK_COUNT_BIN_LABELS, start=1):
+        in_bin = bin_index == label_index
+        if np.any(in_bin):
+            groups.append((label, correlation_values[in_bin]))
+    return groups
+
+
+def count_peak_bins(peak_counts: np.ndarray) -> list[tuple[str, int]]:
+    """Count blocks in each in-grid peak bin.
+
+    Bins match ``group_correlations_by_peak_count``. Empty bins are omitted.
+
+    Args:
+        peak_counts (np.ndarray): In-grid peak counts, one per block.
+
+    Returns:
+        list[tuple[str, int]]: Bin label and how many blocks fell in it.
+    """
+    counts = np.asarray(peak_counts).reshape(-1)
+    placeholder = np.zeros(counts.shape, dtype=np.float64)
+    return [
+        (label, int(values.size))
+        for label, values in group_correlations_by_peak_count(placeholder, counts)
+    ]
+
+
+def plot_correlation_by_peak_count(
+    correlations: np.ndarray,
+    peak_counts: np.ndarray,
+    *,
+    title: str | None = None,
+    output_path: Path | str | None = None,
+) -> Figure:
+    """Box plot of Pearson r against in-grid peak count.
+
+    Each box is the correlation distribution for one peak-count bin. The x
+    tick shows the bin and how many blocks fell in it.
+
+    Args:
+        correlations (np.ndarray): One Pearson r per experiment block.
+        peak_counts (np.ndarray): In-grid peak counts, same order and length.
+        title (str | None): Figure title.
+        output_path (Path | str | None): Optional PNG path.
+
+    Returns:
+        Figure: Matplotlib figure.
+    """
+    groups = group_correlations_by_peak_count(correlations, peak_counts)
+    fig, axis = plt.subplots(figsize=(9, 4.5))
+    if groups:
+        axis.boxplot(
+            [values for _, values in groups],
+            showfliers=False,
+        )
+        axis.set_xticks(range(1, len(groups) + 1))
+        axis.set_xticklabels(
+            [f"{label}\nn={values.size}" for label, values in groups]
+        )
+    axis.axhline(0, color="0.7", linewidth=0.8)
+    axis.set_xlabel("Peaks in grid")
+    axis.set_ylabel("Pearson r")
+    axis.set_title(title or "Pearson r by peak count")
     fig.tight_layout()
     if output_path is not None:
         output = Path(output_path)
@@ -453,6 +611,21 @@ def predict_text_samples(
     return volumes
 
 
+def predicted_map_file_stem(sample_index: int, title: str) -> str:
+    """Build a filesystem-safe stem from a sample index and title.
+
+    Args:
+        sample_index (int): Position of the sample in the plotted batch.
+        title (str): Contrast or experiment text used as the figure title.
+
+    Returns:
+        str: Stem such as ``00_false_belief_tale_vs_mechanistic_tale``.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")
+    slug = slug[:60].rstrip("_") or "sample"
+    return f"{sample_index:02d}_{slug}"
+
+
 def plot_predicted_maps(
     volumes: np.ndarray,
     titles: list[str],
@@ -465,6 +638,9 @@ def plot_predicted_maps(
     Color limits are shared across the batch. ``vmax`` is the batch maximum so
     low-amplitude predictions stay visible; threshold is 0.15 of that max,
     matching the sandbox 0.15 cutoff on a 0-1 scale.
+
+    ``output_path`` is a directory. Each sample is written as
+    ``{index}_{title}_glass_brain.png`` and ``{index}_{title}_ortho.png``.
     """
     import nibabel as nib
     from nilearn import plotting
@@ -487,13 +663,18 @@ def plot_predicted_maps(
     cut_coords = None
     if images:
         cut_coords = plotting.find_xyz_cut_coords(images[0])
+    output_dir = None
+    if output_path is not None:
+        output_dir = Path(output_path)
+        output_dir.mkdir(parents=True, exist_ok=True)
     displays = []
     for sample_index, image in enumerate(images):
-        title = (
+        raw_title = (
             titles[sample_index]
             if sample_index < len(titles)
             else f"sample {sample_index}"
         )
+        title = raw_title
         if len(title) > max_title_length:
             title = title[: max_title_length - 1] + "…"
         glass_display = plotting.plot_glass_brain(
@@ -509,6 +690,7 @@ def plot_predicted_maps(
             figure=plt.figure(figsize=(14, 3.4)),
         )
         displays.append(glass_display)
+        ortho_display = None
         try:
             ortho_display = plotting.plot_stat_map(
                 image,
@@ -525,14 +707,17 @@ def plot_predicted_maps(
             displays.append(ortho_display)
         except Exception as error:
             print(f"Orthogonal view skipped for {title}: {error}")
-    if output_path is not None:
-        output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        for display_index, display in enumerate(displays):
-            display.savefig(
-                output.with_name(f"{output.stem}_{display_index}{output.suffix}"),
+        if output_dir is not None:
+            file_stem = predicted_map_file_stem(sample_index, raw_title)
+            glass_display.savefig(
+                output_dir / f"{file_stem}_glass_brain.png",
                 dpi=150,
             )
+            if ortho_display is not None:
+                ortho_display.savefig(
+                    output_dir / f"{file_stem}_ortho.png",
+                    dpi=150,
+                )
     return displays
 
 

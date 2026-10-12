@@ -16,13 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.inventory import write_jsonl
 from src.training.config import (
+    TrainConfig,
     experiment_run_dir,
     load_train_config,
     resolve_resume_checkpoint,
 )
-from src.training.datamodule import Text2BrainDataModule
+from src.training.datamodule import Text2BrainDataModule, train_subset_manifest_records
 from src.training.lightning_module import Text2BrainLightningModule
+from src.training.utilities import count_peak_bins
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,6 +59,67 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_callbacks(config: TrainConfig, checkpoint_dir: Path) -> list:
+    """Save the best validation checkpoints and, unless disabled, stop early.
+
+    Args:
+        config (TrainConfig): Run hyperparameters.
+        checkpoint_dir (Path): Directory for ``best-mse``, ``best-corr``, and
+            ``last.ckpt``.
+
+    Returns:
+        list: Lightning callbacks for this run.
+    """
+    mse_checkpoint = ModelCheckpoint(
+        dirpath=checkpoint_dir,
+        filename="best-mse-epoch={epoch}-val_mse={val/mse:.4f}",
+        auto_insert_metric_name=False,
+        monitor="val/mse",
+        mode="min",
+        save_top_k=1,
+        save_last=True,
+    )
+    corr_checkpoint = ModelCheckpoint(
+        dirpath=checkpoint_dir,
+        filename="best-corr-epoch={epoch}-val_corr={val/corr:.4f}",
+        auto_insert_metric_name=False,
+        monitor="val/corr",
+        mode="max",
+        save_top_k=1,
+    )
+    callbacks = [mse_checkpoint, corr_checkpoint]
+    if not config.disable_early_stopping:
+        callbacks.append(
+            EarlyStopping(
+                monitor="val/loss",
+                mode="min",
+                patience=config.early_stopping_patience,
+            )
+        )
+    return callbacks
+
+
+def write_train_subset_manifest(datamodule: Text2BrainDataModule, run_dir: Path) -> None:
+    """Write the selected training rows and log how many peaks each bin has.
+
+    Args:
+        datamodule (Text2BrainDataModule): Module whose ``setup`` already ran.
+        run_dir (Path): Experiment directory that receives ``train_subset.jsonl``.
+    """
+    manifest_path = run_dir / "train_subset.jsonl"
+    write_jsonl(train_subset_manifest_records(datamodule.train_rows), manifest_path)
+    bin_counts = count_peak_bins(
+        [int(row.get("n_peaks_in_grid") or 0) for row in datamodule.train_rows]
+    )
+    bin_text = ", ".join(f"{label}={count}" for label, count in bin_counts)
+    logging.info(
+        "Train subset has %s rows. Peak bins: %s",
+        len(datamodule.train_rows),
+        bin_text or "(empty)",
+    )
+    logging.info("Wrote %s", manifest_path)
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     args = build_parser().parse_args(argv)
@@ -76,35 +140,16 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     datamodule = Text2BrainDataModule(config, repo_root)
+    if config.train_subset_size is not None:
+        datamodule.setup()
+        write_train_subset_manifest(datamodule, run_dir)
     module = Text2BrainLightningModule(config, repo_root)
     checkpoint_dir = run_dir / "checkpoints"
-    mse_checkpoint = ModelCheckpoint(
-        dirpath=checkpoint_dir,
-        filename="best-mse-epoch={epoch}-val_mse={val/mse:.4f}",
-        auto_insert_metric_name=False,
-        monitor="val/mse",
-        mode="min",
-        save_top_k=1,
-        save_last=True,
-    )
-    corr_checkpoint = ModelCheckpoint(
-        dirpath=checkpoint_dir,
-        filename="best-corr-epoch={epoch}-val_corr={val/corr:.4f}",
-        auto_insert_metric_name=False,
-        monitor="val/corr",
-        mode="max",
-        save_top_k=1,
-    )
-    early_stopping = EarlyStopping(
-        monitor="val/loss",
-        mode="min",
-        patience=config.early_stopping_patience,
-    )
     trainer = Trainer(
         default_root_dir=str(run_dir),
         max_epochs=config.epochs,
         logger=CSVLogger(save_dir=str(run_dir), name="logs"),
-        callbacks=[mse_checkpoint, corr_checkpoint, early_stopping],
+        callbacks=build_callbacks(config, checkpoint_dir),
         deterministic=True,
         accelerator="auto",
     )

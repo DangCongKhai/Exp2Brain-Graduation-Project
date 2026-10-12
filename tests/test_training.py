@@ -16,8 +16,14 @@ from src.training.datamodule import (
     ActivationMapDataset,
     collate_token_volume,
     join_blocks_to_maps,
+    select_train_subset,
+    train_subset_manifest_records,
 )
-from src.training.lightning_module import build_loss, load_cropped_brain_mask
+from src.training.lightning_module import (
+    build_loss,
+    learning_rate_schedule,
+    load_cropped_brain_mask,
+)
 from src.training.metrics import mean_pearson_correlation, pearson_correlations
 
 
@@ -27,6 +33,9 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert config.batch_size == 16
     assert config.epochs == 200
     assert config.early_stopping_patience == 20
+    assert config.disable_early_stopping is False
+    assert config.lr_schedule == "linear_warmup"
+    assert config.train_subset_size is None
     assert config.loss_name == "mse"
     assert config.peak_weight == 10.0
     assert config.output_activation == "none"
@@ -39,6 +48,9 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert shipped.pretrained_bert_dir == "allenai/scibert_scivocab_uncased"
     assert shipped.epochs == 200
     assert shipped.early_stopping_patience == 20
+    assert shipped.disable_early_stopping is False
+    assert shipped.lr_schedule == "linear_warmup"
+    assert shipped.train_subset_size is None
     assert shipped.loss_name == "mse"
     assert shipped.peak_weight == 10.0
     assert shipped.output_activation == "none"
@@ -93,6 +105,75 @@ def test_merge_train_config_sets_experiment_name_and_run_dir(tmp_path):
     assert run_dir == tmp_path / "outputs/text2brain/sigmoid_brain_masked_mse/seed42"
 
 
+def test_select_train_subset_is_stable_for_one_seed():
+    rows = [
+        {"pmid": index, "table_id": "t", "block_id": f"b{index}", "n_peaks_in_grid": index}
+        for index in range(20)
+    ]
+    first = select_train_subset(rows, 7, seed=42)
+    second = select_train_subset(rows, 7, seed=42)
+    assert [row["block_id"] for row in first] == [row["block_id"] for row in second]
+    assert len(first) == 7
+    other = select_train_subset(rows, 7, seed=1)
+    assert [row["block_id"] for row in other] != [row["block_id"] for row in first]
+    assert select_train_subset(rows, 100, seed=42) == rows
+    assert train_subset_manifest_records(first)[0].keys() == {
+        "pmid",
+        "table_id",
+        "block_id",
+        "n_peaks_in_grid",
+    }
+    try:
+        select_train_subset(rows, 0, seed=42)
+    except ValueError as error:
+        assert "at least 1" in str(error)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_constant_lr_schedule_skips_warmup():
+    layer = torch.nn.Linear(1, 1)
+    optimizer = torch.optim.AdamW(layer.parameters(), lr=1e-4)
+    scheduled = learning_rate_schedule(optimizer, "constant", total_steps=30)
+    assert scheduled is optimizer
+    warmed = learning_rate_schedule(optimizer, "linear_warmup", total_steps=30)
+    assert warmed["optimizer"] is optimizer
+    assert warmed["lr_scheduler"]["interval"] == "step"
+    try:
+        learning_rate_schedule(optimizer, "cosine", total_steps=10)
+    except ValueError as error:
+        assert "cosine" in str(error)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_build_callbacks_omits_early_stopping_when_disabled(tmp_path):
+    from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+
+    from scripts.train_text2brain import build_callbacks, write_train_subset_manifest
+    from src.training.datamodule import Text2BrainDataModule
+
+    default_callbacks = build_callbacks(TrainConfig(), tmp_path)
+    assert any(isinstance(callback, EarlyStopping) for callback in default_callbacks)
+    disabled = build_callbacks(TrainConfig(disable_early_stopping=True), tmp_path)
+    assert all(not isinstance(callback, EarlyStopping) for callback in disabled)
+    checkpoints = [
+        callback for callback in disabled if isinstance(callback, ModelCheckpoint)
+    ]
+    assert len(checkpoints) == 2
+    assert any(callback.save_last for callback in checkpoints)
+
+    datamodule = Text2BrainDataModule(TrainConfig(train_subset_size=2), tmp_path)
+    datamodule.train_rows = [
+        {"pmid": 1, "table_id": "t", "block_id": "a", "n_peaks_in_grid": 1},
+        {"pmid": 2, "table_id": "t", "block_id": "b", "n_peaks_in_grid": 51},
+    ]
+    write_train_subset_manifest(datamodule, tmp_path)
+    manifest = (tmp_path / "train_subset.jsonl").read_text(encoding="utf-8")
+    assert '"n_peaks_in_grid": 1' in manifest
+    assert '"n_peaks_in_grid": 51' in manifest
+
+
 def test_join_blocks_to_maps_keeps_text_and_existing_npy(tmp_path):
     maps_root = tmp_path / "maps"
     npy_path = maps_root / "1" / "t1__block_a.npy"
@@ -125,11 +206,18 @@ def test_join_blocks_to_maps_keeps_text_and_existing_npy(tmp_path):
         },
     ]
     index_rows = [
-        {"pmid": 1, "table_id": "t1", "block_id": "block_a", "npy_path": "1/t1__block_a.npy"},
+        {
+            "pmid": 1,
+            "table_id": "t1",
+            "block_id": "block_a",
+            "npy_path": "1/t1__block_a.npy",
+            "n_peaks_in_grid": 4,
+        },
     ]
     joined = join_blocks_to_maps(blocks, index_rows, maps_root, split="train")
     assert len(joined) == 1
     assert joined[0]["text"] == "Faces greater than shapes."
+    assert joined[0]["n_peaks_in_grid"] == 4
 
     joined[0]["input_ids"] = [101, 2782, 102]
     input_ids, attention_mask, loaded = ActivationMapDataset(joined)[0]

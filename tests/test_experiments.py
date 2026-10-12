@@ -10,6 +10,7 @@ from src.training.experiments import (
     destroy_this_instance,
     load_experiment_registry,
     select_experiment_names,
+    start_background_upload,
     upload_run_dir,
 )
 
@@ -43,7 +44,42 @@ def test_build_experiment_config_merges_base_and_overlay():
     assert config.batch_size == base.batch_size
 
 
-def test_upload_run_dir_skips_last_checkpoint_and_delete_keeps_logs(tmp_path, monkeypatch):
+def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_overfit_text2brain.json"
+    )
+    assert list(registry) == [
+        "overfit_subset1024_mse",
+        "overfit_subset1024_peak_weighted_mse",
+        "overfit_full_mse",
+        "overfit_full_peak_weighted_mse",
+    ]
+    subset = build_experiment_config(base, registry, "overfit_subset1024_mse")
+    assert subset.output_activation == "none"
+    assert subset.loss_name == "mse"
+    assert subset.dropout == 0
+    assert subset.weight_decay == 0
+    assert subset.disable_early_stopping is True
+    assert subset.lr_schedule == "constant"
+    assert subset.train_subset_size == 1024
+    assert subset.encoder_learning_rate == 1e-5
+    assert subset.decoder_learning_rate == 1e-4
+    assert subset.epochs == base.epochs
+    weighted = build_experiment_config(
+        base, registry, "overfit_subset1024_peak_weighted_mse"
+    )
+    assert weighted.loss_name == "peak_weighted_mse"
+    assert weighted.train_subset_size == 1024
+    full = build_experiment_config(base, registry, "overfit_full_peak_weighted_mse")
+    assert full.train_subset_size is None
+    assert full.loss_name == "peak_weighted_mse"
+    assert full.decoder_learning_rate == 1e-4
+    assert base.decoder_learning_rate == 3e-2
+
+
+def test_upload_run_dir_keeps_last_checkpoint_and_delete_keeps_logs(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
     checkpoints = run_dir / "checkpoints"
     logs = run_dir / "logs" / "version_0"
@@ -64,12 +100,59 @@ def test_upload_run_dir_skips_last_checkpoint_and_delete_keeps_logs(tmp_path, mo
     upload_run_dir(run_dir, "user/repo", "none_mse/seed42")
     assert captured["folder_path"] == str(run_dir)
     assert captured["ignore_patterns"] == UPLOAD_IGNORE_PATTERNS
-    assert "**/last.ckpt" in captured["ignore_patterns"]
+    assert "**/last.ckpt" not in captured["ignore_patterns"]
 
     delete_checkpoints(run_dir)
     assert not checkpoints.exists()
     assert (run_dir / "train_config.json").exists()
     assert (run_dir / "logs").exists()
+
+
+def test_start_background_upload_includes_last_checkpoint(monkeypatch, tmp_path):
+    captured: dict[str, object] = {}
+
+    def fake_popen(command, cwd=None):
+        captured["command"] = command
+        captured["cwd"] = cwd
+
+        class Process:
+            pid = 7
+
+        return Process()
+
+    monkeypatch.setattr("src.training.experiments.subprocess.Popen", fake_popen)
+    start_background_upload(
+        tmp_path,
+        "user/repo",
+        "overfit_subset1024_mse/seed42",
+    )
+    script = captured["command"][2]
+    assert "ignore_patterns" not in script
+    assert "last.ckpt" not in script
+
+
+def test_run_experiment_analysis_requests_last_checkpoint(monkeypatch, tmp_path):
+    from scripts.run_experiments import run_experiment_analysis
+
+    captured: dict[str, object] = {}
+
+    def fake_run(command, check=False):
+        captured["command"] = command
+
+        class Result:
+            returncode = 0
+
+        return Result()
+
+    monkeypatch.setattr("scripts.run_experiments.subprocess.run", fake_run)
+    exit_code = run_experiment_analysis(
+        tmp_path, tmp_path / "experiments.json", "overfit_subset1024_mse"
+    )
+    assert exit_code == 0
+    command = list(captured["command"])
+    assert command[command.index("--checkpoints") + 1] == "best-corr,last"
+    assert command[command.index("--splits") + 1] == "train,val,test"
+    assert command[command.index("--only") + 1] == "overfit_subset1024_mse"
 
 
 def test_destroy_this_instance_skips_when_upload_failed_or_keep_alive(monkeypatch):
@@ -89,7 +172,10 @@ def test_destroy_this_instance_skips_when_upload_failed_or_keep_alive(monkeypatc
     destroy_this_instance(uploads_ok=True, keep_alive=True)
     assert calls == []
     destroy_this_instance(uploads_ok=True)
-    assert calls == [["runpodctl", "pod", "delete", "pod-1"]]
+    assert calls == [["runpodctl", "remove", "pod", "pod-1"]]
+    calls.clear()
+    destroy_this_instance(uploads_ok=True, analysis_ok=False)
+    assert calls == []
 
 
 def test_destroy_vast_uses_container_id(monkeypatch):

@@ -14,9 +14,15 @@ from torch.utils.data import DataLoader, TensorDataset
 from src.training.utilities import (
     SplitCorrelationSummary,
     SplitPredictionRange,
+    checkpoint_output_dir,
+    count_peak_bins,
     eval_dataloader_for_split,
     find_best_corr_checkpoint,
+    find_last_checkpoint,
     find_latest_metrics_csv,
+    find_named_checkpoint,
+    group_correlations_by_peak_count,
+    plot_correlation_by_peak_count,
     plot_correlation_distribution,
     plot_learning_curves,
     plot_predicted_maps,
@@ -42,9 +48,17 @@ def test_find_latest_metrics_and_best_corr_checkpoint(tmp_path):
     best_corr.write_bytes(b"corr")
 
     assert find_latest_metrics_csv(tmp_path) == newer / "metrics.csv"
+    last_ckpt = checkpoints / "last.ckpt"
+    last_ckpt.write_bytes(b"last")
     assert find_best_corr_checkpoint(tmp_path) == best_corr
+    assert find_last_checkpoint(tmp_path) == last_ckpt
+    assert find_named_checkpoint(tmp_path, "last") == last_ckpt
+    assert find_named_checkpoint(tmp_path, "best-corr") == best_corr
+    assert checkpoint_output_dir(tmp_path, "best-corr") == tmp_path / "analysis"
+    assert checkpoint_output_dir(tmp_path, "last") == tmp_path / "analysis" / "last"
     assert find_latest_metrics_csv(tmp_path / "missing") is None
     assert find_best_corr_checkpoint(tmp_path / "missing") is None
+    assert find_last_checkpoint(tmp_path / "missing") is None
 
 
 def test_plot_learning_curves_and_correlation_distribution(tmp_path):
@@ -76,6 +90,40 @@ def test_plot_learning_curves_and_correlation_distribution(tmp_path):
     assert abs(summary.median - float(np.median(correlations))) < 1e-9
     assert abs(summary.min - float(np.min(correlations))) < 1e-9
     assert abs(summary.max - float(np.max(correlations))) < 1e-9
+
+
+def test_count_peak_bins_uses_the_same_groups_as_the_plot():
+    counts = np.array([1, 1, 2, 6, 51, 0])
+    tallies = dict(count_peak_bins(counts))
+    assert tallies == {"<1": 1, "1": 2, "2": 1, "6-10": 1, "51+": 1}
+
+
+def test_plot_correlation_by_peak_count(tmp_path):
+    correlations = np.array([0.1, 0.2, 0.8, 0.9, 0.4])
+    peak_counts = np.array([1, 1, 12, 60, 7])
+    groups = group_correlations_by_peak_count(correlations, peak_counts)
+    assert [label for label, _ in groups] == ["1", "6-10", "11-20", "51+"]
+    assert groups[0][1].size == 2
+
+    output_path = tmp_path / "correlation_by_peak_count.png"
+    figure = plot_correlation_by_peak_count(
+        correlations,
+        peak_counts,
+        title="train",
+        output_path=output_path,
+    )
+    assert output_path.exists()
+    tick_labels = [tick.get_text() for tick in figure.axes[0].get_xticklabels()]
+    assert tick_labels[0] == "1\nn=2"
+    assert "51+\nn=1" in tick_labels
+    figure.clf()
+
+    try:
+        group_correlations_by_peak_count(correlations, peak_counts[:3])
+    except ValueError as error:
+        assert "same length" in str(error)
+    else:
+        raise AssertionError("expected a length mismatch to raise ValueError")
 
 
 def test_eval_dataloader_for_split_does_not_shuffle_train():
@@ -241,14 +289,17 @@ def test_plot_predicted_maps_and_predict_text_samples(tmp_path):
     volumes = np.zeros((2, 40, 48, 40), dtype=np.float32)
     volumes[0, 20, 24, 20] = 1.0
     volumes[1, 20, 24, 20] = 0.4
-    output_path = tmp_path / "sample_maps.png"
+    output_path = tmp_path / "results"
     displays = plot_predicted_maps(
         volumes,
         ["False-belief tale vs mechanistic taile", "False-belief story vs mechanistic story"],
         output_path=output_path,
     )
-    saved = list(tmp_path.glob("sample_maps_*.png"))
-    assert saved
+    glass_brains = sorted(output_path.glob("*_glass_brain.png"))
+    assert [path.name for path in glass_brains] == [
+        "00_false_belief_tale_vs_mechanistic_taile_glass_brain.png",
+        "01_false_belief_story_vs_mechanistic_story_glass_brain.png",
+    ]
     assert len(displays) >= 2
     for display in displays:
         display.close()

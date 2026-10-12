@@ -69,6 +69,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_experiment_analysis(
+    repo_root: Path,
+    experiments_path: Path,
+    experiment_name: str,
+) -> int:
+    """Score best-corr and last.ckpt for one finished run.
+
+    Args:
+        repo_root (Path): Repository root.
+        experiments_path (Path): Registry that contains ``experiment_name``.
+        experiment_name (str): Experiment that just finished training.
+
+    Returns:
+        int: Process exit code from ``analyze_experiments.py``.
+    """
+    analyze_script = repo_root / "scripts/analyze_experiments.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(analyze_script),
+            "--repo-root",
+            str(repo_root),
+            "--experiments",
+            str(experiments_path),
+            "--only",
+            experiment_name,
+            "--splits",
+            "train,val,test",
+            "--checkpoints",
+            "best-corr,last",
+        ],
+        check=False,
+    )
+    return completed.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -81,8 +117,13 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = args.repo_root.resolve()
     logger.info("Starting experiment runner in %s", repo_root)
     logger.info("keep-alive=%s", args.keep_alive)
+    experiments_path = args.experiments or (
+        repo_root / "configs/experiments_text2brain.json"
+    )
+    if not experiments_path.is_absolute():
+        experiments_path = repo_root / experiments_path
     base_config, registry = load_base_and_registry(
-        repo_root, args.config, args.experiments
+        repo_root, args.config, experiments_path
     )
     experiment_names = select_experiment_names(registry, args.only)
     logger.info(
@@ -104,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     previous_run_dir: Path | None = None
     uploads_ok = can_upload
     training_ok = True
+    analysis_ok = True
     train_script = repo_root / "scripts/train_text2brain.py"
 
     for index, experiment_name in enumerate(experiment_names, start=1):
@@ -154,16 +196,23 @@ def main(argv: list[str] | None = None) -> int:
             uploads_ok = False
             break
         logger.info("Training finished for %s", experiment_name)
+        analysis_code = run_experiment_analysis(
+            repo_root, experiments_path, experiment_name
+        )
+        if analysis_code != 0:
+            logger.error(
+                "Analysis failed for %s with exit code %s",
+                experiment_name,
+                analysis_code,
+            )
+            analysis_ok = False
+        else:
+            logger.info("Analysis finished for %s", experiment_name)
 
         previous_run_dir = run_dir
         if can_upload:
             path_in_repo = f"{config.experiment_name}/seed{config.seed}"
-            logger.info(
-                "Uploading %s to %s/%s (skipping last.ckpt)",
-                run_dir,
-                hf_repo,
-                path_in_repo,
-            )
+            logger.info("Uploading %s to %s/%s", run_dir, hf_repo, path_in_repo)
             previous_upload = start_background_upload(
                 run_dir, hf_repo, path_in_repo, cwd=repo_root
             )
@@ -182,13 +231,21 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Upload failed for %s; keeping checkpoints.", previous_run_dir)
 
     logger.info(
-        "All experiment steps done. training_ok=%s uploads_ok=%s",
+        "All experiment steps done. training_ok=%s analysis_ok=%s uploads_ok=%s",
         training_ok,
+        analysis_ok,
         uploads_ok,
     )
-    destroy_this_instance(uploads_ok=uploads_ok, keep_alive=args.keep_alive)
+    destroy_this_instance(
+        uploads_ok=uploads_ok,
+        keep_alive=args.keep_alive,
+        analysis_ok=analysis_ok,
+    )
     if not training_ok:
         logger.error("Exiting with status 1 because training failed.")
+        return 1
+    if not analysis_ok:
+        logger.error("Exiting with status 1 because analysis failed.")
         return 1
     if can_upload and not uploads_ok:
         logger.error("Exiting with status 1 because an upload failed.")

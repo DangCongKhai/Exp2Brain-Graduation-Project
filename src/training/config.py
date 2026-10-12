@@ -25,6 +25,9 @@ class TrainConfig(BaseModel):
     experiment_name: str = "default"
     epochs: int = 200
     early_stopping_patience: int = 20
+    disable_early_stopping: bool = False
+    lr_schedule: Literal["linear_warmup", "constant"] = "linear_warmup"
+    train_subset_size: int | None = Field(default=None, ge=1)
     weight_decay: float = 1e-6
     num_workers: int = 4
     checkpoint_dir: str = "outputs/text2brain"
