@@ -46,7 +46,7 @@ def test_load_train_config_defaults_and_json(tmp_path):
         Path(__file__).resolve().parents[1] / "configs/train_text2brain.json"
     )
     assert shipped.pretrained_bert_dir == "allenai/scibert_scivocab_uncased"
-    assert shipped.epochs == 200
+    assert shipped.epochs == 1000
     assert shipped.early_stopping_patience == 20
     assert shipped.disable_early_stopping is False
     assert shipped.lr_schedule == "linear_warmup"
