@@ -12,7 +12,7 @@
   "peak_weight": 10.0,
   "output_activation": "none",
   "experiment_name": "default",
-  "epochs": 1000,
+  "epochs": 200,
   "early_stopping_patience": 20,
   "weight_decay": 1e-6,
   "num_workers": 4,
