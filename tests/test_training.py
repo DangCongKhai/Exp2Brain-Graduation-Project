@@ -67,9 +67,11 @@ def test_load_train_config_defaults_and_json(tmp_path):
 def test_resolve_resume_checkpoint_prefers_explicit_then_last(tmp_path):
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
-    last_ckpt = checkpoint_dir / "last.ckpt"
-    last_ckpt.write_bytes(b"")
-    assert resolve_resume_checkpoint(checkpoint_dir) == last_ckpt
+    earlier = checkpoint_dir / "last-epoch=003.ckpt"
+    latest = checkpoint_dir / "last-epoch=010.ckpt"
+    earlier.write_bytes(b"")
+    latest.write_bytes(b"")
+    assert resolve_resume_checkpoint(checkpoint_dir) == latest
 
     explicit = tmp_path / "best.ckpt"
     explicit.write_bytes(b"")
@@ -160,8 +162,12 @@ def test_build_callbacks_omits_early_stopping_when_disabled(tmp_path):
     checkpoints = [
         callback for callback in disabled if isinstance(callback, ModelCheckpoint)
     ]
-    assert len(checkpoints) == 2
-    assert any(callback.save_last for callback in checkpoints)
+    assert len(checkpoints) == 3
+    assert all(callback.save_last is False for callback in checkpoints)
+    latest = [callback for callback in checkpoints if callback.monitor is None]
+    assert len(latest) == 1
+    assert latest[0].save_top_k == 1
+    assert latest[0]._enable_version_counter is False
 
     datamodule = Text2BrainDataModule(TrainConfig(train_subset_size=2), tmp_path)
     datamodule.train_rows = [

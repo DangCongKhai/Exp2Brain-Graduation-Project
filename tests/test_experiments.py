@@ -51,31 +51,27 @@ def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
         repo_root / "configs/experiments_overfit_text2brain.json"
     )
     assert list(registry) == [
-        "overfit_subset1024_mse",
-        "overfit_subset1024_peak_weighted_mse",
-        "overfit_full_mse",
-        "overfit_full_peak_weighted_mse",
+        "overfit_subset128_mse",
+        "overfit_subset256_mse",
+        "overfit_subset512_mse",
     ]
-    subset = build_experiment_config(base, registry, "overfit_subset1024_mse")
+    subset = build_experiment_config(base, registry, "overfit_subset128_mse")
     assert subset.output_activation == "none"
     assert subset.loss_name == "mse"
     assert subset.dropout == 0
     assert subset.weight_decay == 0
     assert subset.disable_early_stopping is True
     assert subset.lr_schedule == "constant"
-    assert subset.train_subset_size == 1024
+    assert subset.train_subset_size == 128
     assert subset.encoder_learning_rate == 1e-5
-    assert subset.decoder_learning_rate == 1e-4
+    assert subset.decoder_learning_rate == 1e-2
     assert subset.epochs == base.epochs
-    weighted = build_experiment_config(
-        base, registry, "overfit_subset1024_peak_weighted_mse"
-    )
-    assert weighted.loss_name == "peak_weighted_mse"
-    assert weighted.train_subset_size == 1024
-    full = build_experiment_config(base, registry, "overfit_full_peak_weighted_mse")
-    assert full.train_subset_size is None
-    assert full.loss_name == "peak_weighted_mse"
-    assert full.decoder_learning_rate == 1e-4
+    middle = build_experiment_config(base, registry, "overfit_subset256_mse")
+    largest = build_experiment_config(base, registry, "overfit_subset512_mse")
+    assert middle.train_subset_size == 256
+    assert largest.train_subset_size == 512
+    assert middle.loss_name == "mse"
+    assert largest.decoder_learning_rate == subset.decoder_learning_rate
     assert base.decoder_learning_rate == 3e-2
 
 
@@ -124,7 +120,7 @@ def test_start_background_upload_includes_last_checkpoint(monkeypatch, tmp_path)
     start_background_upload(
         tmp_path,
         "user/repo",
-        "overfit_subset1024_mse/seed42",
+        "overfit_subset128_mse/seed42",
     )
     script = captured["command"][2]
     assert "ignore_patterns" not in script
@@ -146,13 +142,26 @@ def test_run_experiment_analysis_requests_last_checkpoint(monkeypatch, tmp_path)
 
     monkeypatch.setattr("scripts.run_experiments.subprocess.run", fake_run)
     exit_code = run_experiment_analysis(
-        tmp_path, tmp_path / "experiments.json", "overfit_subset1024_mse"
+        tmp_path, tmp_path / "experiments.json", "overfit_subset128_mse"
     )
     assert exit_code == 0
     command = list(captured["command"])
     assert command[command.index("--checkpoints") + 1] == "best-corr,last"
     assert command[command.index("--splits") + 1] == "train,val,test"
-    assert command[command.index("--only") + 1] == "overfit_subset1024_mse"
+    assert command[command.index("--only") + 1] == "overfit_subset128_mse"
+
+
+def test_write_train_time_records_elapsed_seconds(tmp_path):
+    import json
+
+    from scripts.run_experiments import format_training_duration, write_train_time
+
+    assert format_training_duration(3661) == "1h 1m 1s"
+    path = write_train_time(tmp_path, "overfit_subset128_mse", 0, 3661.4)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["experiment_name"] == "overfit_subset128_mse"
+    assert payload["exit_code"] == 0
+    assert payload["elapsed_seconds"] == 3661.4
 
 
 def test_destroy_this_instance_skips_when_upload_failed_or_keep_alive(monkeypatch):

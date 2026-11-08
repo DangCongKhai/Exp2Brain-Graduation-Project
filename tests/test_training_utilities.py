@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from src.training.utilities import (
     SplitCorrelationSummary,
     SplitPredictionRange,
+    assert_saved_epoch_matches_log,
     checkpoint_output_dir,
     count_peak_bins,
     eval_dataloader_for_split,
@@ -48,17 +49,30 @@ def test_find_latest_metrics_and_best_corr_checkpoint(tmp_path):
     best_corr.write_bytes(b"corr")
 
     assert find_latest_metrics_csv(tmp_path) == newer / "metrics.csv"
-    last_ckpt = checkpoints / "last.ckpt"
-    last_ckpt.write_bytes(b"last")
+    earlier = checkpoints / "last-epoch=003.ckpt"
+    latest = checkpoints / "last-epoch=010.ckpt"
+    earlier.write_bytes(b"early")
+    latest.write_bytes(b"latest")
     assert find_best_corr_checkpoint(tmp_path) == best_corr
-    assert find_last_checkpoint(tmp_path) == last_ckpt
-    assert find_named_checkpoint(tmp_path, "last") == last_ckpt
+    assert find_last_checkpoint(tmp_path) == latest
+    assert find_named_checkpoint(tmp_path, "last") == latest
     assert find_named_checkpoint(tmp_path, "best-corr") == best_corr
     assert checkpoint_output_dir(tmp_path, "best-corr") == tmp_path / "analysis"
     assert checkpoint_output_dir(tmp_path, "last") == tmp_path / "analysis" / "last"
     assert find_latest_metrics_csv(tmp_path / "missing") is None
     assert find_best_corr_checkpoint(tmp_path / "missing") is None
     assert find_last_checkpoint(tmp_path / "missing") is None
+
+
+def test_saved_epoch_must_match_the_last_logged_epoch():
+    assert_saved_epoch_matches_log(908, 908)
+    try:
+        assert_saved_epoch_matches_log(165, 908)
+    except RuntimeError as error:
+        assert "165" in str(error)
+        assert "908" in str(error)
+    else:
+        raise AssertionError("expected RuntimeError")
 
 
 def test_plot_learning_curves_and_correlation_distribution(tmp_path):

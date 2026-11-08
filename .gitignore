@@ -46,3 +46,4 @@ data/processed/table_inventory.jsonl
 data/processed/text_metrics.json
 data/processed/text_rejected.jsonl
 data/processed/work_queue.jsonl
+data/external/

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -68,6 +69,39 @@ def merge_train_config(
     return TrainConfig.model_validate(payload)
 
 
+_LAST_EPOCH_FILENAME = re.compile(r"last-epoch=(\d+)")
+
+
+def last_epoch_checkpoint_epoch(path: Path | str) -> int:
+    """Read the epoch number from a ``last-epoch=NNN.ckpt`` filename.
+
+    Args:
+        path (Path | str): Checkpoint path.
+
+    Returns:
+        int: Epoch in the filename, or ``-1`` when the name does not match.
+    """
+    match = _LAST_EPOCH_FILENAME.search(Path(path).name)
+    if match is None:
+        return -1
+    return int(match.group(1))
+
+
+def find_latest_epoch_checkpoint(directory: Path | str) -> Path | None:
+    """Return the ``last-epoch`` checkpoint with the highest epoch number.
+
+    Args:
+        directory (Path | str): Directory that may contain ``last-epoch=*.ckpt``.
+
+    Returns:
+        Path | None: The newest final-epoch checkpoint, or ``None``.
+    """
+    matches = [path for path in Path(directory).glob("last-epoch*.ckpt") if path.is_file()]
+    if not matches:
+        return None
+    return max(matches, key=last_epoch_checkpoint_epoch)
+
+
 def resolve_resume_checkpoint(
     checkpoint_dir: Path | str,
     ckpt_path: Path | str | None = None,
@@ -77,14 +111,14 @@ def resolve_resume_checkpoint(
 ) -> Path | None:
     """Pick a Lightning checkpoint to resume from.
 
-    An explicit ``ckpt_path`` wins. Otherwise ``last.ckpt`` in ``checkpoint_dir``
-    is used when that file exists.
+    An explicit ``ckpt_path`` wins. Otherwise the highest ``last-epoch=*.ckpt``
+    in ``checkpoint_dir`` is used when one exists.
 
     Args:
-        checkpoint_dir (Path | str): Directory that holds ``last.ckpt``.
+        checkpoint_dir (Path | str): Directory that holds ``last-epoch=*.ckpt``.
         ckpt_path (Path | str | None): Optional override, relative to ``repo_root``.
         repo_root (Path | str | None): Used to resolve a relative ``ckpt_path``.
-        no_resume (bool): If True, ignore ``last.ckpt`` unless ``ckpt_path`` is set.
+        no_resume (bool): If True, ignore ``last-epoch`` files unless ``ckpt_path`` is set.
 
     Returns:
         Path | None: Checkpoint to pass to ``Trainer.fit``, or ``None`` to start fresh.
@@ -96,8 +130,5 @@ def resolve_resume_checkpoint(
         return path
     if no_resume:
         return None
-    last_ckpt = Path(checkpoint_dir) / "last.ckpt"
-    if last_ckpt.exists():
-        return last_ckpt
-    return None
+    return find_latest_epoch_checkpoint(checkpoint_dir)
 

@@ -149,9 +149,9 @@ def main(argv: list[str] | None = None) -> int:
             output_dir.mkdir(parents=True, exist_ok=True)
             if checkpoint_name == "last":
                 summary_experiment_name = f"{experiment_name}/last"
-                distribution_title = f"{experiment_name} last.ckpt {{split}} Pearson r"
+                distribution_title = f"{experiment_name} last-epoch {{split}} Pearson r"
                 peak_title = (
-                    f"{experiment_name} last.ckpt {{split}} Pearson r by peaks in grid"
+                    f"{experiment_name} last-epoch {{split}} Pearson r by peaks in grid"
                 )
             else:
                 summary_experiment_name = experiment_name

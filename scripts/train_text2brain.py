@@ -8,6 +8,7 @@ import logging
 import sys
 from pathlib import Path
 
+import torch
 from lightning.pytorch import Trainer, seed_everything
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
@@ -20,12 +21,18 @@ from src.inventory import write_jsonl
 from src.training.config import (
     TrainConfig,
     experiment_run_dir,
+    find_latest_epoch_checkpoint,
     load_train_config,
     resolve_resume_checkpoint,
 )
 from src.training.datamodule import Text2BrainDataModule, train_subset_manifest_records
 from src.training.lightning_module import Text2BrainLightningModule
-from src.training.utilities import count_peak_bins
+from src.training.utilities import (
+    assert_saved_epoch_matches_log,
+    count_peak_bins,
+    find_latest_metrics_csv,
+    load_experiment_metrics,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -47,14 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Checkpoint to resume from. Default: <run>/checkpoints/last.ckpt "
-            "when that file exists."
+            "Checkpoint to resume from. Default: the highest "
+            "<run>/checkpoints/last-epoch=*.ckpt when one exists."
         ),
     )
     parser.add_argument(
         "--no-resume",
         action="store_true",
-        help="Do not auto-resume from last.ckpt.",
+        help="Do not auto-resume from a last-epoch checkpoint.",
     )
     return parser
 
@@ -65,7 +72,7 @@ def build_callbacks(config: TrainConfig, checkpoint_dir: Path) -> list:
     Args:
         config (TrainConfig): Run hyperparameters.
         checkpoint_dir (Path): Directory for ``best-mse``, ``best-corr``, and
-            ``last.ckpt``.
+            ``last-epoch``.
 
     Returns:
         list: Lightning callbacks for this run.
@@ -77,7 +84,8 @@ def build_callbacks(config: TrainConfig, checkpoint_dir: Path) -> list:
         monitor="val/mse",
         mode="min",
         save_top_k=1,
-        save_last=True,
+        save_last=False,
+        enable_version_counter=False,
     )
     corr_checkpoint = ModelCheckpoint(
         dirpath=checkpoint_dir,
@@ -86,8 +94,19 @@ def build_callbacks(config: TrainConfig, checkpoint_dir: Path) -> list:
         monitor="val/corr",
         mode="max",
         save_top_k=1,
+        save_last=False,
+        enable_version_counter=False,
     )
-    callbacks = [mse_checkpoint, corr_checkpoint]
+    latest_checkpoint = ModelCheckpoint(
+        dirpath=checkpoint_dir,
+        filename="last-epoch={epoch:03d}",
+        auto_insert_metric_name=False,
+        monitor=None,
+        save_top_k=1,
+        save_last=False,
+        enable_version_counter=False,
+    )
+    callbacks = [mse_checkpoint, corr_checkpoint, latest_checkpoint]
     if not config.disable_early_stopping:
         callbacks.append(
             EarlyStopping(
@@ -118,6 +137,35 @@ def write_train_subset_manifest(datamodule: Text2BrainDataModule, run_dir: Path)
         bin_text or "(empty)",
     )
     logging.info("Wrote %s", manifest_path)
+
+
+def verify_final_checkpoint(run_dir: Path, checkpoint_dir: Path) -> None:
+    """Require the saved final checkpoint to be the last logged epoch.
+
+    Args:
+        run_dir (Path): Experiment directory that holds the metrics log.
+        checkpoint_dir (Path): Directory that holds ``last-epoch=*.ckpt``.
+
+    Raises:
+        RuntimeError: The final checkpoint is missing or its epoch does not
+            match the end of the metrics log.
+    """
+    checkpoint_path = find_latest_epoch_checkpoint(checkpoint_dir)
+    if checkpoint_path is None:
+        raise RuntimeError(f"Training finished without a last-epoch checkpoint in {checkpoint_dir}.")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    saved_epoch = int(checkpoint["epoch"])
+    metrics_path = find_latest_metrics_csv(run_dir)
+    if metrics_path is None:
+        raise RuntimeError(f"Training finished without a metrics log in {run_dir}.")
+    logged_epoch = int(load_experiment_metrics(metrics_path)["epoch"].max())
+    logging.info(
+        "Saved checkpoint %s epoch %s; last logged epoch %s",
+        checkpoint_path.name,
+        saved_epoch,
+        logged_epoch,
+    )
+    assert_saved_epoch_matches_log(saved_epoch, logged_epoch)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -162,6 +210,7 @@ def main(argv: list[str] | None = None) -> None:
     if ckpt_path is not None:
         logging.info("Resuming training from %s", ckpt_path)
     trainer.fit(module, datamodule=datamodule, ckpt_path=ckpt_path)
+    verify_final_checkpoint(run_dir, checkpoint_dir)
 
 
 if __name__ == "__main__":

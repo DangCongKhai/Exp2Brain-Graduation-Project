@@ -13,7 +13,12 @@ from matplotlib.figure import Figure
 from pydantic import BaseModel
 from torch.utils.data import DataLoader
 
-from src.training.config import TrainConfig, experiment_run_dir, load_train_config
+from src.training.config import (
+    TrainConfig,
+    experiment_run_dir,
+    find_latest_epoch_checkpoint,
+    load_train_config,
+)
 from src.training.metrics import pearson_correlations
 
 
@@ -71,10 +76,29 @@ def find_best_corr_checkpoint(run_dir: Path | str) -> Path | None:
 
 
 def find_last_checkpoint(run_dir: Path | str) -> Path | None:
-    path = Path(run_dir) / "checkpoints" / "last.ckpt"
-    if path.is_file():
-        return path
-    return None
+    checkpoints_dir = Path(run_dir) / "checkpoints"
+    if checkpoints_dir.is_dir():
+        found = find_latest_epoch_checkpoint(checkpoints_dir)
+        if found is not None:
+            return found
+    return find_latest_epoch_checkpoint(run_dir)
+
+
+def assert_saved_epoch_matches_log(saved_epoch: int, logged_epoch: int) -> None:
+    """Fail when the saved final checkpoint is not the last logged epoch.
+
+    Args:
+        saved_epoch (int): ``epoch`` stored inside the ``last-epoch`` checkpoint.
+        logged_epoch (int): Maximum ``epoch`` in the training metrics.
+
+    Raises:
+        RuntimeError: The checkpoint does not match the end of the log.
+    """
+    if int(saved_epoch) != int(logged_epoch):
+        raise RuntimeError(
+            f"Saved checkpoint epoch {saved_epoch} does not match "
+            f"the last logged epoch {logged_epoch}."
+        )
 
 
 def find_named_checkpoint(run_dir: Path | str, checkpoint_name: str) -> Path | None:
