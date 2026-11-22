@@ -5,7 +5,7 @@ import transformers
 
 
 class Text2BrainModel(nn.Module):
-    def __init__(self, out_channels, fc_channels, decoder_filters, pretrained_bert_dir, decoder_act_fn=nn.Sigmoid, drop_p=0.5, decoder_input_shape=[4, 5, 4], output_activation="none"):
+    def __init__(self, out_channels, fc_channels, decoder_filters, pretrained_bert_dir, decoder_act_fn=nn.Sigmoid, drop_p=0.5, decoder_input_shape=[4, 5, 4], output_activation="none", output_batchnorm=False):
         super().__init__()
         self.out_channels = out_channels
         self.fc_channels = fc_channels
@@ -27,6 +27,7 @@ class Text2BrainModel(nn.Module):
             num_filter=self.decoder_filters,
             act_fn=decoder_act_fn,
             output_activation=output_activation,
+            output_batchnorm=output_batchnorm,
         )
 
 

@@ -145,6 +145,7 @@ class Text2BrainLightningModule(LightningModule):
             drop_p=config.dropout,
             decoder_input_shape=config.decoder_input_shape,
             output_activation=config.output_activation,
+            output_batchnorm=config.output_batchnorm,
         )
         self.loss_fn = build_loss(config.loss_name, config.peak_weight)
         self.register_buffer(

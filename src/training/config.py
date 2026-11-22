@@ -23,6 +23,7 @@ class TrainConfig(BaseModel):
     loss_name: str = "mse"
     peak_weight: float = 10.0
     output_activation: Literal["none", "sigmoid"] = "none"
+    output_batchnorm: bool = False
     experiment_name: str = "default"
     epochs: int = 200
     early_stopping_patience: int = 20

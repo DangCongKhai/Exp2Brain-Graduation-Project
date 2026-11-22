@@ -3,15 +3,17 @@ import torch.nn as nn
 
 
 class SimpleConvResBlock3D(nn.Module):
-    def __init__(self, in_channels, out_channels, act_fn):
+    def __init__(self, in_channels, out_channels, act_fn, use_batchnorm=False):
         super().__init__()
         self.conv1 = nn.Conv3d(in_channels, out_channels, kernel_size=3, stride=1, padding=2)
+        self.use_batchnorm = use_batchnorm
         self.bn1 = nn.BatchNorm3d(out_channels)
         self.act_fn = act_fn
-
+        
     def forward(self, input_):
         out = self.conv1(input_)
-        out = self.bn1(out)
+        if self.use_batchnorm:
+            out = self.bn1(out)
         out = self.act_fn(out)
         return out
 
@@ -68,6 +70,7 @@ class BrainDecoder(nn.Module):
         act_fn=nn.Sigmoid,
         num_filter=256,
         output_activation: str = "none",
+        output_batchnorm: bool = False,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -82,7 +85,10 @@ class BrainDecoder(nn.Module):
         )
 
         self.out = SimpleConvResBlock3D(
-            self.num_filter // 4, self.out_channels, build_output_activation(output_activation)
+            self.num_filter // 4,
+            self.out_channels,
+            build_output_activation(output_activation),
+            use_batchnorm=output_batchnorm,
         )
         
 

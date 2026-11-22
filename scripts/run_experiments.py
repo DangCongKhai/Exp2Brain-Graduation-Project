@@ -145,6 +145,7 @@ def write_train_time(
         "experiment_name": experiment_name,
         "exit_code": exit_code,
         "elapsed_seconds": elapsed_seconds,
+        "elapsed": format_training_duration(elapsed_seconds),
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path

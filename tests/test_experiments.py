@@ -54,7 +54,9 @@ def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
         "overfit_subset128_mse",
         "overfit_subset256_mse",
         "overfit_subset512_mse",
+        "overfit_subset128_mse_no_output_bn",
     ]
+    assert base.output_batchnorm is False
     subset = build_experiment_config(base, registry, "overfit_subset128_mse")
     assert subset.output_activation == "none"
     assert subset.loss_name == "mse"
@@ -73,6 +75,13 @@ def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
     assert middle.loss_name == "mse"
     assert largest.decoder_learning_rate == subset.decoder_learning_rate
     assert base.decoder_learning_rate == 3e-2
+    assert subset.output_batchnorm is True
+    assert middle.output_batchnorm is True
+    assert largest.output_batchnorm is True
+    no_bn = build_experiment_config(base, registry, "overfit_subset128_mse_no_output_bn")
+    assert no_bn.output_batchnorm is False
+    expected = subset.model_dump(exclude={"experiment_name", "output_batchnorm"})
+    assert no_bn.model_dump(exclude={"experiment_name", "output_batchnorm"}) == expected
 
 
 def test_upload_run_dir_keeps_last_checkpoint_and_delete_keeps_logs(tmp_path, monkeypatch):
@@ -162,6 +171,7 @@ def test_write_train_time_records_elapsed_seconds(tmp_path):
     assert payload["experiment_name"] == "overfit_subset128_mse"
     assert payload["exit_code"] == 0
     assert payload["elapsed_seconds"] == 3661.4
+    assert payload["elapsed"] == "1h 1m 1s"
 
 
 def test_destroy_this_instance_skips_when_upload_failed_or_keep_alive(monkeypatch):

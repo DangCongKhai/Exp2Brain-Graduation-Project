@@ -15,7 +15,7 @@ from src.maps.activation_volume import (
     voxel_to_millimetres,
     write_activation_maps,
 )
-from src.models.decoder import BrainDecoder, build_output_activation
+from src.models.decoder import BrainDecoder, SimpleConvResBlock3D, build_output_activation
 import torch
 
 
@@ -151,6 +151,38 @@ def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
 def test_brain_decoder_matches_cropped_map_shape():
     decoder = BrainDecoder(64, 1)
     prediction = decoder(torch.rand(2, 64, 4, 5, 4))
+    assert prediction.shape == (2, 1, 40, 48, 40)
+
+
+def test_simple_conv_block_skips_batchnorm_by_default():
+    torch.manual_seed(0)
+    block = SimpleConvResBlock3D(4, 1, torch.nn.Identity())
+    assert block.use_batchnorm is False
+    inputs = torch.rand(2, 4, 6, 6, 6) * 5 + 3
+    with torch.no_grad():
+        assert torch.equal(block(inputs), block.conv1(inputs))
+
+
+def test_simple_conv_block_applies_batchnorm_when_enabled():
+    torch.manual_seed(0)
+    block = SimpleConvResBlock3D(4, 1, torch.nn.Identity(), use_batchnorm=True).train()
+    inputs = torch.rand(2, 4, 6, 6, 6) * 5 + 3
+    with torch.no_grad():
+        output = block(inputs)
+    # Training-mode BatchNorm with gamma=1, beta=0 gives mean 0 and std 1.
+    assert abs(float(output.mean())) < 1e-4
+    assert abs(float(output.std(unbiased=False)) - 1.0) < 1e-3
+
+
+def test_output_batchnorm_switch():
+    with_bn = BrainDecoder(64, 1, output_batchnorm=True)
+    without_bn = BrainDecoder(64, 1, output_batchnorm=False)
+    assert with_bn.out.use_batchnorm is True
+    assert without_bn.out.use_batchnorm is False
+    for decoder in (with_bn, without_bn):
+        for hidden in (decoder.trans_1, decoder.trans_2, decoder.trans_3):
+            assert isinstance(hidden.bn1, torch.nn.BatchNorm3d)
+    prediction = without_bn(torch.rand(2, 64, 4, 5, 4))
     assert prediction.shape == (2, 1, 40, 48, 40)
 
 
