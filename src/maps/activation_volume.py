@@ -156,12 +156,12 @@ def cropped_mni_affine() -> np.ndarray:
     return affine
 
 
-def load_full_brain_mask() -> np.ndarray:
+def load_full_brain_mask(resolution: int = 4) -> np.ndarray:
     """Resample the 4 mm MNI152 brain mask onto the project full grid."""
     from nilearn.datasets import load_mni152_brain_mask
     from nilearn.image import resample_img
 
-    source = load_mni152_brain_mask(resolution=VOXEL_SIZE_MM)
+    source = load_mni152_brain_mask(resolution=resolution)
     resampled = resample_img(
         source,
         target_affine=full_mni_affine(),
