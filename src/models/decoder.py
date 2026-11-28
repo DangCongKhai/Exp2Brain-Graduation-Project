@@ -3,7 +3,7 @@ import torch.nn as nn
 
 
 class SimpleConvResBlock3D(nn.Module):
-    def __init__(self, in_channels, out_channels, act_fn, use_batchnorm=False):
+    def __init__(self, in_channels, out_channels, act_fn, use_batchnorm=True):
         super().__init__()
         self.conv1 = nn.Conv3d(in_channels, out_channels, kernel_size=3, stride=1, padding=2)
         self.use_batchnorm = use_batchnorm
@@ -57,6 +57,8 @@ def build_output_activation(output_activation: str) -> nn.Module:
         return nn.Identity()
     if output_activation == "sigmoid":
         return nn.Sigmoid()
+    if output_activation == "relu":
+        return nn.ReLU()
     if output_activation == "hardtanh_0_1":
         return nn.Hardtanh(min_val=0.0, max_val=1.0)
     raise ValueError(f"Unsupported output_activation: {output_activation}")
@@ -70,7 +72,7 @@ class BrainDecoder(nn.Module):
         act_fn=nn.Sigmoid,
         num_filter=256,
         output_activation: str = "none",
-        output_batchnorm: bool = False,
+        output_batchnorm: bool = True,
     ):
         super().__init__()
         self.in_channels = in_channels

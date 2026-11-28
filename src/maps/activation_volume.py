@@ -161,7 +161,7 @@ def load_full_brain_mask() -> np.ndarray:
     from nilearn.datasets import load_mni152_brain_mask
     from nilearn.image import resample_img
 
-    source = load_mni152_brain_mask(resolution=4)
+    source = load_mni152_brain_mask(resolution=VOXEL_SIZE_MM)
     resampled = resample_img(
         source,
         target_affine=full_mni_affine(),

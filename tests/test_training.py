@@ -31,8 +31,8 @@ def test_load_train_config_defaults_and_json(tmp_path):
     config = TrainConfig()
     assert config.seed == 42
     assert config.batch_size == 16
-    assert config.epochs == 200
-    assert config.early_stopping_patience == 20
+    assert config.epochs == 1000
+    assert config.early_stopping_patience == 200
     assert config.disable_early_stopping is False
     assert config.lr_schedule == "linear_warmup"
     assert config.train_subset_size is None
@@ -47,7 +47,7 @@ def test_load_train_config_defaults_and_json(tmp_path):
     )
     assert shipped.pretrained_bert_dir == "allenai/scibert_scivocab_uncased"
     assert shipped.epochs == 1000
-    assert shipped.early_stopping_patience == 20
+    assert shipped.early_stopping_patience == 200
     assert shipped.disable_early_stopping is False
     assert shipped.lr_schedule == "linear_warmup"
     assert shipped.train_subset_size is None

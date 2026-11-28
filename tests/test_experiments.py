@@ -55,8 +55,9 @@ def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
         "overfit_subset256_mse",
         "overfit_subset512_mse",
         "overfit_subset128_mse_no_output_bn",
+        "overfit_subset512_mse_no_output_bn",
     ]
-    assert base.output_batchnorm is False
+    assert base.output_batchnorm is True
     subset = build_experiment_config(base, registry, "overfit_subset128_mse")
     assert subset.output_activation == "none"
     assert subset.loss_name == "mse"

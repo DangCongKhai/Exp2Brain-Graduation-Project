@@ -1,0 +1,14 @@
+{
+  "full_none_mse": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "mse",
+    "train_subset_size": null
+  },
+  "full_relu_mse": {
+    "output_activation": "relu",
+    "output_batchnorm": true,
+    "loss_name": "mse",
+    "train_subset_size": null
+  }
+}

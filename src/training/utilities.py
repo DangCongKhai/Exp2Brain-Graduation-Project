@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import torch
 from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 from pydantic import BaseModel
 from torch.utils.data import DataLoader
 
@@ -146,10 +147,13 @@ def load_experiment_metrics(metrics_path: Path | str) -> pd.DataFrame:
 def plot_learning_curves(
     metrics: pd.DataFrame,
     *,
+    first_epoch: int = 2,
     title: str | None = None,
     output_path: Path | str | None = None,
 ) -> Figure:
-    """Plot train/val MSE and Pearson curves from a Lightning metrics CSV."""
+    """Plot train/val MSE and Pearson curves from epoch 2 onward."""
+    if "epoch" in metrics:
+        metrics = metrics.loc[metrics["epoch"] >= first_epoch]
     train_metrics = (
         metrics.dropna(subset=["train/mse"]).sort_values("epoch")
         if "train/mse" in metrics.columns
@@ -160,7 +164,7 @@ def plot_learning_curves(
         if "val/mse" in metrics.columns
         else metrics.iloc[0:0]
     )
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharex=True)
 
     if not train_metrics.empty:
         axes[0].plot(train_metrics["epoch"], train_metrics["train/mse"], label="train")
@@ -177,15 +181,15 @@ def plot_learning_curves(
             label=f"best val MSE (epoch {int(best_mse_row['epoch'])})",
         )
         mse_values = [float(validation_metrics["val/mse"].max())]
-        if not train_metrics.empty and (train_metrics["epoch"] > 0).any():
-            mse_values.append(
-                float(train_metrics.loc[train_metrics["epoch"] > 0, "train/mse"].max())
-            )
-        axes[0].set_ylim(0, max(mse_values) * 1.35)
+        if not train_metrics.empty:
+            mse_values.append(float(train_metrics["train/mse"].max()))
+        if max(mse_values) > 0:
+            axes[0].set_ylim(0, max(mse_values) * 1.35)
     axes[0].set_xlabel("Epoch")
     axes[0].set_ylabel("MSE")
     axes[0].set_title("Mean squared error")
-    axes[0].legend(fontsize=8)
+    if axes[0].get_legend_handles_labels()[0]:
+        axes[0].legend(fontsize=8)
 
     if "train/corr" in metrics.columns:
         train_corr = metrics.dropna(subset=["train/corr"]).sort_values("epoch")
@@ -211,7 +215,36 @@ def plot_learning_curves(
     axes[1].set_xlabel("Epoch")
     axes[1].set_ylabel("Pearson r")
     axes[1].set_title("Correlation")
-    axes[1].legend(fontsize=8)
+    if axes[1].get_legend_handles_labels()[0]:
+        axes[1].legend(fontsize=8)
+
+    right_epoch = max(first_epoch + 1, axes[0].get_xlim()[1])
+    axes[0].set_xlim(0, right_epoch)
+    axes[0].xaxis.set_major_locator(MaxNLocator(integer=True))
+    ticks = axes[0].get_xticks()
+
+    # Reserve at least 4% of the axis for the empty interval before the
+    # first plotted epoch. Keep the scale linear over the data.
+    start_width = (right_epoch - first_epoch) / 24
+    if start_width > first_epoch:
+        start_scale = start_width / first_epoch
+        offset = start_width - first_epoch
+        axes[0].set_xscale(
+            "function",
+            functions=(
+                lambda epoch: np.where(
+                    epoch <= first_epoch, epoch * start_scale, epoch + offset
+                ),
+                lambda position: np.where(
+                    position <= start_width, position / start_scale, position - offset
+                ),
+            ),
+        )
+        for axis in axes:
+            axis.set_xlabel(f"Epoch (0–{first_epoch} interval widened)")
+    axes[0].set_xticks(
+        [0, first_epoch, *ticks[(ticks > first_epoch) & (ticks <= right_epoch)]]
+    )
 
     if title:
         fig.suptitle(title)

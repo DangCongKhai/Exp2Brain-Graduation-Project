@@ -22,11 +22,11 @@ class TrainConfig(BaseModel):
     pretrained_bert_dir: str = "allenai/scibert_scivocab_uncased"
     loss_name: str = "mse"
     peak_weight: float = 10.0
-    output_activation: Literal["none", "sigmoid"] = "none"
-    output_batchnorm: bool = False
+    output_activation: Literal["none", "sigmoid", "relu"] = "none"
+    output_batchnorm: bool = True
     experiment_name: str = "default"
-    epochs: int = 200
-    early_stopping_patience: int = 20
+    epochs: int = 1000
+    early_stopping_patience: int = 200
     disable_early_stopping: bool = False
     lr_schedule: Literal["linear_warmup", "constant"] = "linear_warmup"
     train_subset_size: int | None = Field(default=None, ge=1)
