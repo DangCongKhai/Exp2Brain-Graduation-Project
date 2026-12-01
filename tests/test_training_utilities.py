@@ -58,7 +58,7 @@ def test_find_latest_metrics_and_best_corr_checkpoint(tmp_path):
     assert find_named_checkpoint(tmp_path, "last") == latest
     assert find_named_checkpoint(tmp_path, "best-corr") == best_corr
     assert checkpoint_output_dir(tmp_path, "best-corr") == tmp_path / "analysis"
-    assert checkpoint_output_dir(tmp_path, "last") == tmp_path / "analysis" / "last"
+    assert checkpoint_output_dir(tmp_path, "last") == tmp_path / "analysis"
     assert find_latest_metrics_csv(tmp_path / "missing") is None
     assert find_best_corr_checkpoint(tmp_path / "missing") is None
     assert find_last_checkpoint(tmp_path / "missing") is None

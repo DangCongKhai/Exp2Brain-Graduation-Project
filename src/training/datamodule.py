@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,8 @@ from src.inventory import read_jsonl
 from src.training.config import TrainConfig, resolve_repo_path
 
 TOKENIZE_MAX_LENGTH = 512
+SPLITS = ("train", "val", "test")
+CONTRAST_FIELDS = ("pmid", "table_id", "block_id")
 
 
 def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None:
@@ -109,6 +112,59 @@ def train_subset_manifest_records(rows: list[dict]) -> list[dict]:
     ]
 
 
+def prepare_evaluation_text(
+    rows: list[dict], *, split: str, text_mode: str, shuffle_seed: int
+) -> list[dict]:
+    """Copy evaluation rows and change the input text while retaining target order."""
+    results = [dict(row) for row in rows]
+    if text_mode == "original":
+        return results
+    if split not in ("val", "test") or any(row["split"] != split for row in rows):
+        raise ValueError("Text controls require rows from a single validation or test split.")
+    if text_mode == "title-only":
+        titles: dict[int, str] = {}
+        for row in results:
+            pmid = row["pmid"]
+            title = " ".join(row.get("paper_title", "").split())
+            if title and titles.setdefault(pmid, title) != title:
+                raise ValueError(f"Conflicting titles for PMID {pmid} in {split}.")
+        for row in results:
+            pmid = row["pmid"]
+            if pmid not in titles:
+                raise ValueError(f"Missing title for PMID {pmid} in {split}.")
+            row["text"] = titles[pmid]
+        return results
+    if text_mode != "shuffled":
+        raise ValueError(f"Unknown evaluation text mode: {text_mode}.")
+
+    by_paper: dict[int, list[int]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        by_paper[row["pmid"]].append(index)
+    largest_group = max(map(len, by_paper.values()), default=0)
+    if len(by_paper) < 2 or 2 * largest_group > len(rows):
+        raise ValueError(
+            f"Cannot shuffle {split} across papers: need at least two papers and "
+            "no paper may have more than half the rows."
+        )
+
+    rng = random.Random(f"{shuffle_seed}:{split}")
+    groups = list(by_paper.values())
+    rng.shuffle(groups)
+    for group in groups:
+        rng.shuffle(group)
+    order = [index for group in groups for index in group]
+    # Rotating contiguous paper groups by the largest group size ensures
+    # that no target receives text from its own paper, with no replacements.
+    sources = order[largest_group:] + order[:largest_group]
+    for target_index, source_index in zip(order, sources):
+        source = rows[source_index]
+        target = results[target_index]
+        target["text"] = source["text"]
+        for field in CONTRAST_FIELDS:
+            target[f"source_{field}"] = source[field]
+    return results
+
+
 def join_blocks_to_maps(
     experiment_blocks: list[dict],
     index_rows: list[dict],
@@ -160,6 +216,7 @@ def join_blocks_to_maps(
                 "table_id": key[1],
                 "block_id": key[2],
                 "text": text,
+                "paper_title": str((block.get("text_sources") or {}).get("title") or ""),
                 "npy_path": str(npy_path),
                 "split": split,
                 "n_peaks_in_grid": int(index_row.get("n_peaks_in_grid") or 0),
@@ -177,7 +234,8 @@ class Text2BrainDataModule(LightningDataModule):
         self.val_rows: list[dict] = []
         self.test_rows: list[dict] = []
 
-    def setup(self, stage: str | None = None) -> None:
+    def load_split_rows(self, splits: tuple[str, ...] = SPLITS) -> dict[str, list[dict]]:
+        """Load joined rows in evaluation order, without loading a tokenizer."""
         blocks_path = resolve_repo_path(
             self.repo_root, self.config.experiment_blocks_path
         )
@@ -189,21 +247,25 @@ class Text2BrainDataModule(LightningDataModule):
         )
         experiment_blocks = read_jsonl(blocks_path)
         index_rows = read_jsonl(index_path)
-        self.train_rows = join_blocks_to_maps(
-            experiment_blocks, index_rows, maps_root, split="train"
-        )
-        if self.config.train_subset_size is not None:
-            self.train_rows = select_train_subset(
-                self.train_rows,
+        rows = {
+            split: join_blocks_to_maps(
+                experiment_blocks, index_rows, maps_root, split=split
+            )
+            for split in splits
+        }
+        if "train" in rows and self.config.train_subset_size is not None:
+            rows["train"] = select_train_subset(
+                rows["train"],
                 self.config.train_subset_size,
                 self.config.seed,
             )
-        self.val_rows = join_blocks_to_maps(
-            experiment_blocks, index_rows, maps_root, split="val"
-        )
-        self.test_rows = join_blocks_to_maps(
-            experiment_blocks, index_rows, maps_root, split="test"
-        )
+        return rows
+
+    def setup(self, stage: str | None = None) -> None:
+        rows = self.load_split_rows()
+        self.train_rows = rows["train"]
+        self.val_rows = rows["val"]
+        self.test_rows = rows["test"]
         tokenizer = BertTokenizer.from_pretrained(self.config.pretrained_bert_dir)
         tokenize_experiment_rows(self.train_rows, tokenizer)
         tokenize_experiment_rows(self.val_rows, tokenizer)

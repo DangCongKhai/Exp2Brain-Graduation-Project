@@ -5,12 +5,12 @@ from __future__ import annotations
 import torch
 
 
-def pearson_correlations(
+def pearson_correlations_with_validity(
     prediction: torch.Tensor,
     target: torch.Tensor,
     brain_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Pearson r for each sample in the batch.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return each sample's Pearson r and whether that correlation is defined.
 
     Args:
         prediction (torch.Tensor): Predicted maps, shape ``(batch, ...)``.
@@ -18,7 +18,7 @@ def pearson_correlations(
         brain_mask (torch.Tensor | None): Optional brain voxel mask.
 
     Returns:
-        torch.Tensor: One correlation per batch item.
+        tuple: Scores (zero for undefined correlations) and their validity mask.
     """
     pred = prediction.reshape(prediction.shape[0], -1)
     tgt = target.reshape(target.shape[0], -1)
@@ -30,10 +30,18 @@ def pearson_correlations(
     tgt = tgt - tgt.mean(dim=1, keepdim=True)
     numerator = (pred * tgt).sum(dim=1)
     denominator = pred.norm(dim=1) * tgt.norm(dim=1)
-    valid = denominator > 1e-8
+    valid = (denominator > 1e-8) & torch.isfinite(denominator) & torch.isfinite(numerator)
     correlations = torch.zeros_like(numerator)
     correlations[valid] = numerator[valid] / denominator[valid]
-    return correlations
+    return correlations, valid
+
+
+def pearson_correlations(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    brain_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return pearson_correlations_with_validity(prediction, target, brain_mask)[0]
 
 
 def mean_pearson_correlation(

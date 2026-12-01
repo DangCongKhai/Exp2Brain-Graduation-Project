@@ -20,7 +20,7 @@ from src.training.config import (
     find_latest_epoch_checkpoint,
     load_train_config,
 )
-from src.training.metrics import pearson_correlations
+from src.training.metrics import pearson_correlations_with_validity
 
 
 class SplitCorrelationSummary(BaseModel):
@@ -67,13 +67,47 @@ def find_latest_metrics_csv(run_dir: Path | str) -> Path | None:
 
 
 def find_best_corr_checkpoint(run_dir: Path | str) -> Path | None:
-    checkpoints_dir = Path(run_dir) / "checkpoints"
-    if not checkpoints_dir.exists():
-        checkpoints_dir = Path(run_dir)
-    matches = sorted(checkpoints_dir.glob("best-corr*.ckpt"))
+    run = Path(run_dir)
+    matches = [path for path in (run / "checkpoints").glob("best-corr*.ckpt") if path.is_file()]
     if not matches:
-        return None
-    return matches[-1]
+        matches = [path for path in run.glob("best-corr*.ckpt") if path.is_file()]
+    if len(matches) <= 1:
+        return matches[0] if matches else None
+
+    recorded_scores: dict[int, float] = {}
+    metrics_path = find_latest_metrics_csv(run)
+    if metrics_path is not None:
+        metrics = load_experiment_metrics(metrics_path)
+        if {"epoch", "val/corr"} <= set(metrics.columns):
+            for epoch, scores in metrics.groupby("epoch")["val/corr"]:
+                scores = pd.to_numeric(scores, errors="coerce")
+                finite = scores[np.isfinite(scores)].unique()
+                if len(finite) == 1:
+                    recorded_scores[int(epoch)] = float(finite[0])
+
+    candidates = {}
+    exact = {}
+    for path in matches:
+        label = re.search(r"epoch=(\d+).*?val_corr=(-?\d+(?:\.\d+)?)", path.stem)
+        if label is None:
+            raise ValueError(
+                f"Ambiguous best correlation checkpoints in {run}: "
+                f"{path.name} lacks an epoch or validation score."
+            )
+        epoch, value = label.groups()
+        candidates[path] = float(value)
+        score = recorded_scores.get(int(epoch))
+        if score is not None and round(score, len(value.partition(".")[2])) == candidates[path]:
+            exact[path] = score
+    scores = exact if len(exact) == len(matches) else candidates
+    best_score = max(scores.values())
+    winners = [path for path, score in scores.items() if score == best_score]
+    if len(winners) != 1:
+        raise ValueError(
+            f"Ambiguous best correlation checkpoints in {run}: "
+            "multiple checkpoints share the top validation score."
+        )
+    return winners[0]
 
 
 def find_last_checkpoint(run_dir: Path | str) -> Path | None:
@@ -120,24 +154,10 @@ def find_named_checkpoint(run_dir: Path | str, checkpoint_name: str) -> Path | N
 
 
 def checkpoint_output_dir(run_dir: Path | str, checkpoint_name: str) -> Path:
-    """Directory for plots and summaries of one checkpoint.
-
-    Best validation correlation stays in ``analysis/``. The final weights
-    go in ``analysis/last/`` so the two scores are not overwritten.
-
-    Args:
-        run_dir (Path | str): Experiment run directory.
-        checkpoint_name (str): ``best-corr`` or ``last``.
-
-    Returns:
-        Path: Output directory for that checkpoint.
-    """
-    analysis_dir = Path(run_dir) / "analysis"
-    if checkpoint_name == "best-corr":
-        return analysis_dir
-    if checkpoint_name == "last":
-        return analysis_dir / "last"
-    raise ValueError(f"Unsupported checkpoint name: {checkpoint_name}")
+    """Both checkpoint roles share a directory and use distinct filenames."""
+    if checkpoint_name not in {"best-corr", "last"}:
+        raise ValueError(f"Unsupported checkpoint name: {checkpoint_name}")
+    return Path(run_dir) / "analysis"
 
 
 def load_experiment_metrics(metrics_path: Path | str) -> pd.DataFrame:
@@ -489,7 +509,6 @@ def write_experiment_summary_tables(
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     correlation_path = output / "correlation_summary.csv"
-    prediction_path = output / "prediction_range.csv"
     _pivot_split_table(
         [row.model_dump() for row in correlation_rows],
         [
@@ -500,11 +519,21 @@ def write_experiment_summary_tables(
             ("max", "max"),
         ],
     ).to_csv(correlation_path, index=False)
+    return correlation_path, write_prediction_range_table(prediction_rows, output)
+
+
+def write_prediction_range_table(
+    prediction_rows: list[SplitPredictionRange], output_dir: Path | str
+) -> Path:
+    """Write the existing prediction-range report independently of correlations."""
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    prediction_path = output / "prediction_range.csv"
     _pivot_split_table(
         [row.model_dump() for row in prediction_rows],
         [("min", "min"), ("max", "max"), ("mean", "mean")],
     ).to_csv(prediction_path, index=False)
-    return correlation_path, prediction_path
+    return prediction_path
 
 
 def load_trained_module(
@@ -543,15 +572,15 @@ def eval_dataloader_for_split(datamodule, split: str) -> DataLoader:
 
 
 @torch.no_grad()
-def score_split(
+def score_split_with_validity(
     module,
     dataloader: DataLoader,
     *,
     experiment_name: str,
     split: str,
     device: torch.device | None = None,
-) -> tuple[np.ndarray, SplitPredictionRange]:
-    """Run the model on a split; return Pearson r and prediction range.
+) -> tuple[np.ndarray, np.ndarray, SplitPredictionRange]:
+    """Run a split and return Pearson scores, their validity, and prediction range.
 
     Args:
         module: Lightning module with ``brain_mask`` and a ``model``.
@@ -563,13 +592,13 @@ def score_split(
             module device.
 
     Returns:
-        tuple[np.ndarray, SplitPredictionRange]: Per-sample correlations and
-        brain-masked prediction min/max/mean.
+        tuple: Per-sample scores, a matching validity array, and prediction stats.
     """
     module.eval()
     target_device = device or next(module.parameters()).device
     module.to(target_device)
     correlations: list[np.ndarray] = []
+    validity: list[np.ndarray] = []
     prediction_min = float("inf")
     prediction_max = float("-inf")
     prediction_sum = 0.0
@@ -579,10 +608,11 @@ def score_split(
         attention_mask = batch["attention_mask"].to(target_device)
         target = batch["target"].to(target_device)
         prediction = module.model(input_ids, attention_mask)
-        batch_correlations = pearson_correlations(
+        batch_correlations, batch_validity = pearson_correlations_with_validity(
             prediction, target, module.brain_mask
         )
         correlations.append(batch_correlations.detach().cpu().numpy())
+        validity.append(batch_validity.detach().cpu().numpy())
         voxels = _masked_prediction_voxels(prediction, module.brain_mask)
         if voxels.numel() == 0:
             continue
@@ -608,7 +638,22 @@ def score_split(
         max=prediction_max,
         mean=prediction_mean,
     )
-    return correlation_values, prediction_range
+    valid_values = np.concatenate(validity) if validity else np.zeros(0, dtype=bool)
+    return correlation_values, valid_values, prediction_range
+
+
+def score_split(
+    module,
+    dataloader: DataLoader,
+    *,
+    experiment_name: str,
+    split: str,
+    device: torch.device | None = None,
+) -> tuple[np.ndarray, SplitPredictionRange]:
+    correlations, _, prediction_range = score_split_with_validity(
+        module, dataloader, experiment_name=experiment_name, split=split, device=device
+    )
+    return correlations, prediction_range
 
 
 def score_split_correlations(
