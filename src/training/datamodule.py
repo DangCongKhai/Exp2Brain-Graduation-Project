@@ -112,6 +112,21 @@ def train_subset_manifest_records(rows: list[dict]) -> list[dict]:
     ]
 
 
+def use_paper_titles(rows: list[dict], *, split: str) -> None:
+    """Set each row's text to the single title recorded for its paper."""
+    titles: dict[int, str] = {}
+    for row in rows:
+        pmid = row["pmid"]
+        title = " ".join(row.get("paper_title", "").split())
+        if title and titles.setdefault(pmid, title) != title:
+            raise ValueError(f"Conflicting titles for PMID {pmid} in {split}.")
+    for row in rows:
+        pmid = row["pmid"]
+        if pmid not in titles:
+            raise ValueError(f"Missing title for PMID {pmid} in {split}.")
+        row["text"] = titles[pmid]
+
+
 def prepare_evaluation_text(
     rows: list[dict], *, split: str, text_mode: str, shuffle_seed: int
 ) -> list[dict]:
@@ -122,17 +137,7 @@ def prepare_evaluation_text(
     if split not in ("val", "test") or any(row["split"] != split for row in rows):
         raise ValueError("Text controls require rows from a single validation or test split.")
     if text_mode == "title-only":
-        titles: dict[int, str] = {}
-        for row in results:
-            pmid = row["pmid"]
-            title = " ".join(row.get("paper_title", "").split())
-            if title and titles.setdefault(pmid, title) != title:
-                raise ValueError(f"Conflicting titles for PMID {pmid} in {split}.")
-        for row in results:
-            pmid = row["pmid"]
-            if pmid not in titles:
-                raise ValueError(f"Missing title for PMID {pmid} in {split}.")
-            row["text"] = titles[pmid]
+        use_paper_titles(results, split=split)
         return results
     if text_mode != "shuffled":
         raise ValueError(f"Unknown evaluation text mode: {text_mode}.")
@@ -235,7 +240,7 @@ class Text2BrainDataModule(LightningDataModule):
         self.test_rows: list[dict] = []
 
     def load_split_rows(self, splits: tuple[str, ...] = SPLITS) -> dict[str, list[dict]]:
-        """Load joined rows in evaluation order, without loading a tokenizer."""
+        """Load ordered rows, applying the configured text mode only to training."""
         blocks_path = resolve_repo_path(
             self.repo_root, self.config.experiment_blocks_path
         )
@@ -259,6 +264,8 @@ class Text2BrainDataModule(LightningDataModule):
                 self.config.train_subset_size,
                 self.config.seed,
             )
+        if self.config.input_text_mode == "title-only" and "train" in rows:
+            use_paper_titles(rows["train"], split="train")
         return rows
 
     def setup(self, stage: str | None = None) -> None:

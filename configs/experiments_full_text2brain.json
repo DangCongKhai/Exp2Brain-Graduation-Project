@@ -10,5 +10,12 @@
     "output_batchnorm": true,
     "loss_name": "mse",
     "train_subset_size": null
+  },
+  "full_title_only_mse": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "mse",
+    "train_subset_size": null,
+    "input_text_mode": "title-only"
   }
 }

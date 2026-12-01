@@ -33,6 +33,9 @@ class TrainConfig(BaseModel):
     weight_decay: float = 1e-6
     num_workers: int = 4
     checkpoint_dir: str = "outputs/text2brain"
+    input_text_mode: Literal["original", "title-only"] = Field(
+        default="original", description="Text used for the training split only."
+    )
     experiment_blocks_path: str = "data/processed/experiment_blocks.jsonl"
     activation_index_path: str = "data/processed/activation_maps/index.jsonl"
     activation_maps_root: str = "data/processed/activation_maps"
