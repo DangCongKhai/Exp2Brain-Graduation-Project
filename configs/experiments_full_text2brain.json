@@ -17,5 +17,14 @@
     "loss_name": "mse",
     "train_subset_size": null,
     "input_text_mode": "title-only"
+  },
+  "full_none_peak_weighted_mse": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse",
+    "peak_weight": 10.0,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "early_stopping_patience": 300
   }
 }
