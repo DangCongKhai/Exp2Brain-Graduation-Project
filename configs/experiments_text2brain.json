@@ -1,0 +1,34 @@
+{
+  "none_mse": {
+    "output_activation": "none",
+    "loss_name": "mse"
+  },
+  "none_brain_masked_mse": {
+    "output_activation": "none",
+    "loss_name": "brain_masked_mse"
+  },
+  "none_peak_weighted_mse": {
+    "output_activation": "none",
+    "loss_name": "peak_weighted_mse"
+  },
+  "none_brain_masked_peak_weighted_mse": {
+    "output_activation": "none",
+    "loss_name": "brain_masked_peak_weighted_mse"
+  },
+  "sigmoid_mse": {
+    "output_activation": "sigmoid",
+    "loss_name": "mse"
+  },
+  "sigmoid_brain_masked_mse": {
+    "output_activation": "sigmoid",
+    "loss_name": "brain_masked_mse"
+  },
+  "sigmoid_peak_weighted_mse": {
+    "output_activation": "sigmoid",
+    "loss_name": "peak_weighted_mse"
+  },
+  "sigmoid_brain_masked_peak_weighted_mse": {
+    "output_activation": "sigmoid",
+    "loss_name": "brain_masked_peak_weighted_mse"
+  }
+}

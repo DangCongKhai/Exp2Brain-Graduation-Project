@@ -1,0 +1,62 @@
+{
+  "overfit_subset128_mse": {
+    "output_activation": "none",
+    "loss_name": "mse",
+    "output_batchnorm": true,
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 128,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-2
+  },
+  "overfit_subset256_mse": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 256,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-2
+  },
+  "overfit_subset512_mse": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 512,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-2
+  },
+  "overfit_subset128_mse_no_output_bn": {
+    "output_activation": "none",
+    "output_batchnorm": false,
+    "loss_name": "mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 128,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-2
+  },
+  "overfit_subset512_mse_no_output_bn": {
+    "output_activation": "none",
+    "output_batchnorm": false,
+    "loss_name": "mse",
+    "dropout": 0,
+    "weight_decay": 0,
+    "disable_early_stopping": true,
+    "lr_schedule": "constant",
+    "train_subset_size": 512,
+    "encoder_learning_rate": 1e-5,
+    "decoder_learning_rate": 1e-2
+  }
+}

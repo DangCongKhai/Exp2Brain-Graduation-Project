@@ -1,0 +1,216 @@
+"""Experiment registry, upload staging, and instance teardown helpers."""
+
+from pathlib import Path
+
+from src.training.config import load_train_config
+from src.training.experiments import (
+    UPLOAD_IGNORE_PATTERNS,
+    build_experiment_config,
+    delete_checkpoints,
+    destroy_this_instance,
+    load_experiment_registry,
+    select_experiment_names,
+    start_background_upload,
+    upload_run_dir,
+)
+
+
+def test_experiment_registry_has_eight_named_overlays():
+    registry = load_experiment_registry(
+        Path(__file__).resolve().parents[1] / "configs/experiments_text2brain.json"
+    )
+    assert len(registry) == 8
+    assert "none_brain_masked_mse" in registry
+    assert "sigmoid_brain_masked_mse" in registry
+    assert "hardtanh01_brain_masked_mse" not in registry
+    names = select_experiment_names(registry, "none_mse,sigmoid_mse")
+    assert names == ["none_mse", "sigmoid_mse"]
+    try:
+        select_experiment_names(registry, "not_a_real_experiment")
+    except ValueError as error:
+        assert "not_a_real_experiment" in str(error)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_build_experiment_config_merges_base_and_overlay():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(repo_root / "configs/experiments_text2brain.json")
+    config = build_experiment_config(base, registry, "sigmoid_peak_weighted_mse")
+    assert config.experiment_name == "sigmoid_peak_weighted_mse"
+    assert config.output_activation == "sigmoid"
+    assert config.loss_name == "peak_weighted_mse"
+    assert config.batch_size == base.batch_size
+
+
+def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_overfit_text2brain.json"
+    )
+    assert list(registry) == [
+        "overfit_subset128_mse",
+        "overfit_subset256_mse",
+        "overfit_subset512_mse",
+        "overfit_subset128_mse_no_output_bn",
+        "overfit_subset512_mse_no_output_bn",
+    ]
+    assert base.output_batchnorm is True
+    subset = build_experiment_config(base, registry, "overfit_subset128_mse")
+    assert subset.output_activation == "none"
+    assert subset.loss_name == "mse"
+    assert subset.dropout == 0
+    assert subset.weight_decay == 0
+    assert subset.disable_early_stopping is True
+    assert subset.lr_schedule == "constant"
+    assert subset.train_subset_size == 128
+    assert subset.encoder_learning_rate == 1e-5
+    assert subset.decoder_learning_rate == 1e-2
+    assert subset.epochs == base.epochs
+    middle = build_experiment_config(base, registry, "overfit_subset256_mse")
+    largest = build_experiment_config(base, registry, "overfit_subset512_mse")
+    assert middle.train_subset_size == 256
+    assert largest.train_subset_size == 512
+    assert middle.loss_name == "mse"
+    assert largest.decoder_learning_rate == subset.decoder_learning_rate
+    assert base.decoder_learning_rate == 3e-2
+    assert subset.output_batchnorm is True
+    assert middle.output_batchnorm is True
+    assert largest.output_batchnorm is True
+    no_bn = build_experiment_config(base, registry, "overfit_subset128_mse_no_output_bn")
+    assert no_bn.output_batchnorm is False
+    expected = subset.model_dump(exclude={"experiment_name", "output_batchnorm"})
+    assert no_bn.model_dump(exclude={"experiment_name", "output_batchnorm"}) == expected
+
+
+def test_upload_run_dir_keeps_last_checkpoint_and_delete_keeps_logs(tmp_path, monkeypatch):
+    run_dir = tmp_path / "run"
+    checkpoints = run_dir / "checkpoints"
+    logs = run_dir / "logs" / "version_0"
+    checkpoints.mkdir(parents=True)
+    logs.mkdir(parents=True)
+    (run_dir / "train_config.json").write_text("{}", encoding="utf-8")
+    (checkpoints / "best-mse.ckpt").write_bytes(b"mse")
+    (checkpoints / "last.ckpt").write_bytes(b"last")
+    (logs / "metrics.csv").write_text("epoch,val/loss\n", encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    class FakeApi:
+        def upload_folder(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: FakeApi())
+    upload_run_dir(run_dir, "user/repo", "none_mse/seed42")
+    assert captured["folder_path"] == str(run_dir)
+    assert captured["ignore_patterns"] == UPLOAD_IGNORE_PATTERNS
+    assert "**/last.ckpt" not in captured["ignore_patterns"]
+
+    delete_checkpoints(run_dir)
+    assert not checkpoints.exists()
+    assert (run_dir / "train_config.json").exists()
+    assert (run_dir / "logs").exists()
+
+
+def test_start_background_upload_includes_last_checkpoint(monkeypatch, tmp_path):
+    captured: dict[str, object] = {}
+
+    def fake_popen(command, cwd=None):
+        captured["command"] = command
+        captured["cwd"] = cwd
+
+        class Process:
+            pid = 7
+
+        return Process()
+
+    monkeypatch.setattr("src.training.experiments.subprocess.Popen", fake_popen)
+    start_background_upload(
+        tmp_path,
+        "user/repo",
+        "overfit_subset128_mse/seed42",
+    )
+    script = captured["command"][2]
+    assert "ignore_patterns" not in script
+    assert "last.ckpt" not in script
+
+
+def test_run_experiment_analysis_requests_last_checkpoint(monkeypatch, tmp_path):
+    from scripts.run_experiments import run_experiment_analysis
+
+    captured: dict[str, object] = {}
+
+    def fake_run(command, check=False):
+        captured["command"] = command
+
+        class Result:
+            returncode = 0
+
+        return Result()
+
+    monkeypatch.setattr("scripts.run_experiments.subprocess.run", fake_run)
+    exit_code = run_experiment_analysis(
+        tmp_path, tmp_path / "experiments.json", "overfit_subset128_mse"
+    )
+    assert exit_code == 0
+    command = list(captured["command"])
+    assert command[command.index("--checkpoints") + 1] == "best-corr,last"
+    assert command[command.index("--splits") + 1] == "train,val,test"
+    assert command[command.index("--only") + 1] == "overfit_subset128_mse"
+
+
+def test_write_train_time_records_elapsed_seconds(tmp_path):
+    import json
+
+    from scripts.run_experiments import format_training_duration, write_train_time
+
+    assert format_training_duration(3661) == "1h 1m 1s"
+    path = write_train_time(tmp_path, "overfit_subset128_mse", 0, 3661.4)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["experiment_name"] == "overfit_subset128_mse"
+    assert payload["exit_code"] == 0
+    assert payload["elapsed_seconds"] == 3661.4
+    assert payload["elapsed"] == "1h 1m 1s"
+
+
+def test_destroy_this_instance_skips_when_upload_failed_or_keep_alive(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(command, check=False):
+        calls.append(command)
+
+        class Result:
+            returncode = 0
+
+        return Result()
+
+    monkeypatch.setattr("src.training.experiments.subprocess.run", fake_run)
+    monkeypatch.setenv("RUNPOD_POD_ID", "pod-1")
+    destroy_this_instance(uploads_ok=False)
+    destroy_this_instance(uploads_ok=True, keep_alive=True)
+    assert calls == []
+    destroy_this_instance(uploads_ok=True)
+    assert calls == [["runpodctl", "remove", "pod", "pod-1"]]
+    calls.clear()
+    destroy_this_instance(uploads_ok=True, analysis_ok=False)
+    assert calls == []
+
+
+def test_destroy_vast_uses_container_id(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(command, check=False):
+        calls.append(command)
+
+        class Result:
+            returncode = 0
+
+        return Result()
+
+    monkeypatch.setattr("src.training.experiments.subprocess.run", fake_run)
+    monkeypatch.delenv("RUNPOD_POD_ID", raising=False)
+    monkeypatch.setenv("CONTAINER_ID", "12345")
+    destroy_this_instance(uploads_ok=True)
+    assert calls == [["vastai", "destroy", "instance", "12345"]]

@@ -6,6 +6,7 @@ from nimare.utils import tal2mni
 from src.maps.activation_volume import (
     CROP_SHAPE,
     FULL_SHAPE,
+    apply_brain_mask,
     build_cropped_activation_volume,
     coordinates_to_mni,
     crop_activation_volume,
@@ -14,7 +15,7 @@ from src.maps.activation_volume import (
     voxel_to_millimetres,
     write_activation_maps,
 )
-from src.models.decoder import BrainDecoder
+from src.models.decoder import BrainDecoder, SimpleConvResBlock3D, build_output_activation
 import torch
 
 
@@ -73,6 +74,47 @@ def test_out_of_grid_peaks_are_skipped():
     assert built is None
 
 
+def test_apply_brain_mask_zeros_masked_voxels_and_keeps_shape():
+    volume = np.ones(FULL_SHAPE, dtype=np.float32)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    brain_mask[10, 20, 15] = 1.0
+    masked = apply_brain_mask(volume, brain_mask)
+    assert masked.shape == FULL_SHAPE
+    assert masked[10, 20, 15] == 1.0
+    assert float(masked.sum()) == 1.0
+
+
+def test_mask_then_crop_equals_crop_then_mask():
+    volume = np.arange(np.prod(FULL_SHAPE), dtype=np.float32).reshape(FULL_SHAPE)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    brain_mask[5:40, 8:50, 2:40] = 1.0
+    mask_then_crop = crop_activation_volume(apply_brain_mask(volume, brain_mask))
+    crop_then_mask = apply_brain_mask(
+        crop_activation_volume(volume), crop_activation_volume(brain_mask)
+    )
+    assert np.array_equal(mask_then_crop, crop_then_mask)
+
+
+def test_masked_peak_keeps_decoder_shape():
+    peak = voxel_to_millimetres(23, 27, 23)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    brain_mask[20:27, 24:31, 20:27] = 1.0
+    built = build_cropped_activation_volume([peak], "MNI", brain_mask=brain_mask)
+    assert built is not None
+    cropped, n_in_grid, n_out_of_grid = built
+    assert cropped.shape == CROP_SHAPE
+    assert n_in_grid == 1
+    assert n_out_of_grid == 0
+    assert float(np.max(cropped)) > 0
+
+
+def test_volume_all_zero_after_mask_is_skipped():
+    peak = voxel_to_millimetres(23, 27, 23)
+    brain_mask = np.zeros(FULL_SHAPE, dtype=np.float32)
+    built = build_cropped_activation_volume([peak], "MNI", brain_mask=brain_mask)
+    assert built is None
+
+
 def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
     peak = voxel_to_millimetres(23, 27, 23)
     records = [
@@ -86,7 +128,8 @@ def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
             "coordinate_space": "unknown",
         }
     ]
-    index_rows = write_activation_maps(records, tmp_path)
+    brain_mask = np.ones(FULL_SHAPE, dtype=np.float32)
+    index_rows = write_activation_maps(records, tmp_path, brain_mask=brain_mask)
     assert len(index_rows) == 1
     row = index_rows[0]
     assert row["assumed_mni"] is True
@@ -97,9 +140,64 @@ def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
     volume = np.load(npy_path)
     assert volume.shape == (40, 48, 40)
     assert volume.dtype == np.float32
+    mask_path = tmp_path / "brain_mask.npy"
+    assert mask_path.exists()
+    saved_mask = np.load(mask_path)
+    assert saved_mask.shape == CROP_SHAPE
+    assert saved_mask.dtype == np.float32
+    assert float(saved_mask.min()) == 1.0
 
 
 def test_brain_decoder_matches_cropped_map_shape():
     decoder = BrainDecoder(64, 1)
     prediction = decoder(torch.rand(2, 64, 4, 5, 4))
     assert prediction.shape == (2, 1, 40, 48, 40)
+
+
+def test_simple_conv_block_skips_batchnorm_by_default():
+    torch.manual_seed(0)
+    block = SimpleConvResBlock3D(4, 1, torch.nn.Identity())
+    assert block.use_batchnorm is False
+    inputs = torch.rand(2, 4, 6, 6, 6) * 5 + 3
+    with torch.no_grad():
+        assert torch.equal(block(inputs), block.conv1(inputs))
+
+
+def test_simple_conv_block_applies_batchnorm_when_enabled():
+    torch.manual_seed(0)
+    block = SimpleConvResBlock3D(4, 1, torch.nn.Identity(), use_batchnorm=True).train()
+    inputs = torch.rand(2, 4, 6, 6, 6) * 5 + 3
+    with torch.no_grad():
+        output = block(inputs)
+    # Training-mode BatchNorm with gamma=1, beta=0 gives mean 0 and std 1.
+    assert abs(float(output.mean())) < 1e-4
+    assert abs(float(output.std(unbiased=False)) - 1.0) < 1e-3
+
+
+def test_output_batchnorm_switch():
+    with_bn = BrainDecoder(64, 1, output_batchnorm=True)
+    without_bn = BrainDecoder(64, 1, output_batchnorm=False)
+    assert with_bn.out.use_batchnorm is True
+    assert without_bn.out.use_batchnorm is False
+    for decoder in (with_bn, without_bn):
+        for hidden in (decoder.trans_1, decoder.trans_2, decoder.trans_3):
+            assert isinstance(hidden.bn1, torch.nn.BatchNorm3d)
+    prediction = without_bn(torch.rand(2, 64, 4, 5, 4))
+    assert prediction.shape == (2, 1, 40, 48, 40)
+
+
+def test_output_activation_ranges():
+    values = torch.tensor([-1.0, 0.5, 2.0])
+    assert torch.equal(build_output_activation("none")(values), values)
+    sigmoid = build_output_activation("sigmoid")(values)
+    assert bool((sigmoid > 0).all() and (sigmoid < 1).all())
+    hardtanh = build_output_activation("hardtanh_0_1")(values)
+    assert float(hardtanh.min()) >= 0.0
+    assert float(hardtanh.max()) <= 1.0
+    for output_activation in ("none", "sigmoid"):
+        prediction = BrainDecoder(64, 1, output_activation=output_activation)(
+            torch.rand(1, 64, 4, 5, 4)
+        )
+        assert prediction.shape == (1, 1, 40, 48, 40)
+        if output_activation == "sigmoid":
+            assert bool((prediction.detach() > 0).all() and (prediction.detach() < 1).all())

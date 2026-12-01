@@ -691,27 +691,6 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     print(json.dumps(metrics, indent=2))
 
 
-def _salvage_region_leakage(structured, lexicon: set[str]):
-    """Replace a leaking sentence with a heuristic one. Do not invent a task.
-
-    Args:
-        structured: Current structured text that failed the leakage check.
-        lexicon (set[str]): Anatomy terms used by ``has_region_leakage``.
-
-    Returns:
-        The same object, with leaking provenance blanked and ``text`` rebuilt.
-    """
-    for field_name in ("task", "stimuli"):
-        value = getattr(structured, field_name)
-        if value and has_region_leakage(value, lexicon):
-            setattr(structured, field_name, "")
-    structured.text = heuristic_block_sentence(
-        structured.task,
-        structured.stimuli,
-        "the main experimental contrast",
-    )
-    return structured
-
 
 def step_text(args: argparse.Namespace) -> None:
     logger.info("Starting constructing text for experiment blocks")

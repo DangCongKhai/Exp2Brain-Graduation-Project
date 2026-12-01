@@ -15,8 +15,7 @@ neuroquery_data/
 pubget_data/
 nilearn_cache/
 
-# Ignore sandbox file
-sandbox.ipynb
+
 
 # Ignore .env file
 .env
@@ -47,3 +46,4 @@ data/processed/table_inventory.jsonl
 data/processed/text_metrics.json
 data/processed/text_rejected.jsonl
 data/processed/work_queue.jsonl
+data/external/
