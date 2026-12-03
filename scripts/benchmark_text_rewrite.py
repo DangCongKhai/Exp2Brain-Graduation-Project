@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import redirect_stdout
 from hashlib import sha256
 from io import StringIO
@@ -14,6 +15,7 @@ import random
 from statistics import median
 import sys
 from time import perf_counter
+from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -132,9 +134,64 @@ def measure_paper(rewriter: LLMRewriter, paper: PaperTextBundle) -> dict:
     }
 
 
+def measure_papers(
+    papers: list[PaperTextBundle],
+    *,
+    make_rewriter: Callable[[], object],
+    workers: int = 1,
+) -> list[dict]:
+    """Rewrite papers with up to ``workers`` papers in flight.
+
+    Args:
+        papers: Papers in the order they should appear in the report.
+        make_rewriter: Factory that returns a fresh rewriter per worker thread.
+            Sharing one ``LLMRewriter`` across threads is unsafe because usage
+            meters and retry counters are mutated during each call.
+        workers: Maximum papers in flight. ``1`` keeps the sequential path and
+            stops after the first paper error.
+
+    Returns:
+        list[dict]: One ``measure_paper`` result per input paper, same order.
+    """
+    worker_count = max(1, int(workers))
+    if worker_count == 1:
+        rewriter = make_rewriter()
+        results: list[dict] = []
+        for paper in papers:
+            result = measure_paper(rewriter, paper)
+            results.append(result)
+            if result["error"] is not None:
+                break
+        return results
+
+    results_by_index: list[dict | None] = [None] * len(papers)
+
+    def job(index: int, paper: PaperTextBundle) -> tuple[int, dict]:
+        return index, measure_paper(make_rewriter(), paper)
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [
+            pool.submit(job, index, paper) for index, paper in enumerate(papers)
+        ]
+        for future in as_completed(futures):
+            index, result = future.result()
+            results_by_index[index] = result
+            status = "error" if result["error"] else "ok"
+            print(
+                f"[{index + 1}/{len(papers)}] PMID {result['pmid']} {status}: "
+                f"{result['seconds']:.2f} s, "
+                f"{result['llm_descriptions']}/{result['blocks']} blocks from the model, "
+                f"{result['fallback_descriptions']} from fallback",
+                flush=True,
+            )
+    return [result for result in results_by_index if result is not None]
+
+
 def run_benchmark(args: argparse.Namespace) -> int:
     if args.fixture.resolve() == args.output.resolve():
         raise ValueError("Use a different path for --output and --fixture.")
+    if args.workers < 1:
+        raise ValueError("--workers must be at least 1.")
     raw = args.fixture.read_bytes()
     fixture = json.loads(raw)
     if not isinstance(fixture, dict) or fixture.get("version") != FIXTURE_VERSION:
@@ -144,28 +201,47 @@ def run_benchmark(args: argparse.Namespace) -> int:
         raise ValueError("The fixture must contain papers with contrast blocks.")
 
     client = LocalJSONClient(base_url=args.base_url, model=args.model)
-    rewriter = LLMRewriter(client=client)
+
+    def make_rewriter() -> LLMRewriter:
+        return LLMRewriter(client=client)
+
+    rewriter = make_rewriter()
     warmup = None
     if not args.no_warmup and fixture.get("warmup_paper"):
         paper = PaperTextBundle.model_validate(fixture["warmup_paper"])
         print(f"Warming up with PMID {paper.pmid}.", flush=True)
         warmup = measure_paper(rewriter, paper)
 
-    results = []
     error = warmup["error"] if warmup else None
     start = perf_counter()
+    results: list[dict] = []
     if error is None:
-        for index, paper in enumerate(papers, 1):
-            print(f"[{index}/{len(papers)}] PMID {paper.pmid}", flush=True)
-            result = measure_paper(rewriter, paper)
-            results.append(result)
-            error = result["error"]
-            if error is not None:
-                break
-            print(
-                f"  {result['seconds']:.2f} s, {result['llm_descriptions']}/{result['blocks']} "
-                f"blocks from the model, {result['fallback_descriptions']} from fallback",
-                flush=True,
+        print(
+            f"Measuring {len(papers)} papers with {args.workers} worker(s).",
+            flush=True,
+        )
+        if args.workers == 1:
+            for index, paper in enumerate(papers, 1):
+                print(f"[{index}/{len(papers)}] PMID {paper.pmid}", flush=True)
+                result = measure_paper(rewriter, paper)
+                results.append(result)
+                error = result["error"]
+                if error is not None:
+                    break
+                print(
+                    f"  {result['seconds']:.2f} s, {result['llm_descriptions']}/{result['blocks']} "
+                    f"blocks from the model, {result['fallback_descriptions']} from fallback",
+                    flush=True,
+                )
+        else:
+            results = measure_papers(
+                papers,
+                make_rewriter=make_rewriter,
+                workers=args.workers,
+            )
+            error = next(
+                (result["error"] for result in results if result["error"] is not None),
+                None,
             )
     seconds = perf_counter() - start
 
@@ -177,6 +253,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         "model": client.model,
         "fixture_sha256": sha256(raw).hexdigest(),
         "rewrite_prompt_sha256": rewrite_cache_fingerprint(rewriter_kind="locally"),
+        "workers": args.workers,
         "papers_requested": len(papers),
         "papers_completed": len(completed),
         "seconds": seconds,
@@ -199,7 +276,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     return int(error is not None)
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -217,8 +294,18 @@ def main() -> int:
     run.add_argument("--model", required=True, help="Model ID reported by the server.")
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--no-warmup", action="store_true", help="Skip the extra warmup paper in the fixture.")
+    run.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Papers to rewrite concurrently (default: 1). Each worker shares the same API client.",
+    )
     run.set_defaults(handler=run_benchmark)
+    return parser
 
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
     try:
         return args.handler(args)
