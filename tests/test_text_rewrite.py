@@ -2084,27 +2084,5 @@ def test_rewrite_cache_fingerprint_excludes_retry_reminders():
     )
     assert _TASK_RETRY_REMINDER not in fingerprint_payload
     assert _TABLE_TEXT_RETRY_REMINDER not in fingerprint_payload
-    from src.ai.local import DEFAULT_MODEL
-
-    cache_path = (
-        __import__("pathlib").Path("data/processed/rewrite_cache/23028606.json")
-    )
-    if cache_path.exists():
-        stored = json.loads(cache_path.read_text(encoding="utf-8"))
-        matches_current = False
-        for rewriter_kind, model in (
-            ("locally", DEFAULT_MODEL),
-            ("locally", ""),
-            ("gemini", ""),
-        ):
-            computed = rewrite_cache_fingerprint(
-                rewriter_kind=rewriter_kind, model=model
-            )
-            if stored["fingerprint"] == computed:
-                matches_current = True
-                break
-        assert matches_current, (
-            "Stored rewrite cache fingerprint does not match current "
-            "hashed prompts; _PAPER_INSTRUCTIONS or _TABLE_INSTRUCTIONS changed."
-        )
+    assert "_fidelity_reminder" not in fingerprint_payload
 

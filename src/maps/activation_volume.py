@@ -258,8 +258,12 @@ def write_activation_maps(
     index_rows: list[dict[str, Any]] = []
     n_skipped_empty = 0
     n_skipped_out_of_grid = 0
+    n_skipped_nonpeak = 0
 
     for record in records:
+        if (record.get("target_role") or "activation_peak") != "activation_peak":
+            n_skipped_nonpeak += 1
+            continue
         coordinates = record.get("coordinates") or []
         if not coordinates:
             n_skipped_empty += 1
@@ -298,9 +302,10 @@ def write_activation_maps(
 
     write_jsonl(index_rows, maps_dir / "index.jsonl")
     logger.info(
-        "Wrote %s activation maps (%s empty, %s out of grid)",
+        "Wrote %s activation maps (%s empty, %s out of grid, %s non-peak)",
         len(index_rows),
         n_skipped_empty,
         n_skipped_out_of_grid,
+        n_skipped_nonpeak,
     )
     return index_rows

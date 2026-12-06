@@ -139,6 +139,32 @@ class EffectType(str, Enum):
     OTHER = "other"
 
 
+class RelationKind(str, Enum):
+    DIRECTIONAL_CONTRAST = "directional_contrast"
+    MAIN_EFFECT = "main_effect"
+    ASSOCIATION = "association"
+    UNSPECIFIED = "unspecified"
+
+
+class MapKind(str, Enum):
+    ACTIVATION = "activation"
+    CONNECTIVITY = "connectivity"
+
+
+class BlockRelation(BaseModel):
+    """Statistical question for one block, taken from its label and caption."""
+
+    relation_kind: RelationKind = RelationKind.UNSPECIFIED
+    left: str = ""
+    right: str = ""
+    operator: str = ""
+    map_kind: MapKind = MapKind.ACTIVATION
+    factor: str = ""
+    seed: str = ""
+    covariates: list[str] = Field(default_factory=list)
+    source_label: str = ""
+
+
 def join_rewrite_text(value: Any) -> str:
     """Flatten LLM text slots that sometimes arrive as lists."""
     if value is None:
@@ -246,6 +272,7 @@ class ExperimentBlockRecord(BaseModel):
     granularity: str = "effect"
     split: str = "train"
     keywords: list[str] = Field(default_factory=list)
+    target_role: str = "activation_peak"
 
 
 class ActivationMapIndexRecord(BaseModel):

@@ -34,7 +34,7 @@ from src.schemas import (
     PaperTextBundle,
     ValidationStatus,
 )
-from src.tables.coords import detect_coordinate_space
+from src.tables.coords import detect_coordinate_space, reported_coordinate_space
 from src.tables.llm_coord_space import (
     coord_space_cache_fingerprint,
     coord_space_cache_key,
@@ -54,6 +54,7 @@ from src.tables.llm_structure import (
     structure_cache_fingerprint,
     structure_cache_key,
 )
+from src.tables.target_role import classify_target_role, partition_by_target_role
 from src.tables.parse_blocks import (
     iter_extracted_tables,
     parse_table_element,
@@ -139,6 +140,7 @@ def _parsed_block_record(
         "table_notes": table_notes,
         "validation_status": validation_status,
         "granularity": granularity,
+        "target_role": classify_target_role(caption, table_notes, block_labels),
     }
 
 
@@ -245,6 +247,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
     status_counts: Counter[str] = Counter()
     mode_counts: Counter[str] = Counter()
+    n_demoted_single_map = 0
     n_llm_structure = 0
     n_llm_structure_exact = 0
     n_llm_structure_cache_hits = 0
@@ -496,6 +499,21 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                 update={"coordinate_space": space}
                             )
 
+            if parsed is not None:
+                reported_space = reported_coordinate_space(
+                    parsed.caption, parsed.table_notes
+                )
+                if reported_space in {"MNI", "Talairach"}:
+                    parsed = parsed.model_copy(
+                        update={"coordinate_space": reported_space}
+                    )
+
+            if parsed is not None and any(
+                trace.get("type") == "demoted_single_map"
+                for trace in parsed.row_trace
+            ):
+                n_demoted_single_map += 1
+
             status_counts[result["status"]] += 1
             if result.get("mode"):
                 mode_counts[result["mode"]] += 1
@@ -676,6 +694,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "status_counts": dict(status_counts),
         "mode_counts": dict(mode_counts),
         "n_parsed_blocks": len(parsed_records),
+        "n_demoted_single_map": n_demoted_single_map,
         "n_llm_structure": n_llm_structure,
         "n_llm_structure_exact": n_llm_structure_exact,
         "n_llm_structure_cache_hits": n_llm_structure_cache_hits,
@@ -933,6 +952,100 @@ def _take_papers_until_blocks(
     return taken, ordered[index:]
 
 
+def _coordinate_set_key(record: dict) -> tuple[tuple[float, float, float], ...] | None:
+    """Hash a block coordinate list when it has at least three points."""
+    coordinates = record.get("coordinates") or []
+    if len(coordinates) < 3:
+        return None
+    points: list[tuple[float, float, float]] = []
+    for coordinate in coordinates:
+        if coordinate is None or len(coordinate) < 3:
+            continue
+        points.append(
+            tuple(round(float(value), 3) for value in coordinate[:3])
+        )
+    if len(points) < 3:
+        return None
+    return tuple(sorted(points))
+
+
+def _pmid_groups_sharing_coordinates(
+    by_pmid: dict[int, list[dict]],
+) -> list[list[int]]:
+    """Group papers that print the same coordinate set of at least three points.
+
+    Args:
+        by_pmid (dict[int, list[dict]]): Records already grouped by PMID.
+
+    Returns:
+        list[list[int]]: PMID groups sorted by the smallest PMID. A paper with
+        no shared set is a group of one. Single-voxel coincidences stay apart.
+    """
+    parent = {pmid: pmid for pmid in by_pmid}
+
+    def find(pmid: int) -> int:
+        while parent[pmid] != pmid:
+            parent[pmid] = parent[parent[pmid]]
+            pmid = parent[pmid]
+        return pmid
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    owners: dict[tuple[tuple[float, float, float], ...], int] = {}
+    for pmid, pmid_records in by_pmid.items():
+        for record in pmid_records:
+            key = _coordinate_set_key(record)
+            if key is None:
+                continue
+            previous = owners.get(key)
+            if previous is None:
+                owners[key] = pmid
+            else:
+                union(previous, pmid)
+    buckets: dict[int, list[int]] = defaultdict(list)
+    for pmid in by_pmid:
+        buckets[find(pmid)].append(pmid)
+    groups = [sorted(members) for members in buckets.values()]
+    groups.sort(key=lambda members: members[0])
+    return groups
+
+
+def _groups_for_pmids(
+    groups: list[list[int]],
+    pmids: list[int],
+) -> list[list[int]]:
+    """Keep group membership for PMIDs that remain after keyword filtering."""
+    remaining = set(pmids)
+    kept: list[list[int]] = []
+    for group in groups:
+        members = [pmid for pmid in group if pmid in remaining]
+        if members:
+            kept.append(members)
+    return kept
+
+
+def _take_groups_until_blocks(
+    groups: list[list[int]],
+    by_pmid: dict[int, list[dict]],
+    n_blocks: int,
+) -> tuple[list[int], list[int]]:
+    """Take whole PMID groups until the block count reaches ``n_blocks``."""
+    taken: list[int] = []
+    count = 0
+    index = 0
+    while index < len(groups) and count < n_blocks:
+        for pmid in groups[index]:
+            taken.append(pmid)
+            count += len(by_pmid[pmid])
+        index += 1
+    leftover = [pmid for group in groups[index:] for pmid in group]
+    return taken, leftover
+
+
 def assign_splits(
     records: list[dict],
     *,
@@ -966,14 +1079,14 @@ def assign_splits(
         by_pmid[int(record["pmid"])].append(record)
 
     kept_keywords_by_pmid = kept_keywords_by_pmid or {}
-    ordered = sorted(by_pmid.keys())
+    groups = _pmid_groups_sharing_coordinates(by_pmid)
     rng = random.Random(seed)
-    rng.shuffle(ordered)
+    rng.shuffle(groups)
 
     n_original = len(records)
     n_test_target = math.ceil(test_ratio * n_original) if n_original else 0
-    test_pmids, leftover = _take_papers_until_blocks(
-        ordered, by_pmid, n_test_target
+    test_pmids, leftover = _take_groups_until_blocks(
+        groups, by_pmid, n_test_target
     )
 
     dropped_pmids: list[int] = []
@@ -993,8 +1106,9 @@ def assign_splits(
 
     n_remainder = sum(len(by_pmid[pmid]) for pmid in filtered)
     n_val_target = math.ceil(val_ratio * n_remainder) if n_remainder else 0
-    val_pmids, train_pmids = _take_papers_until_blocks(
-        filtered, by_pmid, n_val_target
+    filtered_groups = _groups_for_pmids(groups, filtered)
+    val_pmids, train_pmids = _take_groups_until_blocks(
+        filtered_groups, by_pmid, n_val_target
     )
     split_of = {pmid: "test" for pmid in test_pmids}
     split_of.update({pmid: "val" for pmid in val_pmids})
@@ -1049,6 +1163,12 @@ def step_export(args: argparse.Namespace) -> None:
         "Splitting dataset into train, val, test sets (%s)",
         "keyword hold-out" if keyword_split else "random PMID",
     )
+    peak_records, nonpeak_records = partition_by_target_role(records)
+    write_jsonl(
+        nonpeak_records,
+        repo / "data/processed/nonpeak_coordinate_tables.jsonl",
+    )
+    records = peak_records
     records, split_stats = assign_splits(
         records,
         seed=args.seed,
@@ -1086,6 +1206,7 @@ def step_export(args: argparse.Namespace) -> None:
                 granularity=record.get("granularity") or "effect",
                 split=record.get("split") or "train",
                 keywords=list(keyword_row.get("keywords") or []),
+                target_role=record.get("target_role") or "activation_peak",
             ).model_dump()
         )
 

@@ -200,6 +200,56 @@ def test_assign_splits_random_keeps_keyword_overlap(monkeypatch):
     assert len(assigned) == len(records)
 
 
+def test_shared_coordinate_sets_of_three_or_more_share_one_split(monkeypatch):
+    monkeypatch.setattr(
+        "src.pipeline.random.Random.shuffle", lambda self, sequence: None
+    )
+    looming = [
+        [-33, -28, 52],
+        [1, 2, 3],
+        [4, 5, 6],
+        [7, 8, 9],
+        [10, 11, 12],
+        [13, 14, 15],
+    ]
+    receding = [
+        [-31, -5, 12],
+        [1, 0, 0],
+        [2, 0, 0],
+        [3, 0, 0],
+        [4, 0, 0],
+        [5, 0, 0],
+        [6, 0, 0],
+        [7, 0, 0],
+    ]
+    looming_receding = [[-15, -35, 45], [-23, 47, 6], [26, -46, 32]]
+    receding_looming = [[4, -47, -10], [-34, 16, 8], [9, -13, 13]]
+
+    def shared(pmid: int, block_id: str, coordinates: list) -> dict:
+        record = _block(pmid, block_id)
+        record["coordinates"] = coordinates
+        record["n_coordinates"] = len(coordinates)
+        return record
+
+    records = [
+        _block(1, "filler"),
+        shared(20161994, "looming", looming),
+        shared(20161994, "receding", receding),
+        shared(20161994, "looming_receding", looming_receding),
+        shared(20161994, "receding_looming", receding_looming),
+        shared(21559346, "looming", looming),
+        shared(21559346, "receding", receding),
+        shared(21559346, "looming_receding", looming_receding),
+        shared(21559346, "receding_looming", receding_looming),
+    ]
+    assigned, _stats = assign_splits(
+        records, seed=0, test_ratio=0.10, val_ratio=0.15
+    )
+    by_pmid = {int(record["pmid"]): record["split"] for record in assigned}
+    assert by_pmid[20161994] == by_pmid[21559346]
+    assert by_pmid[1] != by_pmid[20161994]
+
+
 def test_keyword_split_flag_on_parser():
     default = build_parser().parse_args(["--step", "export"])
     assert default.keyword_split is False

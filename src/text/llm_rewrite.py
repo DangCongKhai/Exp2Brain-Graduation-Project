@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
+    BlockRelation,
     BlockTextBundle,
     PaperContextLLMResponse,
     PaperTextBundle,
@@ -22,6 +23,17 @@ from src.schemas import (
     TextStructured,
     construct_abbreviations,
     join_rewrite_text,
+)
+from src.text.abbreviations import (
+    abbreviation_retry_sentences,
+    harvest_abbreviations,
+    merge_abbreviations,
+)
+from src.text.relation import (
+    build_block_relation,
+    literal_relation_sentence,
+    relation_fidelity,
+    relation_signature,
 )
 from src.tables.chrome import is_chrome_label
 from src.tables.coords import normalize_text
@@ -97,7 +109,8 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 # Content Integration Rules
 - Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
 - Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
-- Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Ignore statistical footnotes in 'table_notes'.
+- Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Do not invent an expansion. Ignore statistical footnotes in 'table_notes'.
+- Relation: Render the block's relation record. A greater-than operator stays ordered (left greater than right). A less-than operator uses less than. An association uses associated with or correlating with, not contrast between. A main effect says main effect of the factor. Connectivity names connectivity or PPI and the seed. Different relations need different sentences.
 - Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
 - If paper_context.experiments has several items, pick the one that matches this table.
 - Do not invent stimuli.
@@ -109,11 +122,14 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 
 # Examples
 GOOD:
-- "Listening to music with the contrast between normal sound and abnormal sound."
-- "Creative cognition ALE meta-analysis with the contrast between combination and generation tasks."
-- "Resting-state with the contrast between CPI (chronic primary insomnia) and HC (healthy controls)."
+- "Balloon Analog Risk Task, active choice greater than passive choice."
+- "Picture imagination, BOLD activity associated with anxiety and catastrophizing scores."
+- "Stop signal task, stop error greater than stop success, connectivity with the seed."
+- "Creative cognition ALE meta-analysis, combination greater than generation. The map identity stays this contrast."
 
 BAD:
+- "Balloon Analog Risk Task with the contrast between active and passive choice conditions."
+- "Picture Imagination Task with the contrast between higher anxiety and catastrophizing scores."
 - "Locations of clusters with significant ALE values for ..."
 - "The table displays ..."
 - "Summary of results for the contrast ..."
@@ -150,6 +166,7 @@ REWRITE_TEMPERATURES = (0.1, 0.2, 0.3, 0.3)
 TEXT_ORIGIN_LLM = "llm"
 TEXT_ORIGIN_HEURISTIC_EMPTY = "heuristic_empty"
 TEXT_ORIGIN_HEURISTIC = "heuristic"
+TEXT_ORIGIN_LITERAL = "literal"
 
 
 def rewrite_temperature(attempt_index: int) -> float:
@@ -511,6 +528,91 @@ def _table_text_needs_retry(
     return False
 
 
+def _fidelity_failures(
+    table_data: dict,
+    table_blocks: list[BlockTextBundle],
+    abbreviations: dict,
+) -> list[tuple[BlockTextBundle, BlockRelation, str]]:
+    """Blocks whose sentence does not match the relation record."""
+    assigned = _block_text_from_table_data(table_data)
+    failures: list[tuple[BlockTextBundle, BlockRelation, str]] = []
+    for block in table_blocks:
+        relation = build_block_relation(block.block_labels, block.caption)
+        label_text = (
+            f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
+        )
+        ok, reason = relation_fidelity(
+            assigned.get(block.block_id, ""),
+            relation,
+            abbreviations=abbreviations,
+            label_text=label_text,
+        )
+        if not ok:
+            failures.append((block, relation, reason))
+    return failures
+
+
+def _fidelity_reminder(
+    failures: list[tuple[BlockTextBundle, BlockRelation, str]],
+) -> str:
+    """Quote the relation records the previous sentences missed."""
+    if not failures:
+        return ""
+    lines = [
+        "The previous sentences do not match these relation records.",
+        "Rewrite each listed block so the sentence states that record.",
+    ]
+    for block, relation, reason in failures:
+        lines.append(
+            f"- {block.block_id} failed {reason}: {relation.model_dump()}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _collapse_duplicate_sentences(
+    paper: PaperTextBundle,
+    assigned: dict[str, TextStructured],
+) -> dict[str, TextStructured]:
+    """Replace repeated sentences that describe different relations.
+
+    Args:
+        paper (PaperTextBundle): Source labels and captions.
+        assigned (dict[str, TextStructured]): Sentences from Call 2.
+
+    Returns:
+        dict[str, TextStructured]: Same mapping, with colliding sentences
+        replaced by the literal relation sentence.
+    """
+    grouped: dict[str, list[BlockTextBundle]] = defaultdict(list)
+    for block in paper.blocks:
+        key = block_text_key(block.table_id, block.block_id)
+        structured = assigned.get(key)
+        if structured is None:
+            continue
+        folded = " ".join(structured.text.lower().split())
+        if folded:
+            grouped[folded].append(block)
+    for blocks in grouped.values():
+        if len(blocks) < 2:
+            continue
+        signatures = {
+            relation_signature(build_block_relation(block.block_labels, block.caption))
+            for block in blocks
+        }
+        if len(signatures) < 2:
+            continue
+        for block in blocks:
+            key = block_text_key(block.table_id, block.block_id)
+            relation = build_block_relation(block.block_labels, block.caption)
+            task = assigned[key].task
+            assigned[key] = assigned[key].model_copy(
+                update={
+                    "text": literal_relation_sentence(task, relation),
+                }
+            )
+    return assigned
+
+
 def _structured_from_sentence(
     text: str,
     *,
@@ -608,8 +710,8 @@ class LLMRewriter:
         self.last_text_origins = {}
         paper_payload = {
             "article_title": paper.title,
-            "abstract_excerpt": paper.abstract_excerpt[:500],
-            "methods_excerpt": paper.methods_excerpt[:4000],
+            "abstract_excerpt": paper.abstract_excerpt,
+            "methods_excerpt": paper.methods_excerpt,
             "instructions": _PAPER_INSTRUCTIONS,
         }
         paper_data = self._generate(
@@ -658,7 +760,49 @@ class LLMRewriter:
                 experiment["task"] = ""
                 self.n_task_title_rejected += 1
         experiments = _assign_experiment_ids(experiments)
-        abbreviations = _abbreviations_from_mapping(paper_data)
+        source_text = "\n".join(
+            [
+                paper.title,
+                paper.abstract_excerpt,
+                paper.methods_excerpt,
+                *[block.table_notes for block in paper.blocks],
+            ]
+        )
+        label_text = "\n".join(
+            f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
+            for block in paper.blocks
+        )
+        abbreviations = merge_abbreviations(
+            harvest_abbreviations(source_text),
+            _abbreviations_from_mapping(paper_data),
+            source_text,
+        )
+        missing_sentences = abbreviation_retry_sentences(
+            label_text, source_text, abbreviations
+        )
+        if missing_sentences:
+            self.n_task_retries += 1
+            paper_data = self._generate(
+                {
+                    **paper_payload,
+                    "abbreviation_sentences": missing_sentences,
+                    "attempt": "abbreviations",
+                },
+                temperature=rewrite_temperature(1),
+                response_format=PaperContextLLMResponse,
+                job="rewrite_paper",
+            )
+            experiments = _paper_context_from_mapping(paper_data)
+            for experiment in experiments:
+                if task_copies_title(experiment["task"], paper.title):
+                    experiment["task"] = ""
+                    self.n_task_title_rejected += 1
+            experiments = _assign_experiment_ids(experiments)
+            abbreviations = merge_abbreviations(
+                harvest_abbreviations(source_text),
+                _abbreviations_from_mapping(paper_data),
+                source_text,
+            )
 
         paper_context = {
             "experiments": experiments,
@@ -683,7 +827,7 @@ class LLMRewriter:
                 temperature=temperature,
             )
             out.update(table_assigned)
-        return out
+        return _collapse_duplicate_sentences(paper, out)
 
     def _generate(
         self,
@@ -725,6 +869,7 @@ class LLMRewriter:
             (block.table_notes for block in table_blocks if block.table_notes),
             "",
         )
+        abbreviations = paper_context.get("abbreviations") or {}
         table_payload = {
             "table_id": table_id,
             "caption": caption,
@@ -733,6 +878,9 @@ class LLMRewriter:
                 {
                     "block_id": block.block_id,
                     "block_labels": block.block_labels.model_dump(),
+                    "relation": build_block_relation(
+                        block.block_labels, block.caption
+                    ).model_dump(),
                 }
                 for block in table_blocks
             ],
@@ -748,10 +896,18 @@ class LLMRewriter:
         self.n_table_rewrites += 1
         experiments = paper_context.get("experiments") or []
         n_table_retries = 0
-        while (
-            _table_text_needs_retry(table_data, table_blocks)
-            and n_table_retries < REWRITE_MAX_RETRIES
-        ):
+        fidelity_attempts = 0
+        while n_table_retries < REWRITE_MAX_RETRIES:
+            needs_text = _table_text_needs_retry(table_data, table_blocks)
+            fidelity_failures = _fidelity_failures(
+                table_data, table_blocks, abbreviations
+            )
+            if not needs_text and (
+                not fidelity_failures or fidelity_attempts >= 1
+            ):
+                break
+            if not needs_text:
+                fidelity_attempts += 1
             n_table_retries += 1
             self.n_table_name_retries += 1
             retry_payload = {
@@ -761,6 +917,7 @@ class LLMRewriter:
                     + "\n\n"
                     + _TABLE_TEXT_RETRY_REMINDER.strip()
                     + "\n"
+                    + _fidelity_reminder(fidelity_failures)
                 ),
                 "previous_response": (
                     table_data if isinstance(table_data, dict) else {}
@@ -779,18 +936,38 @@ class LLMRewriter:
 
         assigned_text = _block_text_from_table_data(table_data)
         sole = _sole_experiment(experiments)
+        task_name = sole.get("task", "") if sole else ""
         out: dict[str, TextStructured] = {}
         for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
             text = assigned_text.get(block.block_id, "")
             origin = TEXT_ORIGIN_LLM
+            relation = build_block_relation(block.block_labels, block.caption)
+            label_text = (
+                f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
+            )
+            faithful, _reason = relation_fidelity(
+                text,
+                relation,
+                abbreviations=abbreviations,
+                label_text=label_text,
+            )
             if not text.strip():
                 text = heuristic_block_sentence(
-                    sole.get("task", "") if sole else "",
+                    task_name,
                     sole.get("stimuli", "") if sole else "",
                     _effect_from_bundle(block),
                 )
                 origin = TEXT_ORIGIN_HEURISTIC_EMPTY
+                faithful, _reason = relation_fidelity(
+                    text,
+                    relation,
+                    abbreviations=abbreviations,
+                    label_text=label_text,
+                )
+            if not faithful:
+                text = literal_relation_sentence(task_name, relation)
+                origin = TEXT_ORIGIN_LITERAL
             structured = _structured_from_sentence(
                 text, experiments=experiments
             )

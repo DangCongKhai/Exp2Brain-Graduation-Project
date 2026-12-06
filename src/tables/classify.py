@@ -30,9 +30,11 @@ from src.tables.label_patterns import (
     MIDLINE as _MIDLINE,
     NETWORK_BANNER as _NETWORK_BANNER,
     PARTICIPANT_BANNER as _PARTICIPANT_BANNER,
+    STATISTIC_CELL as _STATISTIC_CELL,
     STATS_CLAUSE as _STATS_CLAUSE,
     SUBSECTION_LIKE as _SUBSECTION_LIKE,
     REST_VS_CONDITION as _REST_VS_CONDITION,
+    spaced_condition_contrast,
 )
 
 
@@ -222,6 +224,8 @@ def _looks_numeric_or_ns(text: str) -> bool:
     normalized = normalize_text(text)
     if not normalized:
         return True
+    if _STATISTIC_CELL.match(normalized):
+        return True
     if normalized.lower() in {"n.s.", "ns", "n/a", "na", "-", "—"}:
         return True
     compact = _TRAILING_STARS.sub("", normalized.replace(" ", "").replace(",", "."))
@@ -262,6 +266,8 @@ def looks_like_map_label(text: str) -> bool:
     if matched is not None:
         left, right = matched.group(1), matched.group(2)
         return _side_is_named_condition(left) and _side_is_named_condition(right)
+    if spaced_condition_contrast(stripped) is not None:
+        return True
     rest_match = _CONDITION_VS_REST.match(stripped) or _REST_VS_CONDITION.match(stripped)
     if rest_match is None:
         return False

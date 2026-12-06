@@ -14,6 +14,7 @@ from src.tables.coords import (
     split_xyz_triplet,
     to_float,
     xyz_group_hit_count,
+    xyz_group_stem,
 )
 from src.schemas import TableMode
 from src.tables.classify import (
@@ -683,6 +684,11 @@ def test_inner_section_detection():
     assert not looks_like_inner_section("Autistic traits (ASD group only)")
 
 
+def test_negative_xyz_index_does_not_read_the_last_header():
+    assert xyz_group_stem(["Region", "x", "y", "z"], (-1, 0, 1)) == ""
+    assert extract_xyz_from_cells(["Insula", "-36", "21", "6"], (-1, 1, 2)) is None
+
+
 def test_map_label_includes_less_than():
     assert looks_like_map_label("SR < HC")
     assert looks_like_map_label("SR > HC")
@@ -730,6 +736,12 @@ def test_map_label_includes_less_than():
     assert not looks_like_map_label("main effects of")
     assert not looks_like_map_label("compared to controls")
     assert not looks_like_map_label("PD compared to")
+    assert looks_like_map_label(
+        "ExpectEarlyGetLate - ExpectEarlyGetEarly (Unexpected Late)"
+    )
+    assert not looks_like_map_label("Caudate (extra-nuclear)")
+    assert not looks_like_map_label("Insula (extra-nuclear)")
+    assert not looks_like_map_label("Sublobar (extra-nuclear)")
 
 
 def test_grouping_chrome_networks_participants_lobes():

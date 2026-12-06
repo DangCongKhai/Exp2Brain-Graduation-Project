@@ -637,7 +637,7 @@ def _group_looks_like_non_coord(
 ) -> bool:
     """Reject triplets that clearly include voxel/stat columns as an axis."""
     for column_index, axis in zip(group, "xyz"):
-        if column_index >= len(headers):
+        if column_index < 0 or column_index >= len(headers):
             return True
         header = headers[column_index]
         # e.g. "Size in voxels z" — has axis letter but is not a coordinate
@@ -672,6 +672,8 @@ def extract_xyz_from_cells(
     If all three indices are equal, treat that cell as an x,y,z triplet string.
     """
     xi, yi, zi = xyz_group
+    if min(xi, yi, zi) < 0:
+        return None
     if xi == yi == zi:
         if xi >= len(cells):
             return None
@@ -785,7 +787,7 @@ def header_looks_like_comparison(header: str) -> bool:
 def xyz_group_stem(headers: Sequence[str], group: tuple[int, int, int]) -> str:
     """Header text for an xyz group with trailing axis letter removed."""
     xi = group[0]
-    if xi >= len(headers):
+    if xi < 0 or xi >= len(headers):
         return ""
     stem = normalize_text(headers[xi])
     stem = _AXIS_SUFFIX.sub("", stem).strip()
@@ -823,6 +825,51 @@ def header_group_looks_like_label(stem: str) -> bool:
     if re.search(r"(?i)\b(patients?|controls?)\b", t):
         return True
     return False
+
+
+def reported_coordinate_space(*texts: str | None) -> str:
+    """Return the space of the printed coordinates when the table states it.
+
+    Args:
+        *texts (str | None): Caption and table notes. Methods text is not included.
+
+    Returns:
+        str: ``MNI``, ``Talairach``, or ``""`` when the printed space is not stated.
+        A conversion sentence names the destination. ``from MNI to Talairach``
+        is Talairach. A methods sentence that only says images were normalized
+        to MNI does not match.
+    """
+    blob = " ".join(normalize_text(text) for text in texts if text)
+    if not blob:
+        return ""
+    to_talairach = re.search(
+        r"(?i)from\s+mni(?:152)?\b.{0,80}?\b(?:to|into)\s+talairach",
+        blob,
+    )
+    to_mni = re.search(
+        r"(?i)from\s+talairach\b.{0,80}?\b(?:to|into)\s+mni(?:152)?\b",
+        blob,
+    )
+    talairach_after_mni = re.search(
+        r"(?i)talairach\b.{0,80}?\b(?:after|following)\b.{0,40}?\bmni(?:152)?\b",
+        blob,
+    )
+    mni_after_talairach = re.search(
+        r"(?i)\bmni(?:152)?\b.{0,80}?\b(?:after|following)\b.{0,40}?\btalairach\b",
+        blob,
+    )
+    if to_talairach or talairach_after_mni:
+        return "Talairach"
+    if to_mni or mni_after_talairach:
+        return "MNI"
+    names_talairach = bool(_COORD_SPACE_TAL.search(blob))
+    names_mni = bool(_COORD_SPACE_MNI.search(blob))
+    printed = bool(re.search(r"(?i)\b(?:coordinates|peaks)\b", blob))
+    if printed and names_talairach and not names_mni:
+        return "Talairach"
+    if printed and names_mni and not names_talairach:
+        return "MNI"
+    return ""
 
 
 def detect_coordinate_space(*texts: str | None) -> str:

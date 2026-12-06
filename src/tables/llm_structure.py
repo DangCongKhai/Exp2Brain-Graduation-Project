@@ -79,6 +79,9 @@ contrast column). These are DATA rows that still have xyz — do NOT put them in
 section_rows. List only rows where the contrast starts or changes; later region-only
 rows inherit the previous label. Labels must be cleaned contrasts, not anatomy
 (e.g. "1-back Pre > Post", not "1-back Pre > Post Middle temporal gyrus").
+A spaced hyphen in a contrast column means minus when both sides are conditions
+(ExpectEarlyGetLate - ExpectEarlyGetEarly). Do not treat glued compounds such as
+pre-SMA or sub-gyral as contrasts.
 Empty for banner modes.
 
 xyz_groups: list of [x_col, y_col, z_col] (0-based). Prefer MNI/Talairach/coordinates.
@@ -251,6 +254,29 @@ def hint_from_llm_json(data: dict[str, Any]) -> TableStructureHint | None:
     )
 
 
+def _xyz_groups_in_table(
+    xyz_groups: list[tuple[int, int, int]],
+    n_cols: int,
+) -> list[tuple[int, int, int]]:
+    """Keep column triplets that sit inside the table.
+
+    Args:
+        xyz_groups (list[tuple[int, int, int]]): Groups from the structure model.
+        n_cols (int): Width of the table, including spanned header cells.
+
+    Returns:
+        list[tuple[int, int, int]]: Groups whose x, y, and z columns are all
+        in ``[0, n_cols)``. A negative index is dropped. Python would otherwise
+        read it from the end of the header list.
+    """
+    kept: list[tuple[int, int, int]] = []
+    for group in xyz_groups:
+        if any(index < 0 or index >= n_cols for index in group):
+            continue
+        kept.append(group)
+    return kept
+
+
 def _comparison_col_is_anatomy(headers: list[str], column_index: int | None) -> bool:
     if column_index is None or column_index < 0 or column_index >= len(headers):
         return column_index is not None
@@ -395,10 +421,13 @@ def sanitize_structure_hint(
     comparison_labels = list(hint.comparison_labels)
     mode = hint.mode
     headers: list[str] = []
+    xyz_groups = list(hint.xyz_groups)
     if table_element is not None:
         headers = get_headers(table_element)
+        n_cols = infer_n_cols(table_element, headers)
+        xyz_groups = _xyz_groups_in_table(xyz_groups, n_cols)
         section_rows = _keep_banners_with_peaks(
-            section_rows, table_element, list(hint.xyz_groups)
+            section_rows, table_element, xyz_groups
         )
         if comparison_cols:
             comparison_cols = _drop_anatomy_comparison_cols(headers, comparison_cols)
@@ -429,6 +458,7 @@ def sanitize_structure_hint(
             "comparison_cols": comparison_cols,
             "has_comparison_cols": has_comparison_cols,
             "comparison_labels": comparison_labels,
+            "xyz_groups": xyz_groups,
         }
     )
 

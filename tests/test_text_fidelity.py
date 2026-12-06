@@ -1,0 +1,483 @@
+"""Golden checks for relation records, fidelity, abbreviations, and roles."""
+
+import json
+
+from src.pipeline import build_parser, step_export
+from src.schemas import BlockLabels, BlockTextBundle, PaperTextBundle, RelationKind
+from src.tables.label_patterns import spaced_condition_contrast
+from src.tables.llm_structure import _INSTRUCTIONS
+from src.tables.target_role import classify_target_role, partition_by_target_role
+from src.text.abbreviations import (
+    abbreviation_retry_sentences,
+    harvest_abbreviations,
+    merge_abbreviations,
+)
+from src.text.llm_rewrite import LLMRewriter, TEXT_ORIGIN_LITERAL, _TABLE_INSTRUCTIONS
+from src.text.relation import (
+    _parse_contrast,
+    build_block_relation,
+    literal_relation_sentence,
+    relation_fidelity,
+)
+
+
+def test_direction_records_keep_opposite_operators():
+    greater = build_block_relation(
+        BlockLabels(outer="MAIN EFFECT OF CHOICE CONDITION: ACTIVE > PASSIVE"),
+        "Choice condition effects.",
+    )
+    lesser = build_block_relation(
+        BlockLabels(outer="MAIN EFFECT OF CHOICE CONDITION: ACTIVE < PASSIVE"),
+        "Choice condition effects.",
+    )
+    assert greater.relation_kind == RelationKind.DIRECTIONAL_CONTRAST
+    assert greater.left == "ACTIVE"
+    assert greater.operator == ">"
+    assert greater.right == "PASSIVE"
+    assert lesser.operator == "<"
+    bad = (
+        "Balloon Analog Risk Task with the contrast between "
+        "active and passive choice conditions."
+    )
+    assert relation_fidelity(bad, greater) == (False, "direction")
+    assert relation_fidelity(bad, lesser) == (False, "direction")
+    assert relation_fidelity(
+        "Balloon Analog Risk Task, active choice greater than passive choice.",
+        greater,
+    )[0]
+    assert relation_fidelity(
+        "Balloon Analog Risk Task, active choice less than passive choice.",
+        lesser,
+    )[0]
+
+
+def test_association_caption_is_not_a_contrast():
+    relation = build_block_relation(
+        BlockLabels(),
+        "BOLD regions correlating with higher anxiety and catastrophizing scores.",
+    )
+    assert relation.relation_kind == RelationKind.ASSOCIATION
+    assert relation.covariates == ["anxiety", "catastrophizing"]
+    bad = (
+        "Picture Imagination Task with the contrast between "
+        "higher anxiety and catastrophizing scores."
+    )
+    assert relation_fidelity(bad, relation)[0] is False
+    assert relation_fidelity(
+        "Picture imagination, BOLD activity associated with anxiety "
+        "and catastrophizing scores.",
+        relation,
+    )[0]
+
+
+def test_anova_main_effect_stays_distinct_from_pairwise():
+    anova = build_block_relation(
+        BlockLabels(),
+        "3 × 3 ANOVA main effects of group and condition (0-back, 1-back, 2-back).",
+    )
+    pairwise = build_block_relation(
+        BlockLabels(outer="0-back >2-back"),
+        "Pairwise condition effects.",
+    )
+    assert anova.relation_kind == RelationKind.MAIN_EFFECT
+    assert anova.factor == "group and condition"
+    assert pairwise.relation_kind == RelationKind.DIRECTIONAL_CONTRAST
+    assert pairwise.left == "0-back"
+    assert pairwise.right == "2-back"
+    shared = "Working memory with the contrast between 0-back and 2-back."
+    assert relation_fidelity(shared, anova)[0] is False
+    assert relation_fidelity(
+        "Working memory, main effect of group and condition.",
+        anova,
+    )[0]
+
+
+def test_ppi_keeps_the_seed_and_activation_does_not():
+    activation = build_block_relation(
+        BlockLabels(outer="stop error > stop success"),
+        "Activation during stop error compared to stop success.",
+    )
+    connectivity = build_block_relation(
+        BlockLabels(outer="stop error > stop success"),
+        "Psychophysiological interaction with the thalamus cluster "
+        "during stop error compared to stop success.",
+    )
+    assert activation.map_kind.value == "activation"
+    assert connectivity.map_kind.value == "connectivity"
+    assert connectivity.seed == "thalamus"
+    shared = "Stop signal task, stop error greater than stop success."
+    assert relation_fidelity(shared, activation)[0]
+    assert relation_fidelity(shared, connectivity) == (False, "connectivity")
+    assert relation_fidelity(
+        "Stop signal task, stop error greater than stop success, "
+        "connectivity with the thalamus.",
+        connectivity,
+    )[0]
+
+
+def test_bad_directional_sentence_retries_once_then_uses_literal():
+    class _Client:
+        table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                self.table_calls += 1
+                assert "relation" in payload["blocks"][0]
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "active_passive",
+                            "text": (
+                                "Balloon Analog Risk Task with the contrast "
+                                "between active and passive choice conditions."
+                            ),
+                        }
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "Balloon Analog Risk Task", "stimuli": ""}
+                ],
+                "abbreviations": {},
+            }
+
+    client = _Client()
+    rewriter = LLMRewriter(client=client)
+    paper = PaperTextBundle(
+        pmid=24904338,
+        pmcid=1,
+        title="Choice",
+        abstract_excerpt="Participants chose.",
+        blocks=[
+            BlockTextBundle(
+                pmid=24904338,
+                pmcid=1,
+                table_id="T3",
+                block_id="active_passive",
+                block_labels=BlockLabels(outer="ACTIVE > PASSIVE"),
+                caption="Active versus passive choice.",
+            )
+        ],
+    )
+    assigned = rewriter.rewrite_paper(paper)
+    sentence = assigned["T3::active_passive"].text
+    assert sentence == literal_relation_sentence(
+        "Balloon Analog Risk Task",
+        build_block_relation(BlockLabels(outer="ACTIVE > PASSIVE"), ""),
+    )
+    assert client.table_calls == 2
+    assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LITERAL
+
+
+def test_repeated_sentences_for_different_relations_are_replaced():
+    class _Client:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": block["block_id"],
+                            "text": (
+                                "Balloon Analog Risk Task with the contrast "
+                                "between active and passive choice conditions."
+                            ),
+                        }
+                        for block in payload["blocks"]
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "Balloon Analog Risk Task", "stimuli": ""}
+                ],
+                "abbreviations": {},
+            }
+
+    paper = PaperTextBundle(
+        pmid=24904338,
+        pmcid=1,
+        title="Choice",
+        blocks=[
+            BlockTextBundle(
+                pmid=24904338,
+                pmcid=1,
+                table_id="T3",
+                block_id="greater",
+                block_labels=BlockLabels(outer="ACTIVE > PASSIVE"),
+            ),
+            BlockTextBundle(
+                pmid=24904338,
+                pmcid=1,
+                table_id="T4",
+                block_id="lesser",
+                block_labels=BlockLabels(outer="ACTIVE < PASSIVE"),
+            ),
+        ],
+    )
+    assigned = LLMRewriter(client=_Client()).rewrite_paper(paper)
+    assert "greater than" in assigned["T3::greater"].text
+    assert "less than" in assigned["T4::lesser"].text
+    assert assigned["T3::greater"].text != assigned["T4::lesser"].text
+
+
+def test_abbreviation_harvest_rejects_words_absent_from_the_source():
+    abstract = (
+        "We enrolled 29 male patients with major depressive disorder (MDDm) "
+        "and female patients with major depressive disorder (MDDf)."
+    )
+    harvested = harvest_abbreviations(abstract)
+    assert harvested["MDDm"] == "male patients with major depressive disorder"
+    assert "HCm" not in harvested
+    merged = merge_abbreviations(
+        harvested,
+        {"MDDm": "melancholic depression", "HCm": "healthy controls male"},
+        abstract,
+    )
+    assert merged["MDDm"] == "male patients with major depressive disorder"
+    assert "HCm" not in merged
+    relation = build_block_relation(BlockLabels(outer="MDDm > HCm"), "")
+    invented = "Resting state, melancholic depression greater than healthy controls."
+    assert relation_fidelity(
+        invented,
+        relation,
+        abbreviations=merged,
+        label_text="MDDm > HCm",
+    ) == (False, "abbreviation")
+    kept = (
+        "Resting state, male patients with major depressive disorder "
+        "greater than HCm."
+    )
+    assert relation_fidelity(
+        kept, relation, abbreviations=merged, label_text="MDDm > HCm"
+    )[0]
+    notes = "MDDm, male patients with major depressive disorder; HCf: healthy control females."
+    glosses = harvest_abbreviations(notes)
+    assert glosses["MDDm"] == "male patients with major depressive disorder"
+    assert glosses["HCf"] == "healthy control females"
+    source = "The male control group is written HCm in the tables."
+    sentences = abbreviation_retry_sentences("MDDm > HCm", source, merged)
+    assert sentences == ["The male control group is written HCm in the tables."]
+
+
+def test_target_role_separates_roi_catalogs_and_optodes_from_peaks():
+    assert (
+        classify_target_role(
+            "List of coordinations of ROIs.",
+            "Dosenbach atlas and AAL community numbers.",
+            {},
+        )
+        == "roi_catalog"
+    )
+    assert (
+        classify_target_role(
+            "Coordinates of the individual 5-mm3 clusters defined as seeds.",
+            "",
+            {},
+        )
+        == "roi_catalog"
+    )
+    assert (
+        classify_target_role(
+            "MNI coordinates refer to the peak activated voxels.",
+            "",
+            {"outer": "Fasted > Fed"},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Source and detector pairs and the center point of each optode pair.",
+            "",
+            {},
+        )
+        == "instrument_geometry"
+    )
+    peaks, nonpeaks = partition_by_target_role(
+        [
+            {"caption": "List of coordinations of ROIs.", "block_labels": {}},
+            {
+                "caption": "peak activated voxels",
+                "block_labels": {"outer": "Fasted > Fed"},
+            },
+        ]
+    )
+    assert len(peaks) == 1
+    assert nonpeaks[0]["target_role"] == "roi_catalog"
+
+
+def test_roi_mention_in_notes_does_not_discard_activation_peaks():
+    assert (
+        classify_target_role(
+            "Results of the analysis regressing activation for reading aloud "
+            "relative to fixation.",
+            "Effects are reported within the regions of interest listed in Table 2.",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "The effect of second language vocabulary knowledge on reading activation.",
+            "Region of interest analysis. Z scores greater than 3.0 are significant.",
+            {"outer": "Over groups", "inner": "First language reading: all"},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Brain areas showing greater activation for the critical condition "
+            "compared to the visual symbol baseline condition.",
+            "A priori regions of interest are marked in bold face.",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Talairach coordinates (peak voxel) of the areas significantly "
+            "connected to the seed.",
+            "The regions chosen as seeds are represented in bold.",
+            {"inner": "L_M1 Motor"},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Coordinates of the individual 5-mm3 clusters defined by Cauda "
+            "et al. (2011), grouped into the anterior insula seed.",
+            "",
+            {},
+        )
+        == "roi_catalog"
+    )
+
+
+def test_pvalue_does_not_replace_the_contrast_operator():
+    assert _parse_contrast(
+        "stop error > stop success (p < 0.001, uncorrected)"
+    ) == ("stop error", ">", "stop success")
+
+
+def test_spaced_hyphen_is_minus_and_glued_compounds_are_not():
+    cells = [
+        (
+            "ExpectEarlyGetLate - ExpectEarlyGetEarly (Unexpected Late)",
+            "Unexpected Late",
+        ),
+        (
+            "ExpectEitherGetLate - ExpectEitherGetEarly (Neutral Late)",
+            "Neutral Late",
+        ),
+        (
+            "ExpectLateGetLate - ExpectLateGetEarly (Expected Late)",
+            "Expected Late",
+        ),
+        (
+            "ExpectLateGetEarly - ExpectLateGetLate (Unexpected Early)",
+            "Unexpected Early",
+        ),
+        (
+            "ExpectEitherGetEarly - ExpectEitherGetLate(Neutral Early)",
+            "Neutral Early",
+        ),
+        (
+            "ExpectEarlyGetEarly - ExpectEarlyGetLate (Expected Early)",
+            "Expected Early",
+        ),
+    ]
+    for cell, alias in cells:
+        parsed = spaced_condition_contrast(cell)
+        assert parsed is not None
+        assert parsed[2] == alias
+        relation = build_block_relation(BlockLabels(outer=cell), "")
+        assert relation.operator == "minus"
+        assert relation.left == parsed[0]
+        assert relation.right == parsed[1]
+    assert spaced_condition_contrast("pre-SMA") is None
+    assert spaced_condition_contrast("sub-gyral") is None
+    assert spaced_condition_contrast("extra-nuclear") is None
+    assert (
+        spaced_condition_contrast(
+            "Low Imageability - NW > High Imageability - NW"
+        )
+        is None
+    )
+    assert "spaced hyphen" in _INSTRUCTIONS
+    assert "pre-SMA" in _INSTRUCTIONS
+
+
+def test_table_prompt_states_the_relation_record():
+    lowered = _TABLE_INSTRUCTIONS.lower()
+    assert "relation record" in lowered
+    assert "greater than" in lowered
+    assert "associated with" in lowered
+    assert "contrast between active and passive" in lowered
+
+
+def test_export_sends_nonpeak_tables_to_the_audit_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "src.pipeline.random.Random.shuffle", lambda self, sequence: None
+    )
+    processed = tmp_path / "data" / "processed"
+    processed.mkdir(parents=True)
+    records = [
+        {
+            "pmid": 26790868,
+            "pmcid": 1,
+            "table_id": "t2",
+            "block_id": "fasted_fed",
+            "table_mode": "single_map",
+            "block_labels": {"outer": "Fasted > Fed"},
+            "coordinates": [[1, 2, 3]],
+            "n_coordinates": 1,
+            "coordinate_space": "MNI",
+            "caption": "MNI coordinates refer to the peak activated voxels.",
+            "table_notes": "",
+            "validation_status": "exact_match",
+            "text": "Fasting, fasted greater than fed.",
+            "text_structured": {"text": "Fasting, fasted greater than fed."},
+            "text_sources": {},
+        },
+        {
+            "pmid": 25566037,
+            "pmcid": 2,
+            "table_id": "T1",
+            "block_id": "default",
+            "table_mode": "single_map",
+            "block_labels": {},
+            "coordinates": [[6, 64, 3]],
+            "n_coordinates": 1,
+            "coordinate_space": "MNI",
+            "caption": "List of coordinations of ROIs.",
+            "table_notes": "Dosenbach atlas.",
+            "validation_status": "exact_match",
+            "text": "Networks.",
+            "text_structured": {},
+            "text_sources": {},
+        },
+    ]
+    (processed / "blocks_with_text.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(
+        ["--step", "export", "--repo-root", str(tmp_path)]
+    )
+    step_export(args)
+    exported = [
+        json.loads(line)
+        for line in (processed / "experiment_blocks.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    audit = [
+        json.loads(line)
+        for line in (processed / "nonpeak_coordinate_tables.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    assert [row["pmid"] for row in exported] == [26790868]
+    assert exported[0]["target_role"] == "activation_peak"
+    assert [row["pmid"] for row in audit] == [25566037]
+    assert audit[0]["target_role"] == "roi_catalog"

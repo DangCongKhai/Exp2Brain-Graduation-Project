@@ -1319,6 +1319,47 @@ def test_wide_xyz_span_prefers_dominant_alignment_without_row_rescue():
     assert (64.0, 20.0, 4.0) not in coords
 
 
+def test_statistic_label_column_demotes_to_one_single_map():
+    """Z-scores and voxel counts are not map names, but the peaks stay."""
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Z; k</th><th>x</th><th>y</th><th>z</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Inf \u204e\u204e</td><td>-44</td><td>-44</td><td>-16</td></tr>
+            <tr><td>3.6; 91</td><td>-50</td><td>16</td><td>8</td></tr>
+            <tr><td>(ns)</td><td>-42</td><td>6</td><td>46</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(
+        table,
+        table_id="tbl2",
+        structure_hint=TableStructureHint(
+            mode=TableMode.LABEL_SPANS_ROW,
+            comparison_cols=[0],
+            has_comparison_cols=True,
+            xyz_groups=[(1, 2, 3)],
+            source="llm",
+        ),
+    )
+    assert parsed.mode == TableMode.SINGLE_MAP
+    assert len(parsed.blocks) == 1
+    assert parsed.blocks[0].labels.outer is None
+    assert parsed.blocks[0].labels.inner is None
+    assert parsed.blocks[0].coordinates == [
+        (-44.0, -44.0, -16.0),
+        (-50.0, 16.0, 8.0),
+        (-42.0, 6.0, 46.0),
+    ]
+    assert any(
+        item.get("type") == "demoted_single_map" for item in parsed.row_trace
+    )
+
+
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
 def test_pmc4670482_t2_anatomy_rows_do_not_become_inner_labels():
     """Anatomy entries in the comparison column should not split extra leaves."""

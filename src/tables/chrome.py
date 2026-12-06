@@ -16,7 +16,8 @@ from src.tables.label_patterns import (
     MIDLINE as _MIDLINE,
     REGION_ABBREV as _REGION_ABBREV,
     SIGN_TAIL as _SIGN_TAIL,
-    STATS_CLAUSE as _STATS_CLAUSE,
+    STATISTIC_CELL as _STATISTIC_CELL,
+    strip_stats_clauses,
 )
 
 
@@ -27,6 +28,7 @@ class BannerKind(str, Enum):
     SIGN_TAIL = "sign_tail"
     LETTERED = "lettered"
     CLUSTER = "cluster"
+    STATISTIC = "statistic"
     OTHER = "other"
     EMPTY = "empty"
 
@@ -35,15 +37,9 @@ _IGNORED_LEAF_KINDS = {
     BannerKind.ANATOMY,
     BannerKind.HEMISPHERE,
     BannerKind.CLUSTER,
+    BannerKind.STATISTIC,
     BannerKind.EMPTY,
 }
-
-
-def _strip_stats_clauses(text: str) -> str:
-    stripped = _STATS_CLAUSE.sub("", text)
-    stripped = re.sub(r"\s+,", ",", stripped)
-    stripped = re.sub(r"[,\s]+$", "", stripped)
-    return normalize_text(stripped)
 
 
 def classify_banner_label(text: str | None) -> BannerKind:
@@ -64,8 +60,10 @@ def classify_banner_label(text: str | None) -> BannerKind:
         return BannerKind.HEMISPHERE
     if _CLUSTER.match(label):
         return BannerKind.CLUSTER
+    if _STATISTIC_CELL.match(label):
+        return BannerKind.STATISTIC
 
-    without_stats = _strip_stats_clauses(label)
+    without_stats = strip_stats_clauses(label)
     if _CONTRAST_OPERATOR.search(without_stats):
         return BannerKind.CONTRAST
     if _SIGN_TAIL.search(label):
@@ -115,6 +113,7 @@ def is_chrome_label(text: str | None) -> bool:
         BannerKind.HEMISPHERE,
         BannerKind.LETTERED,
         BannerKind.CLUSTER,
+        BannerKind.STATISTIC,
         BannerKind.EMPTY,
     }
 

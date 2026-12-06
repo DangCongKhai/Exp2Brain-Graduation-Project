@@ -310,6 +310,7 @@ def parse_table_element(
     outer_label: str | None = None
     inner_label: str | None = None
     current_coords: list[tuple[float, float, float]] = []
+    all_peaks: list[tuple[float, float, float]] = []
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
     nested_banner_mode = mode == TableMode.TWO_LEVEL and not label_cols
@@ -604,6 +605,7 @@ def parse_table_element(
             if peaks:
                 append_peaks(peaks)
 
+        all_peaks.extend(peaks)
         row_trace.append(
             {
                 "row": row_index,
@@ -624,6 +626,25 @@ def parse_table_element(
                 labels=BlockLabels(),
                 coordinates=list(current_coords),
             )
+        )
+
+    # Every row label was a statistic or other chrome, so the keyed path
+    # created no block and would have dropped the peaks.
+    if not blocks and all_peaks:
+        blocks.append(
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=list(all_peaks),
+            )
+        )
+        mode = TableMode.SINGLE_MAP
+        row_trace.append(
+            {
+                "type": "demoted_single_map",
+                "n_peaks": len(all_peaks),
+                "reason": "rejected_row_labels",
+            }
         )
 
     return ParsedTable(
