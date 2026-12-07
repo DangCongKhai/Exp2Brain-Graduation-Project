@@ -3,16 +3,16 @@
 import json
 
 from src.pipeline import build_parser, step_export
-from src.schemas import BlockLabels, BlockTextBundle, PaperTextBundle, RelationKind
+from src.schemas import BlockLabels, BlockTextBundle, PaperTextBundle, RelationKind, construct_abbreviations
 from src.tables.label_patterns import spaced_condition_contrast
 from src.tables.llm_structure import _INSTRUCTIONS
 from src.tables.target_role import classify_target_role, partition_by_target_role
-from src.text.abbreviations import (
-    abbreviation_retry_sentences,
-    harvest_abbreviations,
-    merge_abbreviations,
+from src.text.llm_rewrite import (
+    LLMRewriter,
+    TEXT_ORIGIN_LITERAL,
+    _TABLE_INSTRUCTIONS,
+    _abbreviations_found_in_source,
 )
-from src.text.llm_rewrite import LLMRewriter, TEXT_ORIGIN_LITERAL, _TABLE_INSTRUCTIONS
 from src.text.relation import (
     _parse_contrast,
     build_block_relation,
@@ -161,11 +161,21 @@ def test_bad_directional_sentence_retries_once_then_uses_literal():
         ],
     )
     assigned = rewriter.rewrite_paper(paper)
-    sentence = assigned["T3::active_passive"].text
-    assert sentence == literal_relation_sentence(
-        "Balloon Analog Risk Task",
-        build_block_relation(BlockLabels(outer="ACTIVE > PASSIVE"), ""),
+    stored = assigned["T3::active_passive"]
+    relation = build_block_relation(BlockLabels(outer="ACTIVE > PASSIVE"), "")
+    assert stored.text.startswith(
+        "Balloon Analog Risk Task with the contrast"
     )
+    assert stored.fallback_text == literal_relation_sentence(
+        "Balloon Analog Risk Task",
+        relation,
+    )
+    assert "During The experiment" not in stored.fallback_text
+    failure = rewriter.last_fidelity_failures[0]
+    assert failure["reason"] == "direction"
+    assert failure["missing"] == "greater"
+    assert failure["text"] == stored.text
+    assert failure["fallback_text"] == stored.fallback_text
     assert client.table_calls == 2
     assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LITERAL
 
@@ -216,32 +226,42 @@ def test_repeated_sentences_for_different_relations_are_replaced():
         ],
     )
     assigned = LLMRewriter(client=_Client()).rewrite_paper(paper)
-    assert "greater than" in assigned["T3::greater"].text
-    assert "less than" in assigned["T4::lesser"].text
-    assert assigned["T3::greater"].text != assigned["T4::lesser"].text
+    assert assigned["T3::greater"].text == assigned["T4::lesser"].text
+    assert relation_fidelity(
+        assigned["T3::greater"].fallback_text,
+        build_block_relation(BlockLabels(outer="ACTIVE > PASSIVE"), ""),
+    )[0]
+    assert relation_fidelity(
+        assigned["T4::lesser"].fallback_text,
+        build_block_relation(BlockLabels(outer="ACTIVE < PASSIVE"), ""),
+    )[0]
+    assert assigned["T3::greater"].fallback_text != assigned["T4::lesser"].fallback_text
 
 
-def test_abbreviation_harvest_rejects_words_absent_from_the_source():
+def test_call1_abbreviations_keep_only_words_present_in_the_source():
     abstract = (
         "We enrolled 29 male patients with major depressive disorder (MDDm) "
         "and female patients with major depressive disorder (MDDf)."
     )
-    harvested = harvest_abbreviations(abstract)
-    assert harvested["MDDm"] == "male patients with major depressive disorder"
-    assert "HCm" not in harvested
-    merged = merge_abbreviations(
-        harvested,
-        {"MDDm": "melancholic depression", "HCm": "healthy controls male"},
+    rejected = _abbreviations_found_in_source(
+        {
+            "MDDm": "melancholic depression",
+            "HCm": "healthy controls male",
+        },
         abstract,
     )
-    assert merged["MDDm"] == "male patients with major depressive disorder"
-    assert "HCm" not in merged
+    assert rejected == {}
+    accepted = _abbreviations_found_in_source(
+        {"MDDm": "male patients with major depressive disorder"},
+        abstract,
+    )
+    assert accepted["MDDm"] == "male patients with major depressive disorder"
     relation = build_block_relation(BlockLabels(outer="MDDm > HCm"), "")
     invented = "Resting state, melancholic depression greater than healthy controls."
     assert relation_fidelity(
         invented,
         relation,
-        abbreviations=merged,
+        abbreviations=accepted,
         label_text="MDDm > HCm",
     ) == (False, "abbreviation")
     kept = (
@@ -249,15 +269,177 @@ def test_abbreviation_harvest_rejects_words_absent_from_the_source():
         "greater than HCm."
     )
     assert relation_fidelity(
-        kept, relation, abbreviations=merged, label_text="MDDm > HCm"
+        kept, relation, abbreviations=accepted, label_text="MDDm > HCm"
     )[0]
-    notes = "MDDm, male patients with major depressive disorder; HCf: healthy control females."
-    glosses = harvest_abbreviations(notes)
-    assert glosses["MDDm"] == "male patients with major depressive disorder"
-    assert glosses["HCf"] == "healthy control females"
-    source = "The male control group is written HCm in the tables."
-    sentences = abbreviation_retry_sentences("MDDm > HCm", source, merged)
-    assert sentences == ["The male control group is written HCm in the tables."]
+    title_case = build_block_relation(
+        BlockLabels(outer="Interoception > Exteroception"), ""
+    )
+    assert relation_fidelity(
+        "Interoceptive sensations were greater than exteroceptive sensations.",
+        title_case,
+        abbreviations={
+            "Interoception": "not in the paper",
+            "Exteroception": "also absent",
+        },
+        label_text="Interoception > Exteroception",
+    )[1] != "abbreviation"
+
+
+def test_contrast_sides_drop_hemisphere_glue_and_p_values():
+    hemisphere = build_block_relation(
+        BlockLabels(outer="action > control RH"), ""
+    )
+    assert hemisphere.left == "action"
+    assert hemisphere.right == "control"
+    glued = build_block_relation(
+        BlockLabels(outer="Action main effectaction > control"), ""
+    )
+    assert glued.left == "action"
+    assert glued.right == "control"
+    effect = build_block_relation(
+        BlockLabels(),
+        "main effect of group, p < 0.05",
+    )
+    assert effect.factor == "group"
+    sentence = literal_relation_sentence("n-back", effect)
+    assert relation_fidelity(sentence, effect)[0]
+    assert "p <" not in sentence
+
+
+def test_fallback_sentence_keeps_the_relation_and_can_end_with_the_task():
+    greater = build_block_relation(
+        BlockLabels(outer="active choice > passive choice"), ""
+    )
+    lesser = build_block_relation(
+        BlockLabels(outer="active choice < passive choice"), ""
+    )
+    versus = build_block_relation(
+        BlockLabels(outer="condition A versus condition B"), ""
+    )
+    connectivity = build_block_relation(
+        BlockLabels(outer="stop error > stop success"),
+        "Psychophysiological interaction with the thalamus cluster.",
+    )
+    for relation in (greater, lesser, versus, connectivity):
+        sentence = literal_relation_sentence("stop signal task", relation)
+        assert relation_fidelity(sentence, relation)[0]
+    versus_sentence = literal_relation_sentence("stop signal task", versus)
+    assert "greater" not in versus_sentence.lower()
+    assert "less" not in versus_sentence.lower()
+    connectivity_sentence = literal_relation_sentence(
+        "stop signal task", connectivity
+    )
+    assert "activation" not in connectivity_sentence.lower()
+    placeholder = literal_relation_sentence("", greater)
+    assert (
+        placeholder.startswith("In the experiment")
+        or placeholder.endswith("in the experiment.")
+    )
+    assert "During The experiment" not in placeholder
+    colliding = literal_relation_sentence("passive choice task", greater)
+    assert colliding.lower().endswith("passive choice task.")
+
+
+def test_fallback_uses_the_task_named_in_the_model_sentence():
+    class _Client:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                return {
+                    "blocks": [
+                        {
+                            "block_id": "active_passive",
+                            "text": (
+                                "During the stop signal task, the contrast "
+                                "between active and passive."
+                            ),
+                        }
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "stop signal task", "stimuli": "arrows"},
+                    {"task": "balloon analog risk task", "stimuli": ""},
+                ],
+                "abbreviations": {},
+            }
+
+    paper = PaperTextBundle(
+        pmid=1,
+        pmcid=1,
+        title="Choice",
+        blocks=[
+            BlockTextBundle(
+                pmid=1,
+                pmcid=1,
+                table_id="T3",
+                block_id="active_passive",
+                block_labels=BlockLabels(outer="ACTIVE > PASSIVE"),
+            )
+        ],
+    )
+    assigned = LLMRewriter(client=_Client()).rewrite_paper(paper)
+    sentence = assigned["T3::active_passive"].text
+    fallback = assigned["T3::active_passive"].fallback_text.lower()
+    assert sentence.startswith("During the stop signal task")
+    assert "stop signal task" in fallback
+    assert "the experiment" not in fallback
+    assert assigned["T3::active_passive"].task == "stop signal task"
+
+
+def test_join_uses_fallback_text_when_the_rewrite_failed(tmp_path):
+    import numpy as np
+
+    from src.training.datamodule import join_blocks_to_maps
+
+    maps_root = tmp_path / "maps"
+    npy_path = maps_root / "1" / "t1__block_a.npy"
+    npy_path.parent.mkdir(parents=True)
+    np.save(npy_path, np.ones((2, 2, 2), dtype=np.float32))
+    joined = join_blocks_to_maps(
+        [
+            {
+                "pmid": 1,
+                "table_id": "t1",
+                "block_id": "block_a",
+                "split": "train",
+                "text": (
+                    "Balloon Analog Risk Task with the contrast "
+                    "between active and passive."
+                ),
+                "fallback_text": (
+                    "During the balloon analog risk task, activation was "
+                    "greater for active than for passive."
+                ),
+            }
+        ],
+        [
+            {
+                "pmid": 1,
+                "table_id": "t1",
+                "block_id": "block_a",
+                "npy_path": "1/t1__block_a.npy",
+                "n_peaks_in_grid": 1,
+            }
+        ],
+        maps_root,
+        split="train",
+    )
+    assert joined[0]["text"].startswith("During the balloon analog risk task")
+
+
+def test_generic_imaging_abbreviations_are_not_kept():
+    kept = construct_abbreviations(
+        {
+            "MDDm": "major depressive disorder",
+            "fMRI": "functional magnetic resonance imaging",
+            "PET": "positron emission tomography",
+            "EEG": "electroencephalography",
+            "BA": "Brodmann area",
+            "ROI": "region of interest",
+        }
+    )
+    assert kept == {"MDDm": "major depressive disorder"}
 
 
 def test_target_role_separates_roi_catalogs_and_optodes_from_peaks():
@@ -411,6 +593,8 @@ def test_table_prompt_states_the_relation_record():
     lowered = _TABLE_INSTRUCTIONS.lower()
     assert "relation record" in lowered
     assert "greater than" in lowered
+    assert "compared between" in lowered
+    assert "while performing" in lowered
     assert "associated with" in lowered
     assert "contrast between active and passive" in lowered
 

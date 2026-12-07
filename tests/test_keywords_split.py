@@ -112,6 +112,34 @@ def test_stale_methods_cache_without_coord_space_excerpt_reextracts(tmp_path):
     assert "Stimuli" not in data["coord_space_excerpt"]
 
 
+def test_methods_section_body_does_not_repeat_its_title(tmp_path):
+    article_path = tmp_path / "article.xml"
+    article_path.write_text(
+        """
+        <article>
+          <front><article-meta>
+            <title-group><article-title>Faces</article-title></title-group>
+            <abstract><p>People viewed faces.</p></abstract>
+          </article-meta></front>
+          <body>
+            <sec sec-type="methods">
+              <title>Methods</title>
+              <sec>
+                <title>Experimental procedure</title><p>The procedure was completed in one imaging session.</p>
+              </sec>
+            </sec>
+          </body>
+        </article>
+        """,
+        encoding="utf-8",
+    )
+    data = cache_methods(article_path, tmp_path / "methods_cache", 9)
+    procedure = data["methods_chunks"][0]
+    assert procedure["title"] == "Experimental procedure"
+    assert procedure["text"] == "The procedure was completed in one imaging session."
+    assert not procedure["text"].startswith(procedure["title"])
+
+
 def _block(pmid: int, block_id: str) -> dict:
     return {
         "pmid": pmid,

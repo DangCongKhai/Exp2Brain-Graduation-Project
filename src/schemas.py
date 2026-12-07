@@ -181,6 +181,7 @@ class TextStructured(BaseModel):
     text: str = ""
     task: str = ""
     stimuli: str = ""
+    fallback_text: str = ""
 
 
 class PaperExperimentLLM(BaseModel):
@@ -195,7 +196,7 @@ class PaperExperimentLLM(BaseModel):
         return join_rewrite_text(value)
     
     
-_GENERIC_IMAGING_ABBREVIATIONS = {"fmri", "mri", "mni"}
+_GENERIC_IMAGING_ABBREVIATIONS = {"fmri", "mri", "mni", "pet", "eeg", "ba", "roi"}
 
 
 def construct_abbreviations(raw: dict) -> dict[str, str]:
@@ -266,6 +267,7 @@ class ExperimentBlockRecord(BaseModel):
     coordinates: list[list[float]]
     coordinate_space: str = "unknown"
     text: str = ""
+    fallback_text: str = ""
     text_structured: dict[str, Any] = Field(default_factory=dict)
     text_sources: dict[str, Any] = Field(default_factory=dict)
     validation_status: ValidationStatus = ValidationStatus.EXACT_MATCH

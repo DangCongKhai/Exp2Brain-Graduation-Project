@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 
 from src.schemas import BlockLabels, BlockRelation, MapKind, RelationKind
@@ -64,6 +65,17 @@ _OPERATOR_WORDS = {
     "vs": _VERSUS_WORDS,
     "minus": ("minus",),
 }
+_HEMISPHERE_TOKENS = {"rh", "lh", "left", "right"}
+_GLUED_CONDITION_ENDINGS = ("baseline", "control", "action", "rest", "task")
+_TASK_FRAMES = (
+    ("During the {task}, {clause}.", "{clause} during the {task}."),
+    ("In the {task}, {clause}.", "{clause} in the {task}."),
+    ("For the {task}, {clause}.", "{clause} for the {task}."),
+    (
+        "While performing the {task}, {clause}.",
+        "{clause} while performing the {task}.",
+    ),
+)
 
 
 def build_block_relation(
@@ -228,9 +240,10 @@ def relation_fidelity(
         if "main effect" not in lowered:
             return False, "main_effect"
         for word in relation.factor.split():
-            if word.lower() in _STOP_WORDS or len(word) < 3:
+            cleaned = word.strip(",").lower()
+            if cleaned in _STOP_WORDS or len(cleaned) < 3:
                 continue
-            if word.lower() not in lowered:
+            if cleaned not in lowered:
                 return False, "main_effect"
     if relation.map_kind == MapKind.CONNECTIVITY:
         if not _CONNECTIVITY.search(lowered):
@@ -249,32 +262,24 @@ def literal_relation_sentence(task: str, relation: BlockRelation) -> str:
 
     Returns:
         str: One sentence that keeps the operator or the question type.
+        The task phrase opens the sentence or closes it. The same relation
+        always picks the same wording.
     """
     task_text = normalize_text(task) or "The experiment"
-    if relation.relation_kind == RelationKind.MAIN_EFFECT:
-        factor = relation.factor or "the experimental factor"
-        return f"{task_text}, main effect of {factor}."
-    if relation.relation_kind == RelationKind.ASSOCIATION:
-        names = " and ".join(relation.covariates) or "the reported measures"
-        return f"{task_text}, associated with {names}."
-    if relation.left and relation.right and relation.operator:
-        operator_word = {
-            ">": "greater than",
-            "<": "less than",
-            "vs": "versus",
-            "minus": "minus",
-        }.get(relation.operator, relation.operator)
-        sentence = f"{task_text}, {relation.left} {operator_word} {relation.right}."
-        if relation.map_kind == MapKind.CONNECTIVITY:
-            seed = relation.seed or "the seed"
-            sentence = (
-                f"{task_text}, {relation.left} {operator_word} {relation.right}, "
-                f"connectivity with {seed}."
-            )
-        return sentence
-    if relation.source_label:
-        return f"{task_text}, {relation.source_label}."
-    return f"{task_text}."
+    clauses = _relation_clauses(relation)
+    digest = _relation_digest(relation)
+    clause = clauses[(digest // 4) % len(clauses)]
+    task_last = ((digest // 16) % 2) == 1
+    if _task_contains_side(task_text, relation):
+        task_last = True
+    if task_text == "The experiment":
+        if task_last:
+            return f"{_capitalize_clause(clause)} in the experiment."
+        return f"In the experiment, {clause}."
+    leading, trailing = _TASK_FRAMES[digest % len(_TASK_FRAMES)]
+    if task_last:
+        return trailing.format(task=task_text, clause=_capitalize_clause(clause))
+    return leading.format(task=task_text, clause=clause)
 
 
 def _label_parts(block_labels: BlockLabels | dict | None) -> tuple[str, str]:
@@ -338,10 +343,13 @@ def _condition_name(side: str, *, from_end: bool) -> str:
     side = re.sub(r"\([^)]*\)", " ", side)
     side = side.split(",")[0]
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9+\-]*", side)
-    if from_end:
-        words = list(reversed(words))
-    kept: list[str] = []
+    expanded: list[str] = []
     for word in words:
+        expanded.extend(_split_glued_condition_token(word))
+    if from_end:
+        expanded = list(reversed(expanded))
+    kept: list[str] = []
+    for word in expanded:
         if word.lower() in _STOP_WORDS:
             if kept:
                 break
@@ -351,16 +359,46 @@ def _condition_name(side: str, *, from_end: bool) -> str:
             break
     if from_end:
         kept.reverse()
-    return " ".join(kept)
+    return " ".join(_drop_edge_hemisphere(kept))
+
+
+def _split_glued_condition_token(word: str) -> list[str]:
+    """Split a lowercase token glued onto a condition name.
+
+    Args:
+        word (str): One token from a contrast side.
+
+    Returns:
+        list[str]: ``effect`` and ``action`` for ``effectaction``. A mixed-case
+        token is left whole.
+    """
+    if not word.islower():
+        return [word]
+    for ending in _GLUED_CONDITION_ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            return [word[: -len(ending)], word[-len(ending) :]]
+    return [word]
+
+
+def _drop_edge_hemisphere(words: list[str]) -> list[str]:
+    """Drop a leading or trailing hemisphere token when a condition remains."""
+    cleaned = list(words)
+    if len(cleaned) >= 2 and cleaned[-1].lower() in _HEMISPHERE_TOKENS:
+        cleaned.pop()
+    if len(cleaned) >= 2 and cleaned[0].lower() in _HEMISPHERE_TOKENS:
+        cleaned.pop(0)
+    return cleaned
 
 
 def _main_effect_factor(text: str) -> str:
-    without_parens = re.sub(r"\([^)]*\)", " ", text)
+    cleaned = strip_stats_clauses(text)
+    without_parens = re.sub(r"\([^)]*\)", " ", cleaned)
     match = _MAIN_EFFECT.search(without_parens)
     if match is None:
         return "the experimental factors"
     factor = re.split(r"[.;]", match.group(1))[0]
     factor = re.sub(r"(?i)\s*controlling\s+for\s+.*$", "", factor)
+    factor = factor.replace(",", " ")
     factor = re.sub(r"\s+", " ", factor).strip(" ,")
     return factor or "the experimental factors"
 
@@ -414,18 +452,192 @@ def _acronym_fidelity(
     label_text: str,
     abbreviations: dict[str, str],
 ) -> tuple[bool, str]:
-    from src.text.abbreviations import acronyms_in
-
     lowered = sentence.lower()
-    for token in acronyms_in(label_text, abbreviations):
-        expansion = ""
-        for key, value in abbreviations.items():
-            if key.lower() == token.lower():
-                expansion = value
-                break
-        if expansion:
-            if token.lower() not in lowered and expansion.lower() not in lowered:
-                return False, "abbreviation"
-        elif token.lower() not in lowered:
+    for token, expansion in _enforced_acronyms(label_text, abbreviations):
+        if token.lower() not in lowered and expansion.lower() not in lowered:
             return False, "abbreviation"
     return True, "ok"
+
+
+def _enforced_acronyms(
+    label_text: str,
+    abbreviations: dict[str, str],
+) -> list[tuple[str, str]]:
+    """Dictionary acronyms that the sentence must keep.
+
+    Args:
+        label_text (str): Raw label.
+        abbreviations (dict[str, str]): Accepted expansions.
+
+    Returns:
+        list[tuple[str, str]]: ``(token, expansion)`` for all-capital tokens
+        and tokens with a capital after the first letter. Title-case words
+        are omitted.
+    """
+    found: list[tuple[str, str]] = []
+    for key, expansion in abbreviations.items():
+        token = str(key).strip()
+        if not token or not _is_real_acronym(token):
+            continue
+        if re.search(rf"\b{re.escape(token)}\b", label_text or "") is None:
+            continue
+        found.append((token, expansion))
+    return found
+
+
+def _is_real_acronym(token: str) -> bool:
+    letters = [character for character in token if character.isalpha()]
+    if len(letters) < 2:
+        return False
+    if all(character.isupper() for character in letters):
+        return True
+    return any(character.isupper() for character in token[1:])
+
+
+def fidelity_missing_fragment(
+    sentence: str,
+    relation: BlockRelation,
+    *,
+    abbreviations: dict[str, str] | None = None,
+    label_text: str = "",
+) -> str:
+    """Name the contrast word a failed sentence does not contain.
+
+    Args:
+        sentence (str): Rewritten block sentence.
+        relation (BlockRelation): Question the sentence must render.
+        abbreviations (dict[str, str] | None): Allowed expansions.
+        label_text (str): Raw label, used for acronym checks.
+
+    Returns:
+        str: Missing side, acronym, or operator word. Empty when the check passes.
+    """
+    accepted = abbreviations or {}
+    ok, reason = relation_fidelity(
+        sentence,
+        relation,
+        abbreviations=accepted,
+        label_text=label_text,
+    )
+    if ok:
+        return ""
+    lowered = normalize_text(sentence).lower()
+    if reason == "abbreviation":
+        for token, expansion in _enforced_acronyms(label_text, accepted):
+            if token.lower() not in lowered and expansion.lower() not in lowered:
+                return token
+        return "abbreviation"
+    if reason == "direction":
+        left_at = _side_position(lowered, relation.left, accepted)
+        right_at = _side_position(lowered, relation.right, accepted)
+        if left_at < 0:
+            return relation.left
+        if right_at < 0:
+            return relation.right
+        if left_at >= right_at:
+            return relation.right
+        words = _OPERATOR_WORDS.get(relation.operator, ())
+        return words[0] if words else relation.operator
+    if reason == "main_effect":
+        if "main effect" not in lowered:
+            return "main effect"
+        for word in relation.factor.split():
+            cleaned = word.strip(",").lower()
+            if cleaned in _STOP_WORDS or len(cleaned) < 3:
+                continue
+            if cleaned not in lowered:
+                return cleaned
+        return "main effect"
+    if reason == "association":
+        if not _ASSOCIATION_WORD.search(lowered) or "contrast between" in lowered:
+            return "associated with"
+        for name in relation.covariates:
+            if name.lower() not in lowered:
+                return name
+        return "associated with"
+    if reason == "connectivity":
+        if not _CONNECTIVITY.search(lowered):
+            return "connectivity"
+        return relation.seed or "seed"
+    return reason or "text"
+
+
+def _relation_clauses(relation: BlockRelation) -> list[str]:
+    noun = _measured_noun(relation)
+    left = relation.left
+    right = relation.right
+    if relation.relation_kind == RelationKind.MAIN_EFFECT:
+        factor = relation.factor or "the experimental factor"
+        if relation.map_kind == MapKind.CONNECTIVITY:
+            return [f"{noun} showed a main effect of {factor}"]
+        return [f"there was a main effect of {factor}"]
+    if relation.relation_kind == RelationKind.ASSOCIATION:
+        names = " and ".join(relation.covariates) or "the reported measures"
+        return [f"{noun} was associated with {names}"]
+    if left and right and relation.operator == ">":
+        return [
+            f"{noun} was greater for {left} than for {right}",
+            f"{left} showed greater {noun} than {right}",
+            f"{noun} was higher for {left} than for {right}",
+        ]
+    if left and right and relation.operator == "<":
+        return [
+            f"{noun} was less for {left} than for {right}",
+            f"{noun} was lower for {left} than for {right}",
+        ]
+    if left and right and relation.operator == "vs":
+        if relation.map_kind == MapKind.CONNECTIVITY:
+            return [
+                f"{noun} was compared between {left} and {right}",
+                f"the comparison of {noun} was {left} versus {right}",
+            ]
+        return [
+            f"{noun} was compared between {left} and {right}",
+            f"the comparison was {left} versus {right}",
+        ]
+    if left and right and relation.operator == "minus":
+        if relation.map_kind == MapKind.CONNECTIVITY:
+            return [f"{noun} was {left} minus {right}"]
+        return [f"the map was {left} minus {right}"]
+    if relation.source_label:
+        return [relation.source_label]
+    return ["the reported contrast"]
+
+
+def _measured_noun(relation: BlockRelation) -> str:
+    if relation.map_kind != MapKind.CONNECTIVITY:
+        return "activation"
+    seed = relation.seed or "unknown seed"
+    if seed.lower().startswith("the "):
+        return f"connectivity with {seed}"
+    return f"connectivity with the {seed}"
+
+
+def _relation_digest(relation: BlockRelation) -> int:
+    payload = "|".join(
+        [
+            relation.relation_kind.value,
+            relation.left,
+            relation.operator,
+            relation.right,
+            relation.map_kind.value,
+            relation.seed,
+            relation.factor,
+            ",".join(relation.covariates),
+        ]
+    )
+    return int(hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12], 16)
+
+
+def _task_contains_side(task: str, relation: BlockRelation) -> bool:
+    lowered = task.lower()
+    for side in (relation.left, relation.right):
+        if side and side.lower() in lowered:
+            return True
+    return False
+
+
+def _capitalize_clause(clause: str) -> str:
+    if not clause:
+        return clause
+    return clause[0].upper() + clause[1:]

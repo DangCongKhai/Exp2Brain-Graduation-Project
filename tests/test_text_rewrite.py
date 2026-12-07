@@ -1325,6 +1325,10 @@ def test_construct_abbreviations_drops_generic_imaging_terms():
             "MRI": "magnetic resonance imaging",
             "MNI": "Montreal Neurological Institute",
             "CN": "cognitively normal",
+            "PET": "positron emission tomography",
+            "EEG": "electroencephalography",
+            "BA": "Brodmann area",
+            "ROI": "region of interest",
         }
     )
     assert kept == {

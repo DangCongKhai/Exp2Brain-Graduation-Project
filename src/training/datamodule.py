@@ -177,7 +177,10 @@ def join_blocks_to_maps(
     *,
     split: str,
 ) -> list[dict]:
-    """Keep rows that have text, a matching map, and the requested split.
+    """Keep rows that have a training sentence, a matching map, and the split.
+
+    The joined ``text`` is ``fallback_text`` when the rewrite failed fidelity.
+    Otherwise it is the model sentence stored in ``text``.
 
     Args:
         experiment_blocks (list[dict]): Exported experiment-block records.
@@ -201,7 +204,7 @@ def join_blocks_to_maps(
     for block in experiment_blocks:
         if str(block.get("split") or "") != split:
             continue
-        text = str(block.get("text") or "").strip()
+        text = str(block.get("fallback_text") or block.get("text") or "").strip()
         if not text:
             continue
         key = (

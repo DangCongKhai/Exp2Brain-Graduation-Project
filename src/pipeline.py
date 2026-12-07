@@ -830,6 +830,7 @@ def step_text(args: argparse.Namespace) -> None:
     )
     structured_by_key: dict[tuple[int, str, str], object] = {}
     origin_by_key: dict[tuple[int, str, str], str] = {}
+    fidelity_failures: list[dict] = []
     n_rewrite_cache_hits = 0
     n_task_title_rejected = 0
     n_task_retries = 0
@@ -842,6 +843,7 @@ def step_text(args: argparse.Namespace) -> None:
         n_task_retries += result.n_task_retries
         n_table_rewrites += result.n_table_rewrites
         n_table_name_retries += result.n_table_name_retries
+        fidelity_failures.extend(result.fidelity_failures)
         if result.usage_paper and int(result.usage_paper.get("n_calls") or 0) > 0:
             rewrite_usage_meter.add(
                 TokenUsage(
@@ -891,6 +893,7 @@ def step_text(args: argparse.Namespace) -> None:
         record = {
             **row,
             "text": text,
+            "fallback_text": structured.fallback_text,
             "text_structured": structured.model_dump(),
             "text_sources": {
                 "caption": row.get("caption"),
@@ -914,6 +917,7 @@ def step_text(args: argparse.Namespace) -> None:
 
     write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
     write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
+    write_jsonl(fidelity_failures, repo / "data/processed/fidelity_failures.jsonl")
     t2 = time.time()
     logger.info("Text step completed in %s seconds", t2 - t1)
     text_metrics = {
@@ -1183,6 +1187,11 @@ def step_export(args: argparse.Namespace) -> None:
         pmid = int(record["pmid"])
         keyword_row = keywords_by_pmid.get(pmid) or {}
         table_mode = record.get("table_mode") or "single_map"
+        fallback_text = record.get("fallback_text")
+        if fallback_text is None:
+            fallback_text = (record.get("text_structured") or {}).get(
+                "fallback_text"
+            ) or ""
         final.append(
             ExperimentBlockRecord(
                 pmid=pmid,
@@ -1199,6 +1208,7 @@ def step_export(args: argparse.Namespace) -> None:
                 coordinates=record.get("coordinates") or [],
                 coordinate_space=record.get("coordinate_space") or "unknown",
                 text=record.get("text") or "",
+                fallback_text=fallback_text,
                 text_structured=record.get("text_structured") or {},
                 text_sources=record.get("text_sources") or {},
                 validation_status=record.get("validation_status")
