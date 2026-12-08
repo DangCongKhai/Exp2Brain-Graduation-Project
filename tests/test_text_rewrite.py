@@ -1378,9 +1378,81 @@ def test_table_payload_rotates_task_frames_within_a_table():
     assert len(frames) == 3
     assert len(set(frames)) == 3
     assert "task_frame" in _TABLE_INSTRUCTIONS
+    assert "must_include" in _TABLE_INSTRUCTIONS
     good_examples = _TABLE_INSTRUCTIONS.split("GOOD:", 1)[1]
     first_example = good_examples.strip().splitlines()[0]
+    assert first_example.startswith("- Greater-than:")
     assert not first_example.startswith('- "During')
+
+
+def test_table_payload_assigns_word_constraints_per_relation():
+    captured: dict = {}
+
+    class _ClauseClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                captured["table"] = payload
+                return {
+                    "blocks": [
+                        {
+                            "block_id": block["block_id"],
+                            "text": (
+                                "In the antisaccade task, activation differed "
+                                "across the reported conditions."
+                            ),
+                        }
+                        for block in payload["blocks"]
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "antisaccade", "stimuli": "peripheral squares"},
+                ]
+            }
+
+    LLMRewriter(client=_ClauseClient()).rewrite_paper(
+        PaperTextBundle(
+            pmid=4,
+            pmcid=4,
+            title="Error processing",
+            methods_excerpt="Participants performed an antisaccade task.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=4,
+                    pmcid=4,
+                    table_id="t0015",
+                    block_id="error_correct",
+                    block_labels=BlockLabels(outer="Error > correct"),
+                    caption="Error-related activation",
+                ),
+                BlockTextBundle(
+                    pmid=4,
+                    pmcid=4,
+                    table_id="t0015",
+                    block_id="active_passive",
+                    block_labels=BlockLabels(outer="ACTIVE versus PASSIVE"),
+                    caption="Error-related activation",
+                ),
+                BlockTextBundle(
+                    pmid=4,
+                    pmcid=4,
+                    table_id="t0015",
+                    block_id="main_group",
+                    block_labels=BlockLabels(outer="Main effect of group"),
+                    caption="Error-related activation",
+                ),
+            ],
+        )
+    )
+    by_id = {block["block_id"]: block for block in captured["table"]["blocks"]}
+    assert "required_clause" not in by_id["error_correct"]
+    assert by_id["error_correct"]["must_include"] == []
+    assert by_id["active_passive"]["must_include"] == [
+        ["versus", "vs", "compared"]
+    ]
+    assert "greater" in by_id["active_passive"]["must_not_include"]
+    assert by_id["main_group"]["must_include"] == [["main effect"]]
 
 
 def test_paper_instructions_extract_abbreviations_from_given_context():

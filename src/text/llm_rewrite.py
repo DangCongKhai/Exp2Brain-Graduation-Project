@@ -31,6 +31,7 @@ from src.text.relation import (
     literal_relation_sentence,
     relation_fidelity,
     relation_signature,
+    relation_word_constraints,
 )
 from src.tables.chrome import is_chrome_label
 from src.tables.coords import normalize_text
@@ -107,8 +108,8 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 - Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
 - Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
 - Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Do not invent an expansion. Ignore statistical footnotes in 'table_notes'.
-- Relation: Render the block's relation record. A greater-than operator stays ordered (left greater than right, or greater for the left than for the right). A less-than operator uses less than or lower. A versus record uses "versus", "vs", or "compared between", and is never written as "greater than" or "less than". An association uses associated with or correlating with, not contrast between. A main effect says main effect of the factor. Connectivity names connectivity or PPI and the seed, not activation. Say activation only for an activation map. Different relations need different sentences.
-- Task placement: Use this block's task_frame from the payload. Fill {task} with the experiment task and {clause} with the contrast. Do not replace an assigned In, For, or While performing frame with During.
+- Relation: Write a fluent sentence for this block's relation. Do not paste a template. must_include is a list of phrase groups: for each group, use at least one phrase from that group somewhere in the sentence. Do not use any must_not_include phrase. A greater-than or less-than block has no required phrase and may say greater, higher, less, or lower in your own wording. A versus block must say versus, vs, or compared, and must not say greater, higher, more, less, or lower. A main effect only needs the words main effect. Different blocks follow their own lists.
+- Task placement: Use this block's task_frame from the payload. Fill {task} with the experiment task and {clause} with a fluent contrast. Do not replace an assigned In, For, or While performing frame with During.
 - Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
 - If paper_context.experiments has several items, pick the one that matches this table.
 - Do not invent stimuli.
@@ -120,19 +121,28 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 
 # Examples
 GOOD:
-- "For the balloon analog risk task, activation was greater for active choice than for passive choice."
-- "BOLD activity was associated with anxiety and catastrophizing scores in the picture imagination task."
-- "Connectivity with the thalamus was higher for stop errors than for stop successes while performing the stop signal task."
-- "Activation was compared between condition A and condition B in the n-back task."
-- "Combination was greater than generation in a creative cognition ALE meta-analysis."
+- Greater-than: "For the balloon analog risk task, activation was greater for active choice than for passive choice."
+- Less-than: "In the go/no-go task, activation was lower for no-go trials than for go trials."
+- Association: "BOLD activity was associated with anxiety and catastrophizing scores in the picture imagination task."
+- Association, correlation: "Working-memory activation correlated with anxiety scores in the n-back task."
+- Association, covariate: "Symptom severity covaried with activation during the antisaccade task."
+- Main effect: "Group showed a main effect on inhibition-related activation in the stop signal task."
+- Main effect: "Emotion had a main effect on activation for the picture viewing task."
+- Connectivity, greater-than: "Connectivity with the thalamus was higher for stop errors than for stop successes while performing the stop signal task."
+- Connectivity, versus: "Connectivity with the amygdala was compared between threat and neutral trials in the emotion task."
+- Connectivity, main effect: "PPI with the amygdala showed a main effect of group in the emotion task."
+- Versus: "Activation was compared between condition A and condition B in the n-back task."
+- Versus: "The flanker task contrasted congruent versus incongruent trials."
+- Minus: "For the localizer, the contrast was faces minus houses."
+- Greater-than, meta-analysis: "Combination was greater than generation in a creative cognition ALE meta-analysis."
 
 BAD:
-- "Balloon Analog Risk Task with the contrast between active and passive choice conditions."
-- "Picture Imagination Task with the contrast between higher anxiety and catastrophizing scores."
-- "Locations of clusters with significant ALE values for ..."
-- "The table displays ..."
-- "Summary of results for the contrast ..."
-- "Peak activations in ..."
+- Template, not a sentence: "Balloon Analog Risk Task with the contrast between active and passive choice conditions."
+- Association written as a contrast: "Picture Imagination Task with the contrast between higher anxiety and catastrophizing scores."
+- Table chrome: "Locations of clusters with significant ALE values for ..."
+- Table chrome: "The table displays ..."
+- Table chrome: "Summary of results for the contrast ..."
+- Table chrome: "Peak activations in ..."
 """
 
 _TASK_RETRY_REMINDER = """\
@@ -158,6 +168,7 @@ If block_labels are empty, the caption contrast is the map identity (e.g. JRD > 
 Pick the paper_context.experiments item whose name appears in the caption; do not default to the first experiment.
 Do not copy the caption or write "the table displays".
 Do not invent stimuli. Do not leave text empty.
+Satisfy each block's must_include groups and avoid its must_not_include phrases. Do not paste a canned clause.
 """
 
 REWRITE_MAX_RETRIES = 3
@@ -912,19 +923,25 @@ class LLMRewriter:
             block.block_id: build_block_relation(block.block_labels, block.caption)
             for block in table_blocks
         }
+        block_payloads: list[dict] = []
+        for block_index, block in enumerate(table_blocks):
+            relation = relations_by_block_id[block.block_id]
+            must_include, must_not_include = relation_word_constraints(relation)
+            block_payloads.append(
+                {
+                    "block_id": block.block_id,
+                    "block_labels": block.block_labels.model_dump(),
+                    "relation": relation.model_dump(),
+                    "task_frame": assigned_task_frame(table_id, block_index),
+                    "must_include": must_include,
+                    "must_not_include": must_not_include,
+                }
+            )
         table_payload = {
             "table_id": table_id,
             "caption": caption,
             "table_notes": table_notes,
-            "blocks": [
-                {
-                    "block_id": block.block_id,
-                    "block_labels": block.block_labels.model_dump(),
-                    "relation": relations_by_block_id[block.block_id].model_dump(),
-                    "task_frame": assigned_task_frame(table_id, block_index),
-                }
-                for block_index, block in enumerate(table_blocks)
-            ],
+            "blocks": block_payloads,
             "paper_context": paper_context,
             "instructions": _TABLE_INSTRUCTIONS,
         }

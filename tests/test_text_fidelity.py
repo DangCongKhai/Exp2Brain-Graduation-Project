@@ -18,6 +18,8 @@ from src.text.relation import (
     build_block_relation,
     literal_relation_sentence,
     relation_fidelity,
+    relation_word_constraints,
+    required_relation_clause,
 )
 
 
@@ -440,6 +442,57 @@ def test_fallback_sentence_keeps_the_relation_and_can_end_with_the_task():
     assert colliding.lower().endswith("passive choice task.")
 
 
+def test_relation_word_constraints_are_cues_not_canned_clauses():
+    greater = build_block_relation(BlockLabels(outer="Error > correct"), "")
+    versus = build_block_relation(
+        BlockLabels(outer="ACTIVE versus PASSIVE"), ""
+    )
+    main_effect = build_block_relation(
+        BlockLabels(outer="Main effect of group"), ""
+    )
+    connectivity = build_block_relation(
+        BlockLabels(outer="stop error versus stop success"),
+        "Psychophysiological interaction with the thalamus.",
+    )
+    greater_include, greater_forbid = relation_word_constraints(greater)
+    versus_include, versus_forbid = relation_word_constraints(versus)
+    main_include, _main_forbid = relation_word_constraints(main_effect)
+    connectivity_include, connectivity_forbid = relation_word_constraints(
+        connectivity
+    )
+    assert greater_include == []
+    assert versus_include == [["versus", "vs", "compared"]]
+    assert "greater" in versus_forbid
+    assert "less" in versus_forbid
+    assert main_include == [["main effect"]]
+    assert ["connectivity", "PPI", "psychophysiological"] in connectivity_include
+    assert ["versus", "vs", "compared"] in connectivity_include
+    assert "greater" in connectivity_forbid
+
+
+def test_required_relation_clause_keeps_versus_out_of_direction_words():
+    greater = build_block_relation(
+        BlockLabels(outer="Error > correct"), ""
+    )
+    versus = build_block_relation(
+        BlockLabels(outer="ACTIVE versus PASSIVE"), ""
+    )
+    main_effect = build_block_relation(
+        BlockLabels(outer="Main effect of group"), ""
+    )
+    greater_clause = required_relation_clause(greater)
+    versus_clause = required_relation_clause(versus)
+    main_clause = required_relation_clause(main_effect)
+    assert "greater" in greater_clause or "higher" in greater_clause
+    assert "greater" not in versus_clause
+    assert "higher" not in versus_clause
+    assert "less" not in versus_clause
+    assert "lower" not in versus_clause
+    assert "versus" in versus_clause or "compared between" in versus_clause
+    assert "main effect" in main_clause
+    assert required_relation_clause(versus) == versus_clause
+
+
 def test_fallback_uses_the_task_named_in_the_model_sentence():
     class _Client:
         def generate_json(self, *, user_prompt, **kwargs):
@@ -691,8 +744,8 @@ def test_spaced_hyphen_is_minus_and_glued_compounds_are_not():
 
 def test_table_prompt_states_the_relation_record():
     lowered = _TABLE_INSTRUCTIONS.lower()
-    assert "relation record" in lowered
-    assert "greater than" in lowered
+    assert "must_include" in lowered
+    assert "versus" in lowered
     assert "compared between" in lowered
     assert "while performing" in lowered
     assert "associated with" in lowered

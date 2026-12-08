@@ -102,6 +102,53 @@ def assigned_task_frame(table_id: str, block_index: int) -> str:
     return leading
 
 
+def required_relation_clause(relation: BlockRelation) -> str:
+    """Pick one literal fallback clause for a relation.
+
+    Args:
+        relation (BlockRelation): Question built from the block label.
+
+    Returns:
+        str: One clause from ``_relation_clauses``. Used when the model
+        sentence fails fidelity. Call 2 does not paste this clause.
+    """
+    clauses = _relation_clauses(relation)
+    digest = _relation_digest(relation)
+    return clauses[(digest // 4) % len(clauses)]
+
+
+def relation_word_constraints(
+    relation: BlockRelation,
+) -> tuple[list[list[str]], list[str]]:
+    """Cue words a fluent sentence must and must not use.
+
+    Args:
+        relation (BlockRelation): Question built from the block label.
+
+    Returns:
+        tuple[list[list[str]], list[str]]: ``(must_include, must_not_include)``.
+        Each inner list is a set of alternatives. The sentence needs one
+        phrase from every inner list. Greater-than and less-than records
+        do not add a required phrase.
+    """
+    must_include: list[list[str]] = []
+    must_not_include: list[str] = []
+    if (
+        relation.relation_kind == RelationKind.DIRECTIONAL_CONTRAST
+        and relation.operator == "vs"
+    ):
+        must_include.append(["versus", "vs", "compared"])
+        must_not_include.extend(["greater", "higher", "more", "less", "lower"])
+    elif relation.relation_kind == RelationKind.MAIN_EFFECT:
+        must_include.append(["main effect"])
+    elif relation.relation_kind == RelationKind.ASSOCIATION:
+        must_include.append(["associated with", "correlat", "covar"])
+        must_not_include.append("contrast between")
+    if relation.map_kind == MapKind.CONNECTIVITY:
+        must_include.append(["connectivity", "PPI", "psychophysiological"])
+    return must_include, must_not_include
+
+
 def build_block_relation(
     block_labels: BlockLabels | dict | None,
     caption: str | None,
@@ -279,9 +326,8 @@ def literal_relation_sentence(task: str, relation: BlockRelation) -> str:
         always picks the same wording.
     """
     task_text = normalize_text(task) or "The experiment"
-    clauses = _relation_clauses(relation)
     digest = _relation_digest(relation)
-    clause = clauses[(digest // 4) % len(clauses)]
+    clause = required_relation_clause(relation)
     task_last = ((digest // 16) % 2) == 1
     if _task_contains_side(task_text, relation):
         task_last = True
