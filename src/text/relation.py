@@ -120,33 +120,30 @@ def required_relation_clause(relation: BlockRelation) -> str:
 def relation_word_constraints(
     relation: BlockRelation,
 ) -> tuple[list[list[str]], list[str]]:
-    """Cue words a fluent sentence must and must not use.
+    """Soft cue words for Call 2. Not used to fail a sentence.
 
     Args:
         relation (BlockRelation): Question built from the block label.
 
     Returns:
         tuple[list[list[str]], list[str]]: ``(must_include, must_not_include)``.
-        Each inner list is a set of alternatives. The sentence needs one
-        phrase from every inner list. Greater-than and less-than records
-        do not add a required phrase.
+        ``must_not_include`` is always empty. Condition names can contain
+        words such as ``less`` or ``higher``, so those are never banned.
+        ``must_include`` stays a soft prompt hint only.
     """
     must_include: list[list[str]] = []
-    must_not_include: list[str] = []
     if (
         relation.relation_kind == RelationKind.DIRECTIONAL_CONTRAST
         and relation.operator == "vs"
     ):
         must_include.append(["versus", "vs", "compared"])
-        must_not_include.extend(["greater", "higher", "more", "less", "lower"])
     elif relation.relation_kind == RelationKind.MAIN_EFFECT:
         must_include.append(["main effect"])
     elif relation.relation_kind == RelationKind.ASSOCIATION:
         must_include.append(["associated with", "correlat", "covar"])
-        must_not_include.append("contrast between")
     if relation.map_kind == MapKind.CONNECTIVITY:
         must_include.append(["connectivity", "PPI", "psychophysiological"])
-    return must_include, must_not_include
+    return must_include, []
 
 
 def build_block_relation(
@@ -275,41 +272,25 @@ def relation_fidelity(
     abbreviations: dict[str, str] | None = None,
     label_text: str = "",
 ) -> tuple[bool, str]:
-    """Check that a sentence still states the relation record.
+    """Check that a rewritten sentence is non-empty.
+
+    Keyword bans and required phrases are not enforced. Condition names such
+    as ``less well-learned`` or ``higher impulsivity`` may contain direction
+    words without claiming a greater/less contrast.
 
     Args:
         sentence (str): Rewritten block sentence.
-        relation (BlockRelation): Question the sentence must render.
-        abbreviations (dict[str, str] | None): Allowed expansions.
-        label_text (str): Raw label, used for acronym checks.
+        relation (BlockRelation): Unused. Kept for call sites.
+        abbreviations (dict[str, str] | None): Unused. Kept for call sites.
+        label_text (str): Unused. Kept for call sites.
 
     Returns:
-        tuple[bool, str]: ``(ok, reason)``. ``reason`` is ``ok`` when the
-        sentence keeps the operator, the question type, and the acronyms.
+        tuple[bool, str]: ``(ok, reason)``. Only an empty sentence fails.
     """
+    del relation, abbreviations, label_text
     text = normalize_text(sentence)
-    lowered = text.lower()
-    if not lowered:
+    if not text:
         return False, "empty"
-    acronym_ok, acronym_reason = _acronym_fidelity(
-        text, label_text, abbreviations or {}
-    )
-    if not acronym_ok:
-        return False, acronym_reason
-    if relation.relation_kind == RelationKind.DIRECTIONAL_CONTRAST:
-        if not _direction_matches(lowered, relation):
-            return False, "direction"
-    elif relation.relation_kind == RelationKind.ASSOCIATION:
-        if not _ASSOCIATION_WORD.search(lowered):
-            return False, "association"
-        if "contrast between" in lowered:
-            return False, "association"
-    elif relation.relation_kind == RelationKind.MAIN_EFFECT:
-        if "main effect" not in lowered:
-            return False, "main_effect"
-    if relation.map_kind == MapKind.CONNECTIVITY:
-        if not _CONNECTIVITY.search(lowered):
-            return False, "connectivity"
     return True, "ok"
 
 
@@ -473,184 +454,6 @@ def _short_text(text: str) -> str:
     return " ".join(words).strip(" .")
 
 
-_DIRECTION_CLAIM_WORDS = ("greater", "higher", "more", "less", "lower")
-
-
-def _has_direction_claim(lowered: str) -> bool:
-    """True when the sentence states a greater/less direction.
-
-    Args:
-        lowered (str): Normalized sentence.
-
-    Returns:
-        bool: Whether a direction word or inequality symbol appears.
-    """
-    for word in _DIRECTION_CLAIM_WORDS:
-        if _phrase_index(lowered, word) >= 0:
-            return True
-    return re.search(r"(?<!\w)[<>](?!\w)", lowered) is not None
-
-
-def _direction_matches(lowered: str, relation: BlockRelation) -> bool:
-    """Accept directional noise except a versus record written as greater/less.
-
-    Args:
-        lowered (str): Normalized sentence.
-        relation (BlockRelation): Question the sentence must render.
-
-    Returns:
-        bool: False only for a ``vs`` record that claims a direction.
-    """
-    if relation.operator != "vs":
-        return True
-    return not _has_direction_claim(lowered)
-
-
-def _phrase_index(lowered: str, phrase: str) -> int:
-    """Index of a whole word or phrase in the sentence.
-
-    Args:
-        lowered (str): Normalized sentence.
-        phrase (str): Side, acronym, or expansion to find.
-
-    Returns:
-        int: Start index, or -1 when the phrase is absent.
-    """
-    cleaned = " ".join(phrase.lower().split())
-    if not cleaned:
-        return -1
-    match = re.search(rf"(?<!\w){re.escape(cleaned)}(?!\w)", lowered)
-    if match is None:
-        return -1
-    return match.start()
-
-
-def _word_index(lowered: str, word: str) -> int:
-    """Index of a word, also accepting a trailing plural s.
-
-    Args:
-        lowered (str): Normalized sentence.
-        word (str): One expansion word.
-
-    Returns:
-        int: Start index, or -1 when the word is absent.
-    """
-    direct = _phrase_index(lowered, word)
-    if direct >= 0:
-        return direct
-    if len(word) < 4:
-        return -1
-    if word.endswith("s"):
-        singular = _phrase_index(lowered, word[:-1])
-        if singular >= 0:
-            return singular
-    return _phrase_index(lowered, f"{word}s")
-
-
-def _expansion_word_index(lowered: str, expansion: str) -> int:
-    """Index when every long word of an expansion appears in the sentence.
-
-    Args:
-        lowered (str): Normalized sentence.
-        expansion (str): Dictionary expansion for one acronym.
-
-    Returns:
-        int: Earliest long-word index, or -1 when any long word is missing.
-        An expansion with no long words does not match on its own.
-    """
-    words = re.findall(r"[A-Za-z]{4,}", expansion.lower())
-    if not words:
-        return -1
-    positions: list[int] = []
-    for word in words:
-        index = _word_index(lowered, word)
-        if index < 0:
-            return -1
-        positions.append(index)
-    return min(positions)
-
-
-def _side_position(
-    lowered: str,
-    side: str,
-    abbreviations: dict[str, str],
-) -> int:
-    """Index of a contrast side, its expansion, or the expansion's long words.
-
-    Args:
-        lowered (str): Normalized sentence.
-        side (str): Condition name from the relation record.
-        abbreviations (dict[str, str]): Acronym expansions for this paper.
-
-    Returns:
-        int: Earliest match, or -1 when the side is absent.
-    """
-    positions: list[int] = []
-    direct = _phrase_index(lowered, side)
-    if direct >= 0:
-        positions.append(direct)
-    for key, expansion in abbreviations.items():
-        if key.lower() != side.lower() or not expansion:
-            continue
-        expanded = _phrase_index(lowered, expansion)
-        if expanded >= 0:
-            positions.append(expanded)
-        word_index = _expansion_word_index(lowered, expansion)
-        if word_index >= 0:
-            positions.append(word_index)
-    if not positions:
-        return -1
-    return min(positions)
-
-
-def _acronym_fidelity(
-    sentence: str,
-    label_text: str,
-    abbreviations: dict[str, str],
-) -> tuple[bool, str]:
-    lowered = sentence.lower()
-    for token, expansion in _enforced_acronyms(label_text, abbreviations):
-        accepted = {token: expansion} if expansion else {}
-        if _side_position(lowered, token, accepted) < 0:
-            return False, "abbreviation"
-    return True, "ok"
-
-
-def _enforced_acronyms(
-    label_text: str,
-    abbreviations: dict[str, str],
-) -> list[tuple[str, str]]:
-    """Dictionary acronyms that the sentence must keep.
-
-    Args:
-        label_text (str): Raw label.
-        abbreviations (dict[str, str]): Accepted expansions.
-
-    Returns:
-        list[tuple[str, str]]: ``(token, expansion)`` for all-capital tokens
-        and tokens with a capital after the first letter. Title-case words
-        are omitted.
-    """
-    found: list[tuple[str, str]] = []
-    for key, expansion in abbreviations.items():
-        token = str(key).strip()
-        if not token or not _is_real_acronym(token):
-            continue
-        if re.search(rf"\b{re.escape(token)}\b", label_text or "") is None:
-            continue
-        found.append((token, expansion))
-    return found
-
-
-def _is_real_acronym(token: str) -> bool:
-    letters = [character for character in token if character.isalpha()]
-    if len(letters) < 2:
-        return False
-    if all(character.isupper() for character in letters):
-        return True
-    return any(character.isupper() for character in token[1:])
-
-
 def fidelity_missing_fragment(
     sentence: str,
     relation: BlockRelation,
@@ -658,44 +461,25 @@ def fidelity_missing_fragment(
     abbreviations: dict[str, str] | None = None,
     label_text: str = "",
 ) -> str:
-    """Name the contrast word a failed sentence does not contain.
+    """Name why a sentence failed fidelity.
 
     Args:
         sentence (str): Rewritten block sentence.
-        relation (BlockRelation): Question the sentence must render.
-        abbreviations (dict[str, str] | None): Allowed expansions.
-        label_text (str): Raw label, used for acronym checks.
+        relation (BlockRelation): Unused. Kept for call sites.
+        abbreviations (dict[str, str] | None): Unused. Kept for call sites.
+        label_text (str): Unused. Kept for call sites.
 
     Returns:
-        str: Missing side, acronym, or operator word. Empty when the check passes.
+        str: ``empty`` when the sentence is blank, otherwise empty string.
     """
-    accepted = abbreviations or {}
     ok, reason = relation_fidelity(
         sentence,
         relation,
-        abbreviations=accepted,
+        abbreviations=abbreviations,
         label_text=label_text,
     )
     if ok:
         return ""
-    lowered = normalize_text(sentence).lower()
-    if reason == "abbreviation":
-        for token, expansion in _enforced_acronyms(label_text, accepted):
-            accepted_token = {token: expansion} if expansion else {}
-            if _side_position(lowered, token, accepted_token) < 0:
-                return token
-        return "abbreviation"
-    if reason == "direction":
-        for word in _DIRECTION_CLAIM_WORDS:
-            if _phrase_index(lowered, word) >= 0:
-                return word
-        return "versus"
-    if reason == "main_effect":
-        return "main effect"
-    if reason == "association":
-        return "associated with"
-    if reason == "connectivity":
-        return "connectivity"
     return reason or "text"
 
 

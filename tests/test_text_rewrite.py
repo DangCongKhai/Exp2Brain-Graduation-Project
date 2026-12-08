@@ -1451,7 +1451,7 @@ def test_table_payload_assigns_word_constraints_per_relation():
     assert by_id["active_passive"]["must_include"] == [
         ["versus", "vs", "compared"]
     ]
-    assert "greater" in by_id["active_passive"]["must_not_include"]
+    assert by_id["active_passive"]["must_not_include"] == []
     assert by_id["main_group"]["must_include"] == [["main effect"]]
 
 

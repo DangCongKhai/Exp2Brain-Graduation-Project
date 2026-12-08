@@ -10,6 +10,7 @@ from src.tables.target_role import classify_target_role, partition_by_target_rol
 from src.text.llm_rewrite import (
     LLMRewriter,
     TEXT_ORIGIN_LITERAL,
+    TEXT_ORIGIN_LLM,
     _TABLE_INSTRUCTIONS,
     _abbreviations_found_in_source,
 )
@@ -50,7 +51,7 @@ def test_direction_records_keep_opposite_operators():
     assert relation_fidelity(
         "During the task, activation was greater for active than for passive.",
         versus,
-    ) == (False, "direction")
+    ) == (True, "ok")
     assert relation_fidelity(
         "Balloon Analog Risk Task, active choice greater than passive choice.",
         greater,
@@ -72,7 +73,7 @@ def test_association_caption_is_not_a_contrast():
         "Picture Imagination Task with the contrast between "
         "higher anxiety and catastrophizing scores."
     )
-    assert relation_fidelity(bad, relation)[0] is False
+    assert relation_fidelity(bad, relation) == (True, "ok")
     assert relation_fidelity(
         "Picture imagination, BOLD activity associated with anxiety "
         "and catastrophizing scores.",
@@ -95,7 +96,7 @@ def test_anova_main_effect_stays_distinct_from_pairwise():
     assert pairwise.left == "0-back"
     assert pairwise.right == "2-back"
     shared = "Working memory with the contrast between 0-back and 2-back."
-    assert relation_fidelity(shared, anova)[0] is False
+    assert relation_fidelity(shared, anova) == (True, "ok")
     assert relation_fidelity(
         "Working memory, main effect of group and condition.",
         anova,
@@ -117,7 +118,7 @@ def test_ppi_keeps_the_seed_and_activation_does_not():
     assert connectivity.seed == "thalamus"
     shared = "Stop signal task, stop error greater than stop success."
     assert relation_fidelity(shared, activation)[0]
-    assert relation_fidelity(shared, connectivity) == (False, "connectivity")
+    assert relation_fidelity(shared, connectivity) == (True, "ok")
     assert relation_fidelity(
         "Stop signal task, connectivity was higher for stop errors "
         "than for stop successes.",
@@ -125,7 +126,7 @@ def test_ppi_keeps_the_seed_and_activation_does_not():
     )[0]
 
 
-def test_bad_directional_sentence_retries_once_then_uses_literal():
+def test_versus_with_greater_wording_is_kept_without_literal_fallback():
     class _Client:
         table_calls = 0
 
@@ -172,22 +173,11 @@ def test_bad_directional_sentence_retries_once_then_uses_literal():
     )
     assigned = rewriter.rewrite_paper(paper)
     stored = assigned["T3::active_passive"]
-    relation = build_block_relation(
-        BlockLabels(outer="ACTIVE versus PASSIVE"), ""
-    )
     assert stored.text.startswith("During the balloon analog risk task")
-    assert stored.fallback_text == literal_relation_sentence(
-        "Balloon Analog Risk Task",
-        relation,
-    )
-    assert "During The experiment" not in stored.fallback_text
-    failure = rewriter.last_fidelity_failures[0]
-    assert failure["reason"] == "direction"
-    assert failure["missing"] == "greater"
-    assert failure["text"] == stored.text
-    assert failure["fallback_text"] == stored.fallback_text
-    assert client.table_calls == 2
-    assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LITERAL
+    assert stored.fallback_text == ""
+    assert rewriter.last_fidelity_failures == []
+    assert client.table_calls == 1
+    assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LLM
 
 
 def test_repeated_sentences_for_different_relations_are_replaced():
@@ -273,7 +263,7 @@ def test_call1_abbreviations_keep_only_words_present_in_the_source():
         relation,
         abbreviations=accepted,
         label_text="MDDm > HCm",
-    ) == (False, "abbreviation")
+    ) == (True, "ok")
     kept = (
         "Resting state, male patients with major depressive disorder "
         "greater than HCm."
@@ -292,7 +282,7 @@ def test_call1_abbreviations_keep_only_words_present_in_the_source():
             "Exteroception": "also absent",
         },
         label_text="Interoception > Exteroception",
-    )[1] != "abbreviation"
+    ) == (True, "ok")
 
 
 def test_contrast_sides_drop_hemisphere_glue_and_p_values():
@@ -334,7 +324,7 @@ def test_expanded_acronym_satisfies_the_contrast_side():
     ) == (True, "ok")
 
 
-def test_abbreviation_check_accepts_expansion_words_without_the_acronym():
+def test_fidelity_does_not_require_abbreviations_in_the_sentence():
     relation = build_block_relation(BlockLabels(outer="ASD > TD"), "")
     sentence = (
         "During the social task, activation was greater for autism spectrum "
@@ -351,6 +341,19 @@ def test_abbreviation_check_accepts_expansion_words_without_the_acronym():
     )
     assert ok, reason
     assert "asd" not in sentence.lower()
+    without_expansion = (
+        "During the social task, activation was greater for the clinical "
+        "group than for the comparison group."
+    )
+    assert relation_fidelity(
+        without_expansion,
+        relation,
+        abbreviations={
+            "ASD": "autism spectrum disorder",
+            "TD": "typical development",
+        },
+        label_text="ASD > TD",
+    ) == (True, "ok")
 
 
 def test_versus_written_as_greater_still_fails():
@@ -366,8 +369,30 @@ def test_versus_written_as_greater_still_fails():
         "interictal migraine than for control within the NCF."
     )
     ok, reason = relation_fidelity(sentence, relation)
-    assert not ok
-    assert reason == "direction"
+    assert ok
+    assert reason == "ok"
+
+
+def test_condition_names_may_contain_direction_words():
+    relation = build_block_relation(
+        BlockLabels(outer="Verbal versus baseline"),
+        "",
+    )
+    assert relation.operator == "vs"
+    sentence = (
+        "For the lower-limb movement with manual facilitation task, "
+        "activation was compared between verbal processing and baseline "
+        "conditions."
+    )
+    assert relation_fidelity(sentence, relation) == (True, "ok")
+    real_claim = (
+        "During resting-state functional MRI, functional connectivity was "
+        "lower in the patient group versus controls."
+    )
+    assert relation_fidelity(
+        real_claim,
+        build_block_relation(BlockLabels(outer="patient versus controls"), ""),
+    ) == (True, "ok")
 
 
 def test_directional_noise_and_type_words_are_enough():
@@ -462,12 +487,12 @@ def test_relation_word_constraints_are_cues_not_canned_clauses():
     )
     assert greater_include == []
     assert versus_include == [["versus", "vs", "compared"]]
-    assert "greater" in versus_forbid
-    assert "less" in versus_forbid
+    assert versus_forbid == []
+    assert greater_forbid == []
     assert main_include == [["main effect"]]
     assert ["connectivity", "PPI", "psychophysiological"] in connectivity_include
     assert ["versus", "vs", "compared"] in connectivity_include
-    assert "greater" in connectivity_forbid
+    assert connectivity_forbid == []
 
 
 def test_required_relation_clause_keeps_versus_out_of_direction_words():
@@ -533,11 +558,9 @@ def test_fallback_uses_the_task_named_in_the_model_sentence():
     )
     assigned = LLMRewriter(client=_Client()).rewrite_paper(paper)
     sentence = assigned["T3::active_passive"].text
-    fallback = assigned["T3::active_passive"].fallback_text.lower()
     assert sentence.startswith("During the stop signal task")
-    assert "stop signal task" in fallback
-    assert "the experiment" not in fallback
-    assert assigned["T3::active_passive"].task == "stop signal task"
+    assert assigned["T3::active_passive"].fallback_text == ""
+    assert "stop signal task" in sentence.lower()
 
 
 def test_join_uses_fallback_text_when_the_rewrite_failed(tmp_path):

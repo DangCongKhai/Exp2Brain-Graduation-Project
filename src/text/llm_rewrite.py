@@ -108,7 +108,7 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 - Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
 - Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
 - Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Do not invent an expansion. Ignore statistical footnotes in 'table_notes'.
-- Relation: Write a fluent sentence for this block's relation. Do not paste a template. must_include is a list of phrase groups: for each group, use at least one phrase from that group somewhere in the sentence. Do not use any must_not_include phrase. A greater-than or less-than block has no required phrase and may say greater, higher, less, or lower in your own wording. A versus block must say versus, vs, or compared, and must not say greater, higher, more, less, or lower. A main effect only needs the words main effect. Different blocks follow their own lists.
+- Relation: Write a fluent sentence for this block's relation. Do not paste a template. must_include is an optional soft hint of useful phrases; prefer them when they fit, but do not force awkward wording. Condition names may contain words such as less, higher, or more. A versus block should prefer versus, vs, or compared. A greater-than or less-than block may say greater, higher, less, or lower. Different blocks follow their own relation records.
 - Task placement: Use this block's task_frame from the payload. Fill {task} with the experiment task and {clause} with a fluent contrast. Do not replace an assigned In, For, or While performing frame with During.
 - Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
 - If paper_context.experiments has several items, pick the one that matches this table.
@@ -168,7 +168,7 @@ If block_labels are empty, the caption contrast is the map identity (e.g. JRD > 
 Pick the paper_context.experiments item whose name appears in the caption; do not default to the first experiment.
 Do not copy the caption or write "the table displays".
 Do not invent stimuli. Do not leave text empty.
-Satisfy each block's must_include groups and avoid its must_not_include phrases. Do not paste a canned clause.
+Prefer each block's must_include cues when they fit. Do not paste a canned clause.
 """
 
 REWRITE_MAX_RETRIES = 3
