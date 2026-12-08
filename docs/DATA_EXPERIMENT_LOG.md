@@ -44,7 +44,7 @@ Current local export: full local LLM rewrite, task-frame variety, soft include c
 
 The processed JSONL and parquet are local files. This milestone does not commit those dumps.
 
-**Milestone commit:** not pinned yet
+**Milestone commit:** `3114389` — `docs: record rewrite_v2 data milestone and full-train experiment names`
 
 **Experiments on this data**
 
