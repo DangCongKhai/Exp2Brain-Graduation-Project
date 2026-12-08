@@ -31,7 +31,8 @@
     "output_activation": "none",
     "output_batchnorm": true,
     "loss_name": "mse",
-    "train_subset_size": null
+    "train_subset_size": null,
+    "early_stopping_patience": 300
   },
   "full_none_peak_weighted_mse_rewrite_v2": {
     "output_activation": "none",

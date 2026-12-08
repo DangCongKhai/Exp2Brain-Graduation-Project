@@ -15,6 +15,15 @@ Text and fidelity rules from the export used by the first full-data runs. That e
 
 The pre-v2 export was not recorded against a git SHA. Do not treat a later text-construction commit as the data that those runs saw.
 
+**Samples used** (scored examples in `outputs/text2brain/full_none_mse/seed42/analysis/`; the same counts are on `full_relu_mse` and `full_title_only_mse`)
+
+- Train: 8766
+- Val: 1551
+- Test: 1146
+- Total: 11463
+
+These are blocks that had text and a matching activation map. `full_none_peak_weighted_mse` has no local analysis, so its count is not recorded here.
+
 **Experiments on this data**
 
 - `full_none_mse` — local run at `outputs/text2brain/full_none_mse/seed42`
