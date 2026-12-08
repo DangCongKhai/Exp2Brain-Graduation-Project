@@ -16,6 +16,7 @@ from src.tables.coords import (
     header_looks_like_comparison,
     normalize_text,
     select_xyz_groups_from_candidates,
+    split_xyz_triplet,
     xyz_group_label_from_header_cells,
     xyz_group_stem,
 )
@@ -343,37 +344,48 @@ def infer_n_cols(table_element: etree._Element, headers: list[str]) -> int:
 
 
 def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
-    """True for a full-width banner row (label_spans_col signal)."""
+    """True for a full-width banner row (label_spans_col signal).
+
+    A banner is either one cell whose colspan covers the row, or one
+    non-empty map-like cell whose empty siblings fill the rest of the row.
+    """
     tds = table_row.findall("./td")
     if not tds:
         return False
+    filled = [td for td in tds if cell_text(td)]
+    if len(filled) != 1:
+        return False
+    text = cell_text(filled[0])
+    # A parenthetical coordinate, "(30, -74, 28)", matches the alias
+    # pattern. It is a peak that did not fit the other columns.
+    if split_xyz_triplet(text) is not None:
+        return False
+    role = banner_text_role(text)
+    if role not in {"map", "alias", "subsection", "lettered"}:
+        return False
     if len(tds) == 1:
-        colspan = int(tds[0].get("colspan") or 1)
-        text = cell_text(tds[0])
-        if not text:
-            return False
-        
-        role = banner_text_role(text)
-        if role not in {"map", "alias", "subsection", "lettered"}:
-            return False
-        
-        # Full-width check (simplified colspan)
-        if colspan >= max(n_cols - 1, 1) or colspan >= 6:
-            return True
-    return False
+        colspan = int(filled[0].get("colspan") or 1)
+        return colspan >= max(n_cols - 1, 1) or colspan >= 6
+    width = sum(int(td.get("colspan") or 1) for td in tds)
+    return width >= max(n_cols - 1, 1)
 
 
 def is_note_banner_row(table_row: etree._Element, n_cols: int) -> bool:
     """Full-width row that only states absence of results (not a map label)."""
     tds = table_row.findall("./td")
-    if len(tds) != 1:
+    if not tds:
         return False
-    colspan = int(tds[0].get("colspan") or 1)
-    text = cell_text(tds[0])
+    filled = [td for td in tds if cell_text(td)]
+    if len(filled) != 1:
+        return False
+    text = cell_text(filled[0])
     if not text or not looks_like_note_section(text):
         return False
-    # Simplified colspan check
-    return colspan >= max(n_cols - 1, 1) or colspan >= 6
+    if len(tds) == 1:
+        colspan = int(filled[0].get("colspan") or 1)
+        return colspan >= max(n_cols - 1, 1) or colspan >= 6
+    width = sum(int(td.get("colspan") or 1) for td in tds)
+    return width >= max(n_cols - 1, 1)
 
 
 _NOTE_SECTION = re.compile(
@@ -608,6 +620,9 @@ def find_rowspan_label_column(
                 map_like_count.extend([0] * extra)
                 has_rowspan_map.extend([False] * extra)
             if colspan == 1 and text and looks_like_map_label(text):
+                if is_section_row(table_row, width):
+                    column_index += colspan
+                    continue
                 map_like_count[column_index] += 1
                 if rowspan >= 2:
                     scores[column_index] += 2.0 * rowspan
@@ -710,6 +725,7 @@ def analyze_table_layout(
     sections = has_section_rows(table_element, n_cols)
     nested_sections = has_nested_section_rows(table_element, n_cols) if sections else False
     label_col = find_rowspan_label_column(table_element, n_cols, headers=headers)
+    
     # Priority (agreed taxonomy):
     # 1. headers_label — only when body does not already define leaves
     # 2. two_level — nested banners, or banner + span column

@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 _VALID_MODES = {m.value for m in TableMode}
 
 _BAD_COMPARISON_HEADER = re.compile(
-    r"(?i)\b(region|hemisphere|area|ba|brodmann|voxel|voxels|"
+    r"(?i)\b(regions?|hemisphere|area|ba|brodmann|voxel|voxels|"
     r"coordinate|[xyz]|p-?value|t-?value|z-?value|cluster|size|"
     r"l/?r|laterality|side)\b"
 )

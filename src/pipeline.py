@@ -88,7 +88,7 @@ def _resolve_provider(args: argparse.Namespace, keyword: str) -> str:
     if explicit:
         return explicit
     if keyword == "llm_provider":
-        rewriter = getattr(args, "rewriter", "heuristic")
+        rewriter = getattr(args, "rewriter", "locally")
         if rewriter in {"gemini", "locally"}:
             return rewriter
         if rewriter in {"openai", "local"}:
@@ -726,6 +726,10 @@ def step_text(args: argparse.Namespace) -> None:
         / "neuroquery_data/data/data-neuroquery_version-1_termcategories.csv"
     )
     lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
+    if args.rewriter == "heuristic":
+        logger.warning(
+            "Heuristic rewriter will not write data/processed/rewrite_cache."
+        )
     rewriter = get_rewriter(args.rewriter)
     rewrite_usage_meter = UsageMeter()
 
@@ -1299,10 +1303,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--rewriter",
         choices=["heuristic", "gemini", "locally", "openai"],
-        default="heuristic",
+        default="locally",
         help=(
-            "Text rewrite backend. gemini = Gemini API; locally = LM Studio / "
-            "OpenAI-compatible endpoint; openai is an alias for locally."
+            "Text rewrite backend. locally = LM Studio / OpenAI-compatible "
+            "endpoint (default); openai is an alias for locally; gemini = "
+            "Gemini API. heuristic never writes rewrite_cache."
         ),
     )
     p.add_argument(

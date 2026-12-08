@@ -14,7 +14,7 @@ from src.schemas import (
     construct_abbreviations,
     join_rewrite_text,
 )
-from src.pipeline import _salvage_region_leakage, build_parser
+from src.pipeline import build_parser
 from src.text.llm_rewrite import (
     HeuristicRewriter,
     LLMRewriter,
@@ -1127,6 +1127,8 @@ def test_quality_ok_rejects_region_leakage():
 
 
 def test_salvage_clears_leaking_slots_without_inventing_task():
+    from src.pipeline import _salvage_region_leakage
+
     structured = TextStructured(
         task="faces in the amygdala",
         subjects="healthy adults",
@@ -1208,7 +1210,7 @@ def test_cached_rewrite_paper_saves_and_resumes(tmp_path):
     assert second_hit is True
     assert client.n_calls == calls_after_first
     assert second["T2::default"].task == first["T2::default"].task
-    assert "color" in second["T2::default"].experimental_effect
+    assert second["T2::default"].text == first["T2::default"].text
 
 
 def test_cached_rewrite_paper_force_skips_cache(tmp_path):
@@ -1284,6 +1286,101 @@ def test_force_rewrite_flag_on_parser():
     assert args.force_rewrite is True
     default = build_parser().parse_args(["--step", "text"])
     assert default.force_rewrite is False
+    assert default.rewriter == "locally"
+
+
+def test_heuristic_cached_rewrite_does_not_write_cache(tmp_path):
+    rewriter = HeuristicRewriter()
+    rewritten, cache_hit = cached_rewrite_paper(
+        rewriter,
+        _certainty_paper(),
+        cache_dir=tmp_path,
+        fingerprint=rewrite_cache_fingerprint(rewriter_kind="heuristic", model=""),
+        force=True,
+    )
+    assert cache_hit is False
+    assert rewritten
+    assert list(tmp_path.glob("*.json")) == []
+
+
+def test_heuristic_does_not_overwrite_existing_llm_cache(tmp_path):
+    client = _CountingPaperClient()
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        LLMRewriter(client=client),
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    cache_path = tmp_path / "1.json"
+    before = cache_path.read_bytes()
+    cached_rewrite_paper(
+        HeuristicRewriter(),
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=rewrite_cache_fingerprint(rewriter_kind="heuristic", model=""),
+        force=True,
+    )
+    assert cache_path.read_bytes() == before
+
+
+def test_table_payload_rotates_task_frames_within_a_table():
+    captured: dict = {}
+
+    class _FrameClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                captured["table"] = payload
+                return {
+                    "blocks": [
+                        {
+                            "block_id": block["block_id"],
+                            "text": (
+                                "For the n-back task, activation was greater "
+                                "for load than for rest."
+                            ),
+                        }
+                        for block in payload["blocks"]
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "n-back", "stimuli": "letters"},
+                ]
+            }
+
+    LLMRewriter(client=_FrameClient()).rewrite_paper(
+        PaperTextBundle(
+            pmid=3,
+            pmcid=3,
+            title="Working memory",
+            methods_excerpt="Participants performed an n-back task.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=3,
+                    pmcid=3,
+                    table_id="T1",
+                    block_id=block_id,
+                    block_labels=BlockLabels(outer=label),
+                    caption="n-back contrasts",
+                )
+                for block_id, label in (
+                    ("two_back", "2-back > 1-back"),
+                    ("three_back", "3-back > 2-back"),
+                    ("four_back", "4-back > rest"),
+                )
+            ],
+        )
+    )
+    frames = [block["task_frame"] for block in captured["table"]["blocks"]]
+    assert len(frames) == 3
+    assert len(set(frames)) == 3
+    assert "task_frame" in _TABLE_INSTRUCTIONS
+    good_examples = _TABLE_INSTRUCTIONS.split("GOOD:", 1)[1]
+    first_example = good_examples.strip().splitlines()[0]
+    assert not first_example.startswith('- "During')
 
 
 def test_paper_instructions_extract_abbreviations_from_given_context():

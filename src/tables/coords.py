@@ -192,6 +192,17 @@ def _axis_letter_from_header(text: str) -> str | None:
     normalized = normalize_text(text)
     if not normalized:
         return None
+    # "Z-MAX X (mm)" names the x column. A bare "Z-MAX" stays a statistic.
+    # "Peak Z" is handled with its Peak X / Peak Y neighbors, because a
+    # lone "Peak z" header is a statistic.
+    axis_leaf = re.match(
+        r"(?i)^(?:z-?max|zmax)\s+([xyz])(?:\s*\([^)]*\))?$",
+        normalized,
+    )
+    if axis_leaf is not None:
+        return axis_leaf.group(1).lower()
+    if re.match(r"(?i)^(?:z-?max|zmax)$", normalized):
+        return None
     if _STAT_AXIS_NOISE.search(normalized):
         return None
     if _COORD_HEAD_XYZ.search(normalized):
@@ -208,8 +219,18 @@ def _axis_triplets_from_cells(
 ) -> list[tuple[int, int, int]]:
     """Build x/y/z triplets from axis-labelled cells in one row or span."""
     axis_cells: list[tuple[int, str]] = []
+    peak_axes: dict[str, int] = {}
     for cell in cells:
-        axis = _axis_letter_from_header(_cell_text(cell))
+        text = _cell_text(cell)
+        peak_axis = re.match(
+            r"(?i)^peak\s+([xyz])(?:\s*\([^)]*\))?$",
+            text,
+        )
+        if peak_axis is not None:
+            peak_axes[peak_axis.group(1).lower()] = int(
+                _cell_value(cell, "col_index") or 0
+            )
+        axis = _axis_letter_from_header(text)
         if axis is None:
             continue
         axis_cells.append((int(_cell_value(cell, "col_index") or 0), axis))
@@ -233,6 +254,8 @@ def _axis_triplets_from_cells(
         if y_col is not None and z_col is not None:
             triplets.append((col_index, y_col, z_col))
         index += 1
+    if {"x", "y", "z"} <= set(peak_axes) and peak_axes["x"] < peak_axes["y"] < peak_axes["z"]:
+        triplets.append((peak_axes["x"], peak_axes["y"], peak_axes["z"]))
     return triplets
 
 
@@ -560,6 +583,71 @@ def xyz_group_covered_by_coord_header(
     return False
 
 
+def _repair_duplicated_axis_column(
+    tbody_grid: Sequence[Sequence[str]],
+    group: tuple[int, int, int],
+) -> tuple[int, int, int]:
+    """Move y off a column that only repeats x.
+
+    A body cell for x can span the column where the header says y starts.
+    That repeated number is not the y coordinate.
+
+    Args:
+        tbody_grid (Sequence[Sequence[str]]): Expanded body rows.
+        group (tuple[int, int, int]): Candidate x, y, z columns.
+
+    Returns:
+        tuple[int, int, int]: The same group, or y shifted one column right.
+    """
+    x_index, y_index, z_index = group
+    if not (x_index < y_index < z_index) or y_index + 1 >= z_index:
+        return group
+    compared = 0
+    same = 0
+    for row in tbody_grid:
+        if z_index >= len(row):
+            continue
+        x_value = to_float(row[x_index])
+        y_value = to_float(row[y_index])
+        if x_value is None or y_value is None:
+            continue
+        compared += 1
+        if x_value == y_value:
+            same += 1
+    if compared < 2 or same / compared < 0.8:
+        return group
+    shifted = (x_index, y_index + 1, z_index)
+    if xyz_group_hit_count(tbody_grid, shifted) < 1:
+        return group
+    return shifted
+
+
+def _group_sits_on_stat_column(
+    header_cells: Sequence[HeaderCellDict | Any],
+    group: tuple[int, int, int],
+) -> bool:
+    """True when an axis column is really a voxel or statistic cell.
+
+    Args:
+        header_cells (Sequence[HeaderCellDict | Any]): Structured thead cells.
+        group (tuple[int, int, int]): Candidate x, y, z columns.
+
+    Returns:
+        bool: Whether one column of the group is a single stat header.
+    """
+    for column in {group[0], group[1], group[2]}:
+        for cell in header_cells:
+            start, end = _cell_range(cell)
+            if start != column or end != column:
+                continue
+            text = _cell_text(cell)
+            if _axis_letter_from_header(text):
+                continue
+            if _NON_COORD_LEAF.search(text):
+                return True
+    return False
+
+
 def select_xyz_groups_from_candidates(
     tbody_grid: Sequence[Sequence[str]],
     candidates: Sequence[tuple[int, int, int]],
@@ -594,8 +682,16 @@ def select_xyz_groups_from_candidates(
     eligible_rows = sum(1 for row in tbody_grid if any(normalize_text(cell) for cell in row))
     if eligible_rows == 0:
         return []
-    ranked: list[tuple[float, int, int, float, tuple[int, int, int]]] = []
+    repaired: list[tuple[int, int, int]] = []
+    seen_groups: set[tuple[int, int, int]] = set()
     for candidate in candidates:
+        group = _repair_duplicated_axis_column(tbody_grid, candidate)
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        repaired.append(group)
+    ranked: list[tuple[float, int, int, float, tuple[int, int, int]]] = []
+    for candidate in repaired:
         hit_count = xyz_group_hit_count(tbody_grid, candidate)
         hit_ratio = hit_count / eligible_rows
         if hit_count < min_hit_count or hit_ratio < min_hit_ratio:
@@ -607,13 +703,26 @@ def select_xyz_groups_from_candidates(
     if not ranked:
         return []
     if header_cells is not None:
-        coord_named = [
-            item
+        named_groups = [
+            item[4]
             for item in ranked
             if xyz_group_covered_by_coord_header(header_cells, item[4])
         ]
-        if coord_named:
-            ranked = coord_named
+        filtered = []
+        for item in ranked:
+            group = item[4]
+            if _group_sits_on_stat_column(header_cells, group):
+                continue
+            covered = xyz_group_covered_by_coord_header(header_cells, group)
+            overlaps_named = any(
+                _overlaps(group, named) for named in named_groups
+            )
+            if named_groups and overlaps_named and not covered:
+                continue
+            filtered.append(item)
+        ranked = filtered
+    if not ranked:
+        return []
     ranked.sort(key=lambda item: (-item[0], -item[1], -item[2], -item[3], item[4][0]))
 
     selected: list[tuple[int, int, int]] = []
@@ -645,8 +754,11 @@ def _group_looks_like_non_coord(
             r"(?i)coord|mni|talairach|\btal\b", header
         ):
             return True
-        # Bare "Max z" / "Peak z Value" as the z column of a fake triplet
+        # Bare "Max z" / "Peak z Value" as the z column of a fake triplet.
+        # "Peak Z" beside Peak X and Peak Y is a coordinate axis.
         if axis == "z" and re.search(r"(?i)\b(max|peak)\s*z\b", header):
+            if re.match(r"(?i)^peak\s+z(?:\s*\([^)]*\))?$", normalize_text(header)):
+                continue
             if not re.search(r"(?i)coord|mni|talairach", header):
                 return True
     return False

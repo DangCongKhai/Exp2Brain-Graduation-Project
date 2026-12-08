@@ -39,8 +39,16 @@ def test_direction_records_keep_opposite_operators():
         "Balloon Analog Risk Task with the contrast between "
         "active and passive choice conditions."
     )
-    assert relation_fidelity(bad, greater) == (False, "direction")
-    assert relation_fidelity(bad, lesser) == (False, "direction")
+    assert relation_fidelity(bad, greater)[0]
+    assert relation_fidelity(bad, lesser)[0]
+    versus = build_block_relation(
+        BlockLabels(outer="ACTIVE versus PASSIVE"),
+        "",
+    )
+    assert relation_fidelity(
+        "During the task, activation was greater for active than for passive.",
+        versus,
+    ) == (False, "direction")
     assert relation_fidelity(
         "Balloon Analog Risk Task, active choice greater than passive choice.",
         greater,
@@ -109,8 +117,8 @@ def test_ppi_keeps_the_seed_and_activation_does_not():
     assert relation_fidelity(shared, activation)[0]
     assert relation_fidelity(shared, connectivity) == (False, "connectivity")
     assert relation_fidelity(
-        "Stop signal task, stop error greater than stop success, "
-        "connectivity with the thalamus.",
+        "Stop signal task, connectivity was higher for stop errors "
+        "than for stop successes.",
         connectivity,
     )[0]
 
@@ -129,8 +137,8 @@ def test_bad_directional_sentence_retries_once_then_uses_literal():
                         {
                             "block_id": "active_passive",
                             "text": (
-                                "Balloon Analog Risk Task with the contrast "
-                                "between active and passive choice conditions."
+                                "During the balloon analog risk task, activation "
+                                "was greater for active choice than for passive choice."
                             ),
                         }
                     ]
@@ -155,17 +163,17 @@ def test_bad_directional_sentence_retries_once_then_uses_literal():
                 pmcid=1,
                 table_id="T3",
                 block_id="active_passive",
-                block_labels=BlockLabels(outer="ACTIVE > PASSIVE"),
+                block_labels=BlockLabels(outer="ACTIVE versus PASSIVE"),
                 caption="Active versus passive choice.",
             )
         ],
     )
     assigned = rewriter.rewrite_paper(paper)
     stored = assigned["T3::active_passive"]
-    relation = build_block_relation(BlockLabels(outer="ACTIVE > PASSIVE"), "")
-    assert stored.text.startswith(
-        "Balloon Analog Risk Task with the contrast"
+    relation = build_block_relation(
+        BlockLabels(outer="ACTIVE versus PASSIVE"), ""
     )
+    assert stored.text.startswith("During the balloon analog risk task")
     assert stored.fallback_text == literal_relation_sentence(
         "Balloon Analog Risk Task",
         relation,
@@ -306,6 +314,98 @@ def test_contrast_sides_drop_hemisphere_glue_and_p_values():
     assert "p <" not in sentence
 
 
+def test_expanded_acronym_satisfies_the_contrast_side():
+    relation = build_block_relation(BlockLabels(outer="HC > CD"), "")
+    sentence = (
+        "During structural brain imaging, grey matter volume was greater "
+        "in healthy controls than in the female conduct disorder group."
+    )
+    abbreviations = {
+        "HC": "healthy control",
+        "CD": "conduct disorder",
+    }
+    assert relation_fidelity(
+        sentence,
+        relation,
+        abbreviations=abbreviations,
+        label_text="HC > CD",
+    ) == (True, "ok")
+
+
+def test_abbreviation_check_accepts_expansion_words_without_the_acronym():
+    relation = build_block_relation(BlockLabels(outer="ASD > TD"), "")
+    sentence = (
+        "During the social task, activation was greater for autism spectrum "
+        "disorder than for typical development."
+    )
+    ok, reason = relation_fidelity(
+        sentence,
+        relation,
+        abbreviations={
+            "ASD": "autism spectrum disorder",
+            "TD": "typical development",
+        },
+        label_text="ASD > TD",
+    )
+    assert ok, reason
+    assert "asd" not in sentence.lower()
+
+
+def test_versus_written_as_greater_still_fails():
+    relation = build_block_relation(
+        BlockLabels(),
+        "Summary of group activation contrasts of interictal migraine vs. control within the NCF.",
+    )
+    assert relation.operator == "vs"
+    assert relation.left == "interictal migraine"
+    assert relation.right == "control"
+    sentence = (
+        "During thermal stimulation, activation was greater for "
+        "interictal migraine than for control within the NCF."
+    )
+    ok, reason = relation_fidelity(sentence, relation)
+    assert not ok
+    assert reason == "direction"
+
+
+def test_directional_noise_and_type_words_are_enough():
+    persistence = build_block_relation(
+        BlockLabels(outer="Low > High PS"),
+        "",
+    )
+    assert relation_fidelity(
+        "Activation differed between low persistence and high persistence.",
+        persistence,
+    )[0]
+    main_effect = build_block_relation(
+        BlockLabels(),
+        "Main effect of group (uncorr).",
+    )
+    assert main_effect.relation_kind == RelationKind.MAIN_EFFECT
+    assert relation_fidelity(
+        "There was a main effect of group.",
+        main_effect,
+    )[0]
+    association = build_block_relation(
+        BlockLabels(),
+        "Correlation with CIAS.",
+    )
+    assert relation_fidelity(
+        "BOLD was associated with the internet addiction score.",
+        association,
+        abbreviations={"CIAS": "internet addiction score"},
+        label_text="CIAS",
+    )[0]
+    connectivity = build_block_relation(
+        BlockLabels(outer="task > rest"),
+        "PPI with the threshold-free cluster.",
+    )
+    assert relation_fidelity(
+        "Connectivity was higher during the task than at rest.",
+        connectivity,
+    )[0]
+
+
 def test_fallback_sentence_keeps_the_relation_and_can_end_with_the_task():
     greater = build_block_relation(
         BlockLabels(outer="active choice > passive choice"), ""
@@ -350,8 +450,8 @@ def test_fallback_uses_the_task_named_in_the_model_sentence():
                         {
                             "block_id": "active_passive",
                             "text": (
-                                "During the stop signal task, the contrast "
-                                "between active and passive."
+                                "During the stop signal task, activation was "
+                                "greater for active than for passive."
                             ),
                         }
                     ]
@@ -374,7 +474,7 @@ def test_fallback_uses_the_task_named_in_the_model_sentence():
                 pmcid=1,
                 table_id="T3",
                 block_id="active_passive",
-                block_labels=BlockLabels(outer="ACTIVE > PASSIVE"),
+                block_labels=BlockLabels(outer="ACTIVE versus PASSIVE"),
             )
         ],
     )

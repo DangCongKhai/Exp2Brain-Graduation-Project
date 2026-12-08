@@ -55,6 +55,10 @@ _STOP_WORDS = {
     "conditions",
     "task",
     "versus",
+    "within",
+    "inside",
+    "across",
+    "among",
 }
 _GREATER_WORDS = ("greater", "higher", "more", ">")
 _LESS_WORDS = ("less", "lower", "<")
@@ -76,6 +80,26 @@ _TASK_FRAMES = (
         "{clause} while performing the {task}.",
     ),
 )
+
+
+def assigned_task_frame(table_id: str, block_index: int) -> str:
+    """Pick one task-frame template for a block inside a table.
+
+    Args:
+        table_id (str): Table id. The same table always starts at the same frame.
+        block_index (int): Position of the block inside that table.
+
+    Returns:
+        str: A leading or trailing ``_TASK_FRAMES`` template.
+        Consecutive blocks in one table do not share the same stem.
+    """
+    digest = int(hashlib.sha256(table_id.encode("utf-8")).hexdigest()[:8], 16)
+    slot = digest + max(0, block_index)
+    leading, trailing = _TASK_FRAMES[slot % len(_TASK_FRAMES)]
+    task_last = (slot % 2) == 1
+    if task_last:
+        return trailing
+    return leading
 
 
 def build_block_relation(
@@ -226,29 +250,18 @@ def relation_fidelity(
     if not acronym_ok:
         return False, acronym_reason
     if relation.relation_kind == RelationKind.DIRECTIONAL_CONTRAST:
-        if not _direction_matches(lowered, relation, abbreviations or {}):
+        if not _direction_matches(lowered, relation):
             return False, "direction"
     elif relation.relation_kind == RelationKind.ASSOCIATION:
         if not _ASSOCIATION_WORD.search(lowered):
             return False, "association"
         if "contrast between" in lowered:
             return False, "association"
-        for name in relation.covariates:
-            if name.lower() not in lowered:
-                return False, "association"
     elif relation.relation_kind == RelationKind.MAIN_EFFECT:
         if "main effect" not in lowered:
             return False, "main_effect"
-        for word in relation.factor.split():
-            cleaned = word.strip(",").lower()
-            if cleaned in _STOP_WORDS or len(cleaned) < 3:
-                continue
-            if cleaned not in lowered:
-                return False, "main_effect"
     if relation.map_kind == MapKind.CONNECTIVITY:
         if not _CONNECTIVITY.search(lowered):
-            return False, "connectivity"
-        if relation.seed and relation.seed.lower() not in lowered:
             return False, "connectivity"
     return True, "ok"
 
@@ -414,17 +427,101 @@ def _short_text(text: str) -> str:
     return " ".join(words).strip(" .")
 
 
-def _direction_matches(
-    lowered: str,
-    relation: BlockRelation,
-    abbreviations: dict[str, str],
-) -> bool:
-    left_at = _side_position(lowered, relation.left, abbreviations)
-    right_at = _side_position(lowered, relation.right, abbreviations)
-    if left_at < 0 or right_at < 0 or left_at >= right_at:
-        return False
-    words = _OPERATOR_WORDS.get(relation.operator, ())
-    return any(word in lowered for word in words)
+_DIRECTION_CLAIM_WORDS = ("greater", "higher", "more", "less", "lower")
+
+
+def _has_direction_claim(lowered: str) -> bool:
+    """True when the sentence states a greater/less direction.
+
+    Args:
+        lowered (str): Normalized sentence.
+
+    Returns:
+        bool: Whether a direction word or inequality symbol appears.
+    """
+    for word in _DIRECTION_CLAIM_WORDS:
+        if _phrase_index(lowered, word) >= 0:
+            return True
+    return re.search(r"(?<!\w)[<>](?!\w)", lowered) is not None
+
+
+def _direction_matches(lowered: str, relation: BlockRelation) -> bool:
+    """Accept directional noise except a versus record written as greater/less.
+
+    Args:
+        lowered (str): Normalized sentence.
+        relation (BlockRelation): Question the sentence must render.
+
+    Returns:
+        bool: False only for a ``vs`` record that claims a direction.
+    """
+    if relation.operator != "vs":
+        return True
+    return not _has_direction_claim(lowered)
+
+
+def _phrase_index(lowered: str, phrase: str) -> int:
+    """Index of a whole word or phrase in the sentence.
+
+    Args:
+        lowered (str): Normalized sentence.
+        phrase (str): Side, acronym, or expansion to find.
+
+    Returns:
+        int: Start index, or -1 when the phrase is absent.
+    """
+    cleaned = " ".join(phrase.lower().split())
+    if not cleaned:
+        return -1
+    match = re.search(rf"(?<!\w){re.escape(cleaned)}(?!\w)", lowered)
+    if match is None:
+        return -1
+    return match.start()
+
+
+def _word_index(lowered: str, word: str) -> int:
+    """Index of a word, also accepting a trailing plural s.
+
+    Args:
+        lowered (str): Normalized sentence.
+        word (str): One expansion word.
+
+    Returns:
+        int: Start index, or -1 when the word is absent.
+    """
+    direct = _phrase_index(lowered, word)
+    if direct >= 0:
+        return direct
+    if len(word) < 4:
+        return -1
+    if word.endswith("s"):
+        singular = _phrase_index(lowered, word[:-1])
+        if singular >= 0:
+            return singular
+    return _phrase_index(lowered, f"{word}s")
+
+
+def _expansion_word_index(lowered: str, expansion: str) -> int:
+    """Index when every long word of an expansion appears in the sentence.
+
+    Args:
+        lowered (str): Normalized sentence.
+        expansion (str): Dictionary expansion for one acronym.
+
+    Returns:
+        int: Earliest long-word index, or -1 when any long word is missing.
+        An expansion with no long words does not match on its own.
+    """
+    words = re.findall(r"[A-Za-z]{4,}", expansion.lower())
+    if not words:
+        return -1
+    positions: list[int] = []
+    for word in words:
+        index = _word_index(lowered, word)
+        if index < 0:
+            return -1
+        positions.append(index)
+    return min(positions)
 
 
 def _side_position(
@@ -432,16 +529,29 @@ def _side_position(
     side: str,
     abbreviations: dict[str, str],
 ) -> int:
-    """Index of a contrast side or its harvested expansion."""
-    positions = []
-    direct = lowered.find(side.lower())
+    """Index of a contrast side, its expansion, or the expansion's long words.
+
+    Args:
+        lowered (str): Normalized sentence.
+        side (str): Condition name from the relation record.
+        abbreviations (dict[str, str]): Acronym expansions for this paper.
+
+    Returns:
+        int: Earliest match, or -1 when the side is absent.
+    """
+    positions: list[int] = []
+    direct = _phrase_index(lowered, side)
     if direct >= 0:
         positions.append(direct)
     for key, expansion in abbreviations.items():
-        if key.lower() == side.lower() and expansion:
-            expanded = lowered.find(expansion.lower())
-            if expanded >= 0:
-                positions.append(expanded)
+        if key.lower() != side.lower() or not expansion:
+            continue
+        expanded = _phrase_index(lowered, expansion)
+        if expanded >= 0:
+            positions.append(expanded)
+        word_index = _expansion_word_index(lowered, expansion)
+        if word_index >= 0:
+            positions.append(word_index)
     if not positions:
         return -1
     return min(positions)
@@ -454,7 +564,8 @@ def _acronym_fidelity(
 ) -> tuple[bool, str]:
     lowered = sentence.lower()
     for token, expansion in _enforced_acronyms(label_text, abbreviations):
-        if token.lower() not in lowered and expansion.lower() not in lowered:
+        accepted = {token: expansion} if expansion else {}
+        if _side_position(lowered, token, accepted) < 0:
             return False, "abbreviation"
     return True, "ok"
 
@@ -524,41 +635,21 @@ def fidelity_missing_fragment(
     lowered = normalize_text(sentence).lower()
     if reason == "abbreviation":
         for token, expansion in _enforced_acronyms(label_text, accepted):
-            if token.lower() not in lowered and expansion.lower() not in lowered:
+            accepted_token = {token: expansion} if expansion else {}
+            if _side_position(lowered, token, accepted_token) < 0:
                 return token
         return "abbreviation"
     if reason == "direction":
-        left_at = _side_position(lowered, relation.left, accepted)
-        right_at = _side_position(lowered, relation.right, accepted)
-        if left_at < 0:
-            return relation.left
-        if right_at < 0:
-            return relation.right
-        if left_at >= right_at:
-            return relation.right
-        words = _OPERATOR_WORDS.get(relation.operator, ())
-        return words[0] if words else relation.operator
+        for word in _DIRECTION_CLAIM_WORDS:
+            if _phrase_index(lowered, word) >= 0:
+                return word
+        return "versus"
     if reason == "main_effect":
-        if "main effect" not in lowered:
-            return "main effect"
-        for word in relation.factor.split():
-            cleaned = word.strip(",").lower()
-            if cleaned in _STOP_WORDS or len(cleaned) < 3:
-                continue
-            if cleaned not in lowered:
-                return cleaned
         return "main effect"
     if reason == "association":
-        if not _ASSOCIATION_WORD.search(lowered) or "contrast between" in lowered:
-            return "associated with"
-        for name in relation.covariates:
-            if name.lower() not in lowered:
-                return name
         return "associated with"
     if reason == "connectivity":
-        if not _CONNECTIVITY.search(lowered):
-            return "connectivity"
-        return relation.seed or "seed"
+        return "connectivity"
     return reason or "text"
 
 

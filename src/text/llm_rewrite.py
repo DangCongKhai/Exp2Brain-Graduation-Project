@@ -25,6 +25,7 @@ from src.schemas import (
     join_rewrite_text,
 )
 from src.text.relation import (
+    assigned_task_frame,
     build_block_relation,
     fidelity_missing_fragment,
     literal_relation_sentence,
@@ -107,7 +108,7 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 - Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
 - Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Do not invent an expansion. Ignore statistical footnotes in 'table_notes'.
 - Relation: Render the block's relation record. A greater-than operator stays ordered (left greater than right, or greater for the left than for the right). A less-than operator uses less than or lower. A versus record uses "versus", "vs", or "compared between", and is never written as "greater than" or "less than". An association uses associated with or correlating with, not contrast between. A main effect says main effect of the factor. Connectivity names connectivity or PPI and the seed, not activation. Say activation only for an activation map. Different relations need different sentences.
-- Task placement: The task may open the sentence or close it. Use "During the task", "In the task", "For the task", or "While performing the task". Do not start every sentence with "During".
+- Task placement: Use this block's task_frame from the payload. Fill {task} with the experiment task and {clause} with the contrast. Do not replace an assigned In, For, or While performing frame with During.
 - Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
 - If paper_context.experiments has several items, pick the one that matches this table.
 - Do not invent stimuli.
@@ -119,10 +120,10 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 
 # Examples
 GOOD:
-- "During the balloon analog risk task, activation was greater for active choice than for passive choice."
+- "For the balloon analog risk task, activation was greater for active choice than for passive choice."
 - "BOLD activity was associated with anxiety and catastrophizing scores in the picture imagination task."
-- "Connectivity with the thalamus was higher for stop errors than for stop successes while participants performed the stop signal task."
-- "For the task X, activation was compared between condition A and condition B."
+- "Connectivity with the thalamus was higher for stop errors than for stop successes while performing the stop signal task."
+- "Activation was compared between condition A and condition B in the n-back task."
 - "Combination was greater than generation in a creative cognition ALE meta-analysis."
 
 BAD:
@@ -920,8 +921,9 @@ class LLMRewriter:
                     "block_id": block.block_id,
                     "block_labels": block.block_labels.model_dump(),
                     "relation": relations_by_block_id[block.block_id].model_dump(),
+                    "task_frame": assigned_task_frame(table_id, block_index),
                 }
-                for block in table_blocks
+                for block_index, block in enumerate(table_blocks)
             ],
             "paper_context": paper_context,
             "instructions": _TABLE_INSTRUCTIONS,
@@ -1245,7 +1247,8 @@ def cached_rewrite_paper(
         paper: Paper bundle to rewrite.
         cache_dir: Directory of per-PMID JSON files.
         fingerprint: Prompt/schema/model hash from ``rewrite_cache_fingerprint``.
-        force: If True, ignore any existing cache and overwrite it.
+        force: If True, ignore any existing cache. An LLM rewriter then
+            overwrites the file. A heuristic rewriter never writes the cache.
 
     Returns:
         tuple: (structured by ``table_id::block_id``, cache_hit).
@@ -1263,6 +1266,8 @@ def cached_rewrite_paper(
                 rewriter.last_fidelity_failures = load_fidelity_failures(cache_path)
             return cached, True
     rewritten = rewriter.rewrite_paper(paper)
+    if not isinstance(rewriter, LLMRewriter):
+        return rewritten, False
     save_rewrite_cache(
         cache_path,
         fingerprint=fingerprint,

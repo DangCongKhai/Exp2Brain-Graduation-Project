@@ -1028,3 +1028,57 @@ def test_pmcid_3536745_left_right_talairach_skips_zmax_mm3():
     assert (22.0, 27.0, 4.3) not in coords
     assert (22.0, 27.0, 4.28) not in coords
 
+
+def test_peak_and_zmax_axis_headers_name_one_coordinate():
+    assert _axis_letter_from_header("Peak Z") is None
+    assert _axis_letter_from_header("Peak Z Value") is None
+    assert _axis_letter_from_header("Z-MAX") is None
+    assert _axis_letter_from_header("Max Z") is None
+    assert _axis_letter_from_header("Z-MAX X (mm)") == "x"
+    assert _axis_letter_from_header("Z-MAX Y (mm)") == "y"
+    assert _axis_letter_from_header("Z-MAX Z (mm)") == "z"
+    header_cells = [
+        {"text": text, "col_index": index, "col_span": 1, "row_span": 1, "row_index": 0}
+        for index, text in enumerate(["Peak X", "Peak Y", "Peak Z"])
+    ]
+    assert extract_xyz_candidates_from_header_cells(header_cells, max_cols=3) == [
+        (0, 1, 2)
+    ]
+
+
+def test_select_keeps_axis_groups_beside_a_coordinate_header():
+    """GE and SE x/y/z stay when a third group sits under Mean coordinates."""
+    header_cells = []
+    for index, text in enumerate(["Node", "Network"]):
+        header_cells.append(
+            {"text": text, "col_index": index, "col_span": 1, "row_span": 2, "row_index": 0}
+        )
+    header_cells.extend(
+        [
+            {"text": "GE", "col_index": 2, "col_span": 3, "row_span": 1, "row_index": 0},
+            {"text": "SE", "col_index": 5, "col_span": 3, "row_span": 1, "row_index": 0},
+            {"text": "Mean coordinates", "col_index": 8, "col_span": 3, "row_span": 1, "row_index": 0},
+        ]
+    )
+    for start in (2, 5, 8):
+        for offset, axis in enumerate("xyz"):
+            header_cells.append(
+                {
+                    "text": axis.upper(),
+                    "col_index": start + offset,
+                    "col_span": 1,
+                    "row_span": 1,
+                    "row_index": 1,
+                }
+            )
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=[[
+            "L_M1", "Motor", "", "", "", "", "", "", "-33", "-28", "51",
+        ], [
+            "SMA", "Motor", "-3", "-25", "50", "-1", "-23", "51", "-2", "-24", "50",
+        ]],
+        candidates=[(2, 3, 4), (5, 6, 7), (8, 9, 10)],
+        header_cells=header_cells,
+    )
+    assert groups == [(2, 3, 4), (5, 6, 7), (8, 9, 10)]
+

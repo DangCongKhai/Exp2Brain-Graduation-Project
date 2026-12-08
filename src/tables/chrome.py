@@ -155,6 +155,11 @@ _ANATOMY_FOOTNOTE_SUFFIX = re.compile(
     r"sma|sii|fef"
     r")[a-z]\b"
 )
+# Hemisphere plus a short region name, e.g. "Right dACC" or "Left Cuneus".
+# These are anatomy rows, not contrast leaves.
+_HEMISPHERE_SHORT_REGION = re.compile(
+    r"(?i)^(left|right|lh|rh)\s+[A-Za-z][A-Za-z0-9+\-]{1,12}$"
+)
 
 
 def resolve_comparison_cell_label(
@@ -183,5 +188,7 @@ def resolve_comparison_cell_label(
     # Some papers append footnote letters to anatomy labels (e.g., "gyrusa").
     # Keep these as region chrome, not map-identity leaves.
     if _ANATOMY_FOOTNOTE_SUFFIX.search(normalized):
+        return None
+    if _HEMISPHERE_SHORT_REGION.match(normalized):
         return None
     return normalized

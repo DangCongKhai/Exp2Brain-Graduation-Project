@@ -962,7 +962,56 @@ def test_empty_cell_contrast_column_is_label_spans_row():
     assert (-33.0, 39.0, -9.0) in by_id["mci_vs_cn"].coordinates
 
 
-def test_parenthetical_contrast_banners_are_label_spans_row():
+def test_empty_sibling_banners_are_label_spans_col():
+    """A contrast in the first cell plus empty siblings is a section banner."""
+    from src.tables.classify import is_section_row
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Brain regions</th><th>BA</th><th>x</th><th>y</th><th>z</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Regulate CS+ versus Attend CS+ Trials</td>
+              <td></td><td></td><td></td>
+            </tr>
+            <tr>
+              <td>Right dACC</td><td></td><td>6</td><td>32</td><td>24</td>
+            </tr>
+            <tr>
+              <td>Right Cuneus</td><td></td><td>12</td><td>-80</td><td>8</td>
+            </tr>
+            <tr>
+              <td>Attend CS+ versus Regulate CS+ Trials</td>
+              <td></td><td></td><td></td>
+            </tr>
+            <tr>
+              <td>Right vlPFC</td><td>BA44/45</td><td>-40</td><td>20</td><td>4</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    banner = table.xpath(".//tbody/tr")[0]
+    assert is_section_row(banner, 4)
+    parsed = parse_table_element(table, table_id="pone-0043598-t001")
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    by_outer = {block.labels.outer: block for block in parsed.blocks}
+    assert set(by_outer) == {
+        "Regulate CS+ versus Attend CS+ Trials",
+        "Attend CS+ versus Regulate CS+ Trials",
+    }
+    assert (6.0, 32.0, 24.0) in by_outer[
+        "Regulate CS+ versus Attend CS+ Trials"
+    ].coordinates
+    assert "Right dACC" not in by_outer
+
+
+def test_parenthetical_contrast_banners_are_label_spans_col():
     """Allowlisted A>B banners in col 0 still split even when other cells are empty."""
     table = etree.fromstring(
         """
@@ -994,14 +1043,14 @@ def test_parenthetical_contrast_banners_are_label_spans_row():
         """
     )
     parsed = parse_table_element(table, table_id="T2")
-    assert parsed.mode == TableMode.LABEL_SPANS_ROW
-    by_inner = {block.labels.inner: block for block in parsed.blocks}
-    assert set(by_inner) == {
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    by_outer = {block.labels.outer: block for block in parsed.blocks}
+    assert set(by_outer) == {
         "Male (human partner > baseline)",
         "Male (computer partner > baseline)",
     }
-    assert (32.0, 19.0, -8.0) in by_inner["Male (human partner > baseline)"].coordinates
-    assert (36.0, 55.0, 5.0) in by_inner["Male (computer partner > baseline)"].coordinates
+    assert (32.0, 19.0, -8.0) in by_outer["Male (human partner > baseline)"].coordinates
+    assert (36.0, 55.0, 5.0) in by_outer["Male (computer partner > baseline)"].coordinates
 
 
 def test_thead_map_label_seeds_first_span_leaf():
@@ -1033,24 +1082,24 @@ def test_thead_map_label_seeds_first_span_leaf():
         """
     )
     parsed = parse_table_element(table, table_id="T3")
-    assert parsed.mode == TableMode.LABEL_SPANS_ROW
-    by_inner = {block.labels.inner: block for block in parsed.blocks}
-    assert set(by_inner) == {
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    by_outer = {block.labels.outer: block for block in parsed.blocks}
+    assert set(by_outer) == {
         "Male (person > computer)",
         "Female (person > computer)",
     }
-    assert (4.0, 52.0, 38.0) in by_inner["Male (person > computer)"].coordinates
-    assert (12.0, 59.0, 23.0) in by_inner["Female (person > computer)"].coordinates
+    assert (4.0, 52.0, 38.0) in by_outer["Male (person > computer)"].coordinates
+    assert (12.0, 59.0, 23.0) in by_outer["Female (person > computer)"].coordinates
 
 
 @pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
 def test_pmc2667181_t2_parenthetical_contrasts():
     parsed = _parse(19193204, "T2")
     assert parsed is not None
-    assert parsed.mode == TableMode.LABEL_SPANS_ROW
-    inners = {block.labels.inner for block in parsed.blocks}
-    assert "Male (human partner > baseline)" in inners
-    assert "Female (computer partner > baseline)" in inners
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    outers = {block.labels.outer for block in parsed.blocks}
+    assert "Male (human partner > baseline)" in outers
+    assert "Female (computer partner > baseline)" in outers
     assert len(parsed.blocks) == 4
     result = reconcile(parsed, _nq_index()[(19193204, "T2")])
     assert result["status"] == "exact_match"
@@ -1060,11 +1109,11 @@ def test_pmc2667181_t2_parenthetical_contrasts():
 def test_pmc2667181_t3_thead_and_body_contrasts():
     parsed = _parse(19193204, "T3")
     assert parsed is not None
-    assert parsed.mode == TableMode.LABEL_SPANS_ROW
-    inners = {block.labels.inner for block in parsed.blocks}
-    assert "Male (person > computer)" in inners
-    assert "Female (person > computer)" in inners
-    assert any(inner and "Male > female" in inner for inner in inners)
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    outers = {block.labels.outer for block in parsed.blocks}
+    assert "Male (person > computer)" in outers
+    assert "Female (person > computer)" in outers
+    assert any(outer and "Male > female" in outer for outer in outers)
     result = reconcile(parsed, _nq_index()[(19193204, "T3")])
     assert result["status"] == "exact_match"
 
@@ -1365,13 +1414,58 @@ def test_pmc4670482_t2_anatomy_rows_do_not_become_inner_labels():
     """Anatomy entries in the comparison column should not split extra leaves."""
     parsed = _parse(25648705, "hbm22755-tbl-0002")
     assert parsed is not None
-    inners = {block.labels.inner or "" for block in parsed.blocks}
-    assert "Novel > Standard" in inners
-    assert "Neutral > Standard" in inners
-    assert "R fusiform gyrusa" not in inners
-    assert "L fusiform gyrusa" not in inners
-    assert "L postcentral gyrusa" not in inners
-    assert "R anterior cingulated (extending to posterior region)" not in inners
-    assert "L culmen" not in inners
+    outers = {block.labels.outer or "" for block in parsed.blocks}
+    assert "Novel > Standard" in outers
+    assert "Neutral > Standard" in outers
+    assert "R fusiform gyrusa" not in outers
+    assert "L fusiform gyrusa" not in outers
+    assert "L postcentral gyrusa" not in outers
+    assert "R anterior cingulated (extending to posterior region)" not in outers
+    assert "L culmen" not in outers
+
+
+def test_parenthetical_coordinate_is_not_a_section_banner():
+    from src.tables.classify import is_section_row
+
+    coordinate = etree.fromstring(
+        "<tr><td></td><td></td><td></td><td></td><td>(30, -74, 28)</td></tr>"
+    )
+    alias = etree.fromstring(
+        "<tr><td>(SF-W&gt;AF-W)</td><td></td><td></td><td></td></tr>"
+    )
+    assert is_section_row(coordinate, 5) is False
+    assert is_section_row(alias, 4) is True
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_recovered_exact_tables_match_neuroquery():
+    from src.tables.validate import reconcile
+
+    expected = _nq_index()
+    cases = [
+        (23033990, "T3"),
+        (28356560, "Tab1"),
+        (28760866, "T1"),
+        (25749359, "pone.0120398.t001"),
+    ]
+    for pmid, table_id in cases:
+        parsed = _parse(pmid, table_id)
+        assert parsed is not None
+        result = reconcile(parsed, expected[(pmid, table_id)])
+        assert result["status"] == "exact_match", (pmid, table_id, result["status"])
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_printed_coordinates_are_kept_when_neuroquery_shifted_a_column():
+    parsed = _parse(23667541, "pone-0062911-t002")
+    assert parsed is not None
+    coords = parsed.union_coords()
+    assert (-21.0, -3.0, -24.0) in coords
+    assert (-21.0, -21.0, -3.0) not in coords
+    printed = _parse(24098513, "pone-0076488-t005")
+    assert printed is not None
+    printed_coords = printed.union_coords()
+    assert (22.0, -6.0, -34.0) in printed_coords
+    assert (-6.0, -6.0, -34.0) not in printed_coords
 
 

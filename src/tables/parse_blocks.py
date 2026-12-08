@@ -30,6 +30,7 @@ from src.tables.classify import (
     is_section_row,
     looks_like_abbreviation_section,
     looks_like_inner_section,
+    looks_like_map_label,
     strip_lettered_peer_prefix,
 )
 from src.tables.coords import (
@@ -318,6 +319,12 @@ def parse_table_element(
         header_column = label_cols[0] # Headers might contain contrast label
         if 0 <= header_column < len(headers):
             inner_label = resolve_leaf_label(headers[header_column], caption)
+    if mode == TableMode.LABEL_SPANS_COL:
+        for header in headers:
+            if not looks_like_map_label(header):
+                continue
+            outer_label = resolve_leaf_label(header, caption)
+            break
 
     def flush() -> None:
         nonlocal current_coords, current_key
