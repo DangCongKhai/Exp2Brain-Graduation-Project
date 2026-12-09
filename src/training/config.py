@@ -22,6 +22,8 @@ class TrainConfig(BaseModel):
     pretrained_bert_dir: str = "allenai/scibert_scivocab_uncased"
     loss_name: str = "mse"
     peak_weight: float = 10.0
+    corr_weight: float = Field(default=0.01, ge=0.0)
+    use_text_variants: bool = False
     output_activation: Literal["none", "sigmoid", "relu"] = "none"
     output_batchnorm: bool = True
     experiment_name: str = "default"

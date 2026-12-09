@@ -42,5 +42,27 @@
     "train_subset_size": null,
     "input_text_mode": "original",
     "early_stopping_patience": 300
+  },
+  "full_none_peak_weighted_mse_corr_rewrite_v2": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": false,
+    "early_stopping_patience": 200
+  },
+  "full_none_peak_weighted_mse_corr_paraphrase_v1": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 200
   }
 }
