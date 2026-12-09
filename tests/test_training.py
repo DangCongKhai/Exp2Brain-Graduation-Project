@@ -1,5 +1,6 @@
 """Training config, map joining, batch collate, and MSE wiring."""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -14,17 +15,23 @@ from src.training.config import (
 )
 from src.training.datamodule import (
     ActivationMapDataset,
+    Text2BrainDataModule,
     collate_token_volume,
     join_blocks_to_maps,
     select_train_subset,
     train_subset_manifest_records,
 )
 from src.training.lightning_module import (
+    PeakWeightedMSECorrLoss,
     build_loss,
     learning_rate_schedule,
     load_cropped_brain_mask,
 )
-from src.training.metrics import mean_pearson_correlation, pearson_correlations
+from src.training.metrics import (
+    differentiable_mean_pearson_correlation,
+    mean_pearson_correlation,
+    pearson_correlations,
+)
 
 
 def test_load_train_config_defaults_and_json(tmp_path):
@@ -345,6 +352,122 @@ def test_peak_weighted_mse_upweights_peak_voxel():
     zero_weight = build_loss("peak_weighted_mse", peak_weight=0.0)
     assert weighted(prediction, target) > mse(prediction, target)
     assert torch.isclose(zero_weight(prediction, target), mse(prediction, target))
+
+
+def test_differentiable_pearson_has_finite_grad_on_flat_prediction():
+    prediction = torch.zeros(2, 1, 4, 4, 4, requires_grad=True)
+    target = torch.arange(128, dtype=torch.float32).reshape(2, 1, 4, 4, 4)
+    brain_mask = torch.ones(4, 4, 4, dtype=torch.bool)
+    correlation = differentiable_mean_pearson_correlation(
+        prediction, target, brain_mask
+    )
+    correlation.backward()
+    assert prediction.grad is not None
+    assert torch.isfinite(prediction.grad).all()
+
+
+def test_peak_weighted_mse_corr_backward_is_finite():
+    prediction = torch.zeros(1, 1, 2, 2, 2, requires_grad=True)
+    target = torch.zeros(1, 1, 2, 2, 2)
+    target[0, 0, 0, 0, 0] = 1.0
+    brain_mask = torch.ones(2, 2, 2, dtype=torch.bool)
+    loss_fn = build_loss("peak_weighted_mse_corr", peak_weight=10.0, corr_weight=0.01)
+    assert isinstance(loss_fn, PeakWeightedMSECorrLoss)
+    loss = loss_fn(prediction, target, brain_mask)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert prediction.grad is not None
+    assert torch.isfinite(prediction.grad).all()
+
+
+def test_train_config_defaults_corr_weight_and_variants():
+    config = TrainConfig()
+    assert config.corr_weight == 0.01
+    assert config.use_text_variants is False
+
+
+def test_dataset_samples_a_variant_only_when_asked(tmp_path, monkeypatch):
+    map_path = tmp_path / "map.npy"
+    np.save(map_path, np.ones((40, 48, 40), dtype=np.float32))
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.randint",
+        lambda _high, _size: torch.tensor([1]),
+    )
+    rows = [
+        {
+            "input_ids": [1, 2],
+            "variant_input_ids": [[1, 2], [3, 4, 5]],
+            "npy_path": str(map_path),
+        }
+    ]
+    sampled = ActivationMapDataset(rows, sample_variants=True)
+    original = ActivationMapDataset(rows, sample_variants=False)
+    assert sampled[0][0].tolist() == [3, 4, 5]
+    assert original[0][0].tolist() == [1, 2]
+
+
+def test_datamodule_rejects_variants_with_title_only(tmp_path):
+    module = Text2BrainDataModule(
+        TrainConfig(use_text_variants=True, input_text_mode="title-only"),
+        tmp_path,
+    )
+    try:
+        module.setup()
+    except ValueError as error:
+        assert "title-only" in str(error)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_datamodule_rejects_training_rows_without_variants(tmp_path):
+    processed = tmp_path / "data" / "processed"
+    maps_root = processed / "activation_maps"
+    maps_root.mkdir(parents=True)
+    np.save(maps_root / "map.npy", np.ones((2, 2, 2), dtype=np.float32))
+    blocks_path = processed / "experiment_blocks.jsonl"
+    index_path = maps_root / "index.jsonl"
+    blocks_path.write_text(
+        json.dumps(
+            {
+                "pmid": 1,
+                "table_id": "t",
+                "block_id": "b",
+                "split": "train",
+                "text": "faces greater than houses",
+                "text_variants": ["faces greater than houses"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    index_path.write_text(
+        json.dumps(
+            {
+                "pmid": 1,
+                "table_id": "t",
+                "block_id": "b",
+                "npy_path": "map.npy",
+                "n_peaks_in_grid": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    module = Text2BrainDataModule(
+        TrainConfig(
+            use_text_variants=True,
+            experiment_blocks_path="data/processed/experiment_blocks.jsonl",
+            activation_index_path="data/processed/activation_maps/index.jsonl",
+            activation_maps_root="data/processed/activation_maps",
+        ),
+        tmp_path,
+    )
+    try:
+        module.setup()
+    except ValueError as error:
+        assert "more than one text variant" in str(error)
+    else:
+        raise AssertionError("expected ValueError")
 
 
 def test_load_cropped_brain_mask_reads_npy_and_rejects_missing(tmp_path):

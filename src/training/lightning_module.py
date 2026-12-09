@@ -14,7 +14,10 @@ from transformers import get_linear_schedule_with_warmup
 from src.maps.activation_volume import CROP_SHAPE
 from src.models.text2brain_model import Text2BrainModel
 from src.training.config import TrainConfig, resolve_repo_path
-from src.training.metrics import mean_pearson_correlation
+from src.training.metrics import (
+    differentiable_mean_pearson_correlation,
+    mean_pearson_correlation,
+)
 
 
 class PeakWeightedMSELoss(nn.Module):
@@ -36,6 +39,26 @@ class BrainMaskedMSELoss(nn.Module):
     ) -> torch.Tensor:
         pred, tgt = masked_voxels(prediction, target, brain_mask)
         return F.mse_loss(pred, tgt)
+
+
+class PeakWeightedMSECorrLoss(nn.Module):
+    def __init__(self, peak_weight: float, corr_weight: float) -> None:
+        super().__init__()
+        self.peak_weight = peak_weight
+        self.corr_weight = corr_weight
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        brain_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        weight = 1.0 + self.peak_weight * target
+        peak_term = (weight * (prediction - target) ** 2).mean()
+        correlation = differentiable_mean_pearson_correlation(
+            prediction, target, brain_mask
+        )
+        return peak_term + self.corr_weight * (1.0 - correlation)
 
 
 class BrainMaskedPeakWeightedMSELoss(nn.Module):
@@ -97,11 +120,15 @@ def learning_rate_schedule(optimizer, lr_schedule: str, total_steps: int):
     }
 
 
-def build_loss(loss_name: str, peak_weight: float = 10.0) -> nn.Module:
+def build_loss(
+    loss_name: str, peak_weight: float = 10.0, corr_weight: float = 0.01
+) -> nn.Module:
     if loss_name == "mse":
         return nn.MSELoss(reduction="mean")
     if loss_name == "peak_weighted_mse":
         return PeakWeightedMSELoss(peak_weight)
+    if loss_name == "peak_weighted_mse_corr":
+        return PeakWeightedMSECorrLoss(peak_weight, corr_weight)
     if loss_name == "brain_masked_mse":
         return BrainMaskedMSELoss()
     if loss_name == "brain_masked_peak_weighted_mse":
@@ -147,7 +174,9 @@ class Text2BrainLightningModule(LightningModule):
             output_activation=config.output_activation,
             output_batchnorm=config.output_batchnorm,
         )
-        self.loss_fn = build_loss(config.loss_name, config.peak_weight)
+        self.loss_fn = build_loss(
+            config.loss_name, config.peak_weight, config.corr_weight
+        )
         self.register_buffer(
             "brain_mask",
             load_cropped_brain_mask(config.brain_mask_path, repo_root),
@@ -161,7 +190,10 @@ class Text2BrainLightningModule(LightningModule):
     def _step(self, batch: dict[str, torch.Tensor], stage: str) -> torch.Tensor:
         prediction = self.model(batch["input_ids"], batch["attention_mask"])
         target = batch["target"]
-        if isinstance(self.loss_fn, (BrainMaskedMSELoss, BrainMaskedPeakWeightedMSELoss)):
+        if isinstance(
+            self.loss_fn,
+            (BrainMaskedMSELoss, BrainMaskedPeakWeightedMSELoss, PeakWeightedMSECorrLoss),
+        ):
             loss = self.loss_fn(prediction, target, self.brain_mask)
         else:
             loss = self.loss_fn(prediction, target)

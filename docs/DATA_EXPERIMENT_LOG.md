@@ -59,6 +59,7 @@ The processed JSONL and parquet are local files. This milestone does not commit 
 
 - `full_none_mse_rewrite_v2`
 - `full_none_peak_weighted_mse_rewrite_v2`
+- `full_none_peak_weighted_mse_corr_rewrite_v2` — same export, peak-weighted MSE plus a correlation term (`corr_weight` 0.01), original sentences only
 
 **How to run**
 
@@ -66,4 +67,39 @@ The processed JSONL and parquet are local files. This milestone does not commit 
 python scripts/run_experiments.py \
   --experiments configs/experiments_full_text2brain.json \
   --only full_none_mse_rewrite_v2,full_none_peak_weighted_mse_rewrite_v2
+```
+
+## paraphrase_v1
+
+Optional variants of every block sentence, including val and test blocks, so a later split seed already has paraphrases. Training samples one variant per train item. Val and test stay on the original `text`.
+
+**What changed**
+
+- `--step paraphrase` reads `data/processed/blocks_with_text.jsonl`, caches calls in `data/processed/paraphrase_cache/{pmid}.json`, and writes `text_variants` back into that file
+- `--step export` copies `text_variants` into `experiment_blocks.jsonl`
+- Each variant list starts with the original sentence and keeps up to four paraphrases that are not duplicates
+
+**How to build**
+
+```bash
+python scripts/run_pipeline.py --step paraphrase
+python scripts/run_pipeline.py --step export --skip-api
+```
+
+A spot-check uses `--limit` and leaves the remaining rows unchanged. Reruns skip blocks whose source text and prompt fingerprint still match the cache.
+
+**Experiments on this data**
+
+- `full_none_peak_weighted_mse_corr_paraphrase_v1` — same hybrid loss as `full_none_peak_weighted_mse_corr_rewrite_v2`, with `use_text_variants` on
+
+**How to run**
+
+```bash
+python scripts/run_experiments.py \
+  --experiments configs/experiments_full_text2brain.json \
+  --only full_none_peak_weighted_mse_corr_rewrite_v2
+
+python scripts/run_experiments.py \
+  --experiments configs/experiments_full_text2brain.json \
+  --only full_none_peak_weighted_mse_corr_paraphrase_v1
 ```

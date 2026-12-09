@@ -255,6 +255,12 @@ class TableRewriteLLMResponse(BaseModel):
     blocks: list[TableRewriteBlockLLMResponse] = Field(default_factory=list)
 
 
+class ParaphraseLLMResponse(BaseModel):
+    """JSON shape from one block paraphrase LLM call."""
+
+    variants: list[str] = Field(default_factory=list)
+
+
 class ExperimentBlockRecord(BaseModel):
     pmid: int
     pmcid: int
@@ -267,6 +273,7 @@ class ExperimentBlockRecord(BaseModel):
     coordinates: list[list[float]]
     coordinate_space: str = "unknown"
     text: str = ""
+    text_variants: list[str] = Field(default_factory=list)
     fallback_text: str = ""
     text_structured: dict[str, Any] = Field(default_factory=dict)
     text_sources: dict[str, Any] = Field(default_factory=dict)

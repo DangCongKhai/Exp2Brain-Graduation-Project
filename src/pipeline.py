@@ -17,6 +17,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from tqdm import tqdm
 
+from src.ai import get_json_client
 from src.ai.base import TokenUsage, UsageMeter
 from src.ids import load_pmcid_paths, resolve_article_paths
 from src.inventory import (
@@ -69,6 +70,10 @@ from src.tables.validate import (
     write_quarantine,
 )
 from src.text.extract_methods import cache_methods, extract_results_mentions
+from src.text.paraphrase import (
+    paraphrase_blocks_cached,
+    paraphrase_cache_fingerprint,
+)
 from src.text.llm_rewrite import (
     block_text_key,
     flatten_text,
@@ -1212,6 +1217,7 @@ def step_export(args: argparse.Namespace) -> None:
                 coordinates=record.get("coordinates") or [],
                 coordinate_space=record.get("coordinate_space") or "unknown",
                 text=record.get("text") or "",
+                text_variants=list(record.get("text_variants") or []),
                 fallback_text=fallback_text,
                 text_structured=record.get("text_structured") or {},
                 text_sources=record.get("text_sources") or {},
@@ -1234,6 +1240,7 @@ def step_export(args: argparse.Namespace) -> None:
         "coordinates",
         "text_structured",
         "text_sources",
+        "text_variants",
         "keywords",
     ):
         if col in df.columns:
@@ -1249,6 +1256,12 @@ def step_export(args: argparse.Namespace) -> None:
     text_metrics_path = repo / "data/processed/text_metrics.json"
     if text_metrics_path.exists():
         text_metrics = json.loads(text_metrics_path.read_text(encoding="utf-8"))
+    paraphrase_metrics = {}
+    paraphrase_metrics_path = repo / "data/processed/paraphrase_metrics.json"
+    if paraphrase_metrics_path.exists():
+        paraphrase_metrics = json.loads(
+            paraphrase_metrics_path.read_text(encoding="utf-8")
+        )
 
     summary = {
         "n_blocks": len(final),
@@ -1262,6 +1275,7 @@ def step_export(args: argparse.Namespace) -> None:
         **split_stats,
         "parse_metrics": parse_metrics,
         "text_metrics": text_metrics,
+        "paraphrase_metrics": paraphrase_metrics,
         "jsonl": str(jsonl_path),
         "parquet": str(parquet_path),
     }
@@ -1271,6 +1285,65 @@ def step_export(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2, default=str))
 
 
+def step_paraphrase(args: argparse.Namespace) -> None:
+    """Add ``text_variants`` to every block, using a per-PMID cache.
+
+    Args:
+        args (argparse.Namespace): CLI arguments for the paraphrase step.
+    """
+    started = time.time()
+    repo = Path(args.repo_root)
+    source_path = repo / "data/processed/blocks_with_text.jsonl"
+    rows = read_jsonl(source_path)
+    limit = getattr(args, "limit", None)
+    if limit is None:
+        selected = rows
+        untouched = []
+    else:
+        selected = rows[:limit]
+        untouched = rows[len(selected):]
+    provider = getattr(args, "paraphrase_provider", None) or "locally"
+    client = get_json_client(provider)
+    fingerprint = paraphrase_cache_fingerprint(
+        provider=provider, model=str(getattr(client, "model", "") or "")
+    )
+    usage_meter = UsageMeter()
+    updated, stats = paraphrase_blocks_cached(
+        selected,
+        cache_dir=repo / "data/processed/paraphrase_cache",
+        provider=provider,
+        fingerprint=fingerprint,
+        usage_meter=usage_meter,
+        force=bool(getattr(args, "force_paraphrase", False)),
+        max_workers=max(1, int(getattr(args, "paraphrase_workers", 1) or 1)),
+        show_progress=True,
+    )
+    combined = updated + untouched
+    temporary_path = source_path.with_suffix(".jsonl.tmp")
+    write_jsonl(combined, temporary_path)
+    temporary_path.replace(source_path)
+    metrics = {
+        "n_blocks": stats.n_blocks,
+        "n_cache_hits": stats.n_cache_hits,
+        "n_generated": stats.n_generated,
+        "variant_count_histogram": stats.variant_counts,
+        "llm_paraphrase_block": usage_meter.job("llm_paraphrase_block"),
+        "elapsed_seconds": round(time.time() - started, 2),
+        "fingerprint": fingerprint,
+        "provider": provider,
+        "model": str(getattr(client, "model", "") or ""),
+    }
+    (repo / "data/processed/paraphrase_metrics.json").write_text(
+        json.dumps(metrics, indent=2), encoding="utf-8"
+    )
+    logger.info(
+        "Paraphrased %s blocks (%s cache hits, %s generated)",
+        stats.n_blocks,
+        stats.n_cache_hits,
+        stats.n_generated,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Experiment-block dataset pipeline")
     p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
@@ -1278,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--articles-root", type=Path, default=DEFAULT_ARTICLES)
     p.add_argument(
         "--step",
-        choices=["inventory", "parse", "text", "export", "all"],
+        choices=["inventory", "parse", "text", "paraphrase", "export", "all"],
         required=True,
     )
     p.add_argument("--skip-api", action="store_true", help="Do not call NCBI ID API")
@@ -1381,6 +1454,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include Results paragraphs that xref the table (slower)",
     )
+    p.add_argument(
+        "--paraphrase-provider",
+        choices=["gemini", "locally", "openai"],
+        default="locally",
+        help="JSON client for --step paraphrase. openai is an alias for locally.",
+    )
+    p.add_argument(
+        "--paraphrase-workers",
+        type=int,
+        default=1,
+        help="Papers to paraphrase at once.",
+    )
+    p.add_argument(
+        "--force-paraphrase",
+        action="store_true",
+        help="Ignore paraphrase cache hits and call the model again.",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
         "--keyword-split",
@@ -1448,6 +1538,8 @@ def main(argv: list[str] | None = None) -> None:
         step_parse_validate(args)
     if args.step in {"text", "all"}:
         step_text(args)
+    if args.step == "paraphrase":
+        step_paraphrase(args)
     if args.step in {"export", "all"}:
         step_export(args)
 

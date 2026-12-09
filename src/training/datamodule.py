@@ -35,6 +35,30 @@ def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None
             truncation=True,
             max_length=TOKENIZE_MAX_LENGTH,
         )
+        variants = [
+            str(variant).strip()
+            for variant in (row.get("text_variants") or [])
+            if str(variant).strip()
+        ]
+        if not variants:
+            continue
+        tokenized_variants = [row["input_ids"]]
+        seen_token_ids = {tuple(row["input_ids"])}
+        for variant in variants:
+            if variant == row["text"]:
+                continue
+            token_ids = tokenizer.encode(
+                variant,
+                add_special_tokens=True,
+                truncation=True,
+                max_length=TOKENIZE_MAX_LENGTH,
+            )
+            token_key = tuple(token_ids)
+            if token_key in seen_token_ids:
+                continue
+            seen_token_ids.add(token_key)
+            tokenized_variants.append(token_ids)
+        row["variant_input_ids"] = tokenized_variants
 
 
 def collate_token_volume(
@@ -51,15 +75,22 @@ def collate_token_volume(
 
 
 class ActivationMapDataset(Dataset):
-    def __init__(self, rows: list[dict]) -> None:
+    def __init__(self, rows: list[dict], *, sample_variants: bool = False) -> None:
         self.rows = rows
+        self.sample_variants = sample_variants
 
     def __len__(self) -> int:
         return len(self.rows)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         row = self.rows[index]
-        input_ids = torch.tensor(row["input_ids"], dtype=torch.long)
+        variants = row.get("variant_input_ids") or []
+        if self.sample_variants and len(variants) > 1:
+            choice = int(torch.randint(len(variants), (1,)).item())
+            token_ids = variants[choice]
+        else:
+            token_ids = row["input_ids"]
+        input_ids = torch.tensor(token_ids, dtype=torch.long)
         attention_mask = torch.ones_like(input_ids)
         volume = np.load(row["npy_path"])
         maximum = float(np.max(volume))
@@ -218,12 +249,18 @@ def join_blocks_to_maps(
         npy_path = maps_dir / index_row["npy_path"]
         if not npy_path.exists():
             continue
+        text_variants = [
+            str(variant).strip()
+            for variant in (block.get("text_variants") or [])
+            if str(variant).strip()
+        ]
         joined.append(
             {
                 "pmid": key[0],
                 "table_id": key[1],
                 "block_id": key[2],
                 "text": text,
+                "text_variants": text_variants,
                 "paper_title": str((block.get("text_sources") or {}).get("title") or ""),
                 "npy_path": str(npy_path),
                 "split": split,
@@ -272,7 +309,17 @@ class Text2BrainDataModule(LightningDataModule):
         return rows
 
     def setup(self, stage: str | None = None) -> None:
+        if self.config.use_text_variants and self.config.input_text_mode == "title-only":
+            raise ValueError(
+                "use_text_variants cannot be combined with input_text_mode='title-only'."
+            )
         rows = self.load_split_rows()
+        if self.config.use_text_variants and not any(
+            len(row.get("text_variants") or []) > 1 for row in rows.get("train", [])
+        ):
+            raise ValueError(
+                "use_text_variants is enabled but no training row has more than one text variant."
+            )
         self.train_rows = rows["train"]
         self.val_rows = rows["val"]
         self.test_rows = rows["test"]
@@ -281,10 +328,12 @@ class Text2BrainDataModule(LightningDataModule):
         tokenize_experiment_rows(self.val_rows, tokenizer)
         tokenize_experiment_rows(self.test_rows, tokenizer)
 
-    def _dataloader(self, rows: list[dict], *, shuffle: bool) -> DataLoader:
+    def _dataloader(
+        self, rows: list[dict], *, shuffle: bool, sample_variants: bool = False
+    ) -> DataLoader:
         num_workers = self.config.num_workers
         return DataLoader(
-            ActivationMapDataset(rows),
+            ActivationMapDataset(rows, sample_variants=sample_variants),
             batch_size=self.config.batch_size,
             shuffle=shuffle,
             num_workers=num_workers,
@@ -293,7 +342,11 @@ class Text2BrainDataModule(LightningDataModule):
         )
 
     def train_dataloader(self) -> DataLoader:
-        return self._dataloader(self.train_rows, shuffle=True)
+        return self._dataloader(
+            self.train_rows,
+            shuffle=True,
+            sample_variants=self.config.use_text_variants,
+        )
 
     def val_dataloader(self) -> DataLoader:
         return self._dataloader(self.val_rows, shuffle=False)
