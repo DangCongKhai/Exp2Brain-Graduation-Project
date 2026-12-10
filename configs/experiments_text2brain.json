@@ -30,10 +30,5 @@
   "sigmoid_brain_masked_peak_weighted_mse": {
     "output_activation": "sigmoid",
     "loss_name": "brain_masked_peak_weighted_mse"
-  },
-  "none_frozen_brain_masked_peak_weighted_mse_corr": {
-    "output_activation": "none",
-    "loss_name": "brain_masked_peak_weighted_mse_corr",
-    "freeze_encoder": true
   }
 }
