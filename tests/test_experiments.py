@@ -15,12 +15,13 @@ from src.training.experiments import (
 )
 
 
-def test_experiment_registry_has_eight_named_overlays():
+def test_experiment_registry_has_named_activation_and_loss_overlays():
     registry = load_experiment_registry(
         Path(__file__).resolve().parents[1] / "configs/experiments_text2brain.json"
     )
-    assert len(registry) == 8
+    assert len(registry) == 9
     assert "none_brain_masked_mse" in registry
+    assert "none_frozen_brain_masked_peak_weighted_mse_corr" in registry
     assert "sigmoid_brain_masked_mse" in registry
     assert "hardtanh01_brain_masked_mse" not in registry
     names = select_experiment_names(registry, "none_mse,sigmoid_mse")
@@ -41,7 +42,14 @@ def test_build_experiment_config_merges_base_and_overlay():
     assert config.experiment_name == "sigmoid_peak_weighted_mse"
     assert config.output_activation == "sigmoid"
     assert config.loss_name == "peak_weighted_mse"
+    assert config.freeze_encoder is False
     assert config.batch_size == base.batch_size
+    frozen = build_experiment_config(
+        base, registry, "none_frozen_brain_masked_peak_weighted_mse_corr"
+    )
+    assert frozen.output_activation == "none"
+    assert frozen.loss_name == "brain_masked_peak_weighted_mse_corr"
+    assert frozen.freeze_encoder is True
 
 
 def test_overfit_registry_uses_constant_lr_and_no_early_stopping():

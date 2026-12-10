@@ -2,10 +2,12 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 
+from src.maps.activation_volume import CROP_SHAPE
 from src.training.config import (
     TrainConfig,
     experiment_run_dir,
@@ -22,7 +24,9 @@ from src.training.datamodule import (
     train_subset_manifest_records,
 )
 from src.training.lightning_module import (
+    BrainMaskedPeakWeightedMSECorrLoss,
     PeakWeightedMSECorrLoss,
+    Text2BrainLightningModule,
     build_loss,
     learning_rate_schedule,
     load_cropped_brain_mask,
@@ -44,6 +48,7 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert config.lr_schedule == "linear_warmup"
     assert config.train_subset_size is None
     assert config.loss_name == "mse"
+    assert config.freeze_encoder is False
     assert config.peak_weight == 10.0
     assert config.output_activation == "none"
     assert config.experiment_name == "default"
@@ -59,6 +64,7 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert shipped.lr_schedule == "linear_warmup"
     assert shipped.train_subset_size is None
     assert shipped.loss_name == "mse"
+    assert shipped.freeze_encoder is False
     assert shipped.peak_weight == 10.0
     assert shipped.output_activation == "none"
     assert shipped.experiment_name == "default"
@@ -364,6 +370,111 @@ def test_differentiable_pearson_has_finite_grad_on_flat_prediction():
     correlation.backward()
     assert prediction.grad is not None
     assert torch.isfinite(prediction.grad).all()
+
+
+def test_brain_masked_peak_weighted_mse_corr_ignores_outside_brain():
+    target = torch.zeros(1, 1, 2, 2, 2)
+    target[0, 0, 0, 0, 0] = 1.0
+    target[0, 0, 0, 0, 1] = 0.5
+    clean = torch.zeros(1, 1, 2, 2, 2)
+    clean[0, 0, 0, 0, 0] = 1.0
+    clean[0, 0, 0, 0, 1] = 0.5
+    outside = clean.clone()
+    outside[0, 0, 1, 1, 1] = 25.0
+    brain_mask = torch.zeros(2, 2, 2)
+    brain_mask[0, 0, 0] = 1
+    brain_mask[0, 0, 1] = 1
+    loss_fn = build_loss(
+        "brain_masked_peak_weighted_mse_corr", peak_weight=10.0, corr_weight=0.01
+    )
+    assert isinstance(loss_fn, BrainMaskedPeakWeightedMSECorrLoss)
+    clean_loss = loss_fn(clean, target, brain_mask)
+    outside_loss = loss_fn(outside, target, brain_mask)
+    assert torch.isclose(clean_loss, outside_loss)
+    unmasked = build_loss("peak_weighted_mse_corr", peak_weight=10.0, corr_weight=0.01)
+    assert unmasked(outside, target, brain_mask) > unmasked(clean, target, brain_mask)
+
+    missed_peak = torch.zeros(1, 1, 2, 2, 2, requires_grad=True)
+    weighted = build_loss(
+        "brain_masked_peak_weighted_mse_corr", peak_weight=10.0, corr_weight=0.0
+    )
+    plain = build_loss(
+        "brain_masked_peak_weighted_mse_corr", peak_weight=0.0, corr_weight=0.0
+    )
+    assert weighted(missed_peak, target, brain_mask) > plain(missed_peak, target, brain_mask)
+
+    noisy = outside.clone().requires_grad_(True)
+    noisy_loss = loss_fn(noisy, target, brain_mask)
+    noisy_loss.backward()
+    assert torch.isfinite(noisy_loss)
+    assert noisy.grad is not None
+    assert torch.isfinite(noisy.grad).all()
+    assert noisy.grad[0, 0, 1, 1, 1].item() == 0.0
+
+
+def test_freeze_encoder_keeps_scibert_out_of_training(tmp_path, monkeypatch):
+    class FakeEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(4, 768)
+
+        def forward(self, input_ids, attention_mask=None):
+            del input_ids, attention_mask
+            return SimpleNamespace(pooler_output=torch.zeros(1, 768))
+
+    monkeypatch.setattr(
+        "src.models.text2brain_model.transformers.BertModel.from_pretrained",
+        lambda *_args, **_kwargs: FakeEncoder(),
+    )
+    mask_path = tmp_path / "brain_mask.npy"
+    np.save(mask_path, np.ones(CROP_SHAPE, dtype=np.float32))
+
+    def build_module(freeze_encoder: bool) -> Text2BrainLightningModule:
+        module = Text2BrainLightningModule(
+            TrainConfig(
+                freeze_encoder=freeze_encoder,
+                lr_schedule="constant",
+                brain_mask_path=str(mask_path),
+            )
+        )
+        module.trainer = SimpleNamespace(estimated_stepping_batches=4)
+        return module
+
+    frozen = build_module(True)
+    frozen.train()
+    assert frozen.model.freeze_encoder is True
+    assert not frozen.model.encoder.training
+    assert frozen.model.fc.training
+    assert all(
+        not parameter.requires_grad for parameter in frozen.model.encoder.parameters()
+    )
+    frozen_optimizer = frozen.configure_optimizers()
+    frozen_ids = {
+        id(parameter)
+        for group in frozen_optimizer.param_groups
+        for parameter in group["params"]
+    }
+    encoder_ids = {id(parameter) for parameter in frozen.model.encoder.parameters()}
+    decoder_ids = {id(parameter) for parameter in frozen.model.decoder.parameters()}
+    assert encoder_ids.isdisjoint(frozen_ids)
+    assert decoder_ids <= frozen_ids
+
+    trainable = build_module(False)
+    trainable.train()
+    assert trainable.model.encoder.training
+    assert any(
+        parameter.requires_grad for parameter in trainable.model.encoder.parameters()
+    )
+    trainable_optimizer = trainable.configure_optimizers()
+    trainable_ids = {
+        id(parameter)
+        for group in trainable_optimizer.param_groups
+        for parameter in group["params"]
+    }
+    assert all(
+        id(parameter) in trainable_ids
+        for parameter in trainable.model.encoder.parameters()
+    )
 
 
 def test_peak_weighted_mse_corr_backward_is_finite():

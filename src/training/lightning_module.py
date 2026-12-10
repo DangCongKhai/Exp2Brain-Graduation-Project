@@ -61,6 +61,27 @@ class PeakWeightedMSECorrLoss(nn.Module):
         return peak_term + self.corr_weight * (1.0 - correlation)
 
 
+class BrainMaskedPeakWeightedMSECorrLoss(nn.Module):
+    def __init__(self, peak_weight: float, corr_weight: float) -> None:
+        super().__init__()
+        self.peak_weight = peak_weight
+        self.corr_weight = corr_weight
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        brain_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        pred, tgt = masked_voxels(prediction, target, brain_mask)
+        weight = 1.0 + self.peak_weight * tgt
+        peak_term = (weight * (pred - tgt) ** 2).mean()
+        correlation = differentiable_mean_pearson_correlation(
+            prediction, target, brain_mask
+        )
+        return peak_term + self.corr_weight * (1.0 - correlation)
+
+
 class BrainMaskedPeakWeightedMSELoss(nn.Module):
     def __init__(self, peak_weight: float) -> None:
         super().__init__()
@@ -133,6 +154,8 @@ def build_loss(
         return BrainMaskedMSELoss()
     if loss_name == "brain_masked_peak_weighted_mse":
         return BrainMaskedPeakWeightedMSELoss(peak_weight)
+    if loss_name == "brain_masked_peak_weighted_mse_corr":
+        return BrainMaskedPeakWeightedMSECorrLoss(peak_weight, corr_weight)
     raise ValueError(f"Unsupported loss_name: {loss_name}")
 
 
@@ -173,6 +196,7 @@ class Text2BrainLightningModule(LightningModule):
             decoder_input_shape=config.decoder_input_shape,
             output_activation=config.output_activation,
             output_batchnorm=config.output_batchnorm,
+            freeze_encoder=config.freeze_encoder,
         )
         self.loss_fn = build_loss(
             config.loss_name, config.peak_weight, config.corr_weight
@@ -192,7 +216,12 @@ class Text2BrainLightningModule(LightningModule):
         target = batch["target"]
         if isinstance(
             self.loss_fn,
-            (BrainMaskedMSELoss, BrainMaskedPeakWeightedMSELoss, PeakWeightedMSECorrLoss),
+            (
+                BrainMaskedMSELoss,
+                BrainMaskedPeakWeightedMSELoss,
+                BrainMaskedPeakWeightedMSECorrLoss,
+                PeakWeightedMSECorrLoss,
+            ),
         ):
             loss = self.loss_fn(prediction, target, self.brain_mask)
         else:
@@ -230,18 +259,22 @@ class Text2BrainLightningModule(LightningModule):
         return self._step(batch, "test")
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(
-            [
-                {"params": self.model.fc.parameters(), "lr": self.config.decoder_learning_rate},
-                {
-                    "params": self.model.decoder.parameters(),
-                    "lr": self.config.decoder_learning_rate,
-                },
+        parameter_groups = [
+            {"params": self.model.fc.parameters(), "lr": self.config.decoder_learning_rate},
+            {
+                "params": self.model.decoder.parameters(),
+                "lr": self.config.decoder_learning_rate,
+            },
+        ]
+        if not self.config.freeze_encoder:
+            parameter_groups.append(
                 {
                     "params": self.model.encoder.parameters(),
                     "lr": self.config.encoder_learning_rate,
-                },
-            ],
+                }
+            )
+        optimizer = torch.optim.AdamW(
+            parameter_groups,
             weight_decay=self.config.weight_decay,
         )
         return learning_rate_schedule(

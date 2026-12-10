@@ -181,6 +181,11 @@ def format_loss_title(config: TrainConfig | None) -> str:
         return "Brain-masked MSE"
     if config.loss_name == "brain_masked_peak_weighted_mse":
         return f"Brain-masked peak-weighted MSE (peak_weight={config.peak_weight:g})"
+    if config.loss_name == "brain_masked_peak_weighted_mse_corr":
+        return (
+            f"Brain-masked peak-weighted MSE + Corr "
+            f"(peak_weight={config.peak_weight:g}, corr_weight={config.corr_weight:g})"
+        )
     return config.loss_name
 
 
@@ -742,6 +747,25 @@ def predict_text_samples(
     return volumes
 
 
+def zero_outside_brain_for_plot(
+    volumes: np.ndarray, brain_mask: np.ndarray | None
+) -> np.ndarray:
+    """Set predicted voxels outside the brain to zero before plotting.
+
+    Args:
+        volumes (np.ndarray): One map or a batch of maps.
+        brain_mask (np.ndarray | None): Mask broadcastable onto each map.
+            ``None`` leaves the values unchanged.
+
+    Returns:
+        np.ndarray: Copy of ``volumes`` with outside-brain voxels set to 0.
+    """
+    maps = np.array(volumes, dtype=np.float32, copy=True)
+    if brain_mask is None:
+        return maps
+    return maps * np.asarray(brain_mask, dtype=np.float32)
+
+
 def predicted_map_file_stem(sample_index: int, title: str) -> str:
     """Build a filesystem-safe stem from a sample index and title.
 
@@ -763,12 +787,14 @@ def plot_predicted_maps(
     *,
     output_path: Path | str | None = None,
     max_title_length: int = 60,
+    brain_mask: np.ndarray | None = None,
 ) -> list:
     """Plot each predicted map as a nilearn glass brain and ortho stat map.
 
     Color limits are shared across the batch. ``vmax`` is the batch maximum so
     low-amplitude predictions stay visible; threshold is 0.15 of that max,
-    matching the sandbox 0.15 cutoff on a 0-1 scale.
+    matching the sandbox 0.15 cutoff on a 0-1 scale. Voxels outside
+    ``brain_mask`` are drawn as 0.
 
     ``output_path`` is a directory. Each sample is written as
     ``{index}_{title}_glass_brain.png`` and ``{index}_{title}_ortho.png``.
@@ -778,7 +804,7 @@ def plot_predicted_maps(
 
     from src.maps.activation_volume import cropped_mni_affine
 
-    maps = np.asarray(volumes)
+    maps = zero_outside_brain_for_plot(volumes, brain_mask)
     if maps.ndim == 3:
         maps = maps[np.newaxis, ...]
     n_samples = maps.shape[0]

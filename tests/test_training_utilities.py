@@ -23,6 +23,7 @@ from src.training.utilities import (
     find_last_checkpoint,
     find_latest_metrics_csv,
     find_named_checkpoint,
+    format_loss_title,
     group_correlations_by_peak_count,
     plot_correlation_by_peak_count,
     plot_correlation_distribution,
@@ -33,6 +34,7 @@ from src.training.utilities import (
     score_split_correlations,
     summarize_correlations,
     write_experiment_summary_tables,
+    zero_outside_brain_for_plot,
 )
 
 
@@ -356,3 +358,50 @@ def test_plot_predicted_maps_and_predict_text_samples(tmp_path):
     )
     assert predicted.shape == (2, 2, 2, 2)
     assert np.allclose(predicted[0], np.arange(8).reshape(2, 2, 2))
+
+
+def test_format_loss_title_names_brain_masked_peak_weighted_correlation():
+    config = TrainConfig(
+        loss_name="brain_masked_peak_weighted_mse_corr",
+        peak_weight=10.0,
+        corr_weight=0.01,
+    )
+    assert format_loss_title(config) == (
+        "Brain-masked peak-weighted MSE + Corr (peak_weight=10, corr_weight=0.01)"
+    )
+
+
+def test_plot_predicted_maps_zeros_voxels_outside_the_brain(tmp_path, monkeypatch):
+    volumes = np.ones((1, 40, 48, 40), dtype=np.float32)
+    brain_mask = np.zeros((40, 48, 40), dtype=np.float32)
+    brain_mask[10, 12, 8] = 1.0
+    masked = zero_outside_brain_for_plot(volumes, brain_mask)
+    assert masked.shape == volumes.shape
+    assert masked[0, 10, 12, 8] == 1.0
+    assert masked.sum() == 1.0
+    unchanged = zero_outside_brain_for_plot(volumes, None)
+    assert np.allclose(unchanged, volumes)
+
+    import nibabel as nib
+
+    captured = []
+    real_image = nib.Nifti1Image
+
+    def capturing_image(data, affine, *args, **kwargs):
+        array = np.asarray(data)
+        if array.shape == (40, 48, 40):
+            captured.append(array.copy())
+        return real_image(data, affine, *args, **kwargs)
+
+    monkeypatch.setattr(nib, "Nifti1Image", capturing_image)
+    displays = plot_predicted_maps(
+        volumes,
+        ["masked peak"],
+        output_path=tmp_path / "plots",
+        brain_mask=brain_mask,
+    )
+    assert captured[0][10, 12, 8] == 1.0
+    assert captured[0].sum() == 1.0
+    assert (tmp_path / "plots" / "00_masked_peak_glass_brain.png").exists()
+    for display in displays:
+        display.close()
