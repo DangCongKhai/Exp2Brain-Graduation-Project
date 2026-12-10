@@ -83,6 +83,29 @@
     },
     "text_step_time": "3201.72 seconds"
   },
+  "paraphrase_metrics": {
+    "n_blocks": 10866,
+    "n_cache_hits": 0,
+    "n_generated": 10866,
+    "variant_count_histogram": {
+      "5": 3502,
+      "4": 4330,
+      "3": 2087,
+      "2": 764,
+      "1": 183
+    },
+    "llm_paraphrase_block": {
+      "prompt_tokens": 2931080,
+      "completion_tokens": 1168057,
+      "total_tokens": 4099137,
+      "n_calls": 10866,
+      "model": "qwen/qwen3.5-9b"
+    },
+    "elapsed_seconds": 1376.78,
+    "fingerprint": "a5728417fd2c6143e62acaa1c574b8ca19f31ce8c6304a34c676f92367bca096",
+    "provider": "locally",
+    "model": "qwen/qwen3.5-9b"
+  },
   "jsonl": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/processed/experiment_blocks.jsonl",
   "parquet": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/processed/experiment_blocks.parquet"
 }
