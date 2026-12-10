@@ -52,7 +52,7 @@
     "train_subset_size": null,
     "input_text_mode": "original",
     "use_text_variants": false,
-    "early_stopping_patience": 200
+    "early_stopping_patience": 150
   },
   "full_none_peak_weighted_mse_corr_paraphrase_v1": {
     "output_activation": "none",
@@ -63,6 +63,6 @@
     "train_subset_size": null,
     "input_text_mode": "original",
     "use_text_variants": true,
-    "early_stopping_patience": 200
+    "early_stopping_patience": 150
   }
 }
