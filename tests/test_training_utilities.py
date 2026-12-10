@@ -11,6 +11,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+from src.training.config import TrainConfig
 from src.training.utilities import (
     SplitCorrelationSummary,
     SplitPredictionRange,
@@ -78,15 +79,27 @@ def test_saved_epoch_must_match_the_last_logged_epoch():
 def test_plot_learning_curves_and_correlation_distribution(tmp_path):
     metrics = pd.DataFrame(
         [
-            {"epoch": 0, "train/mse": 0.4, "train/corr": 0.01, "val/mse": np.nan, "val/corr": np.nan},
-            {"epoch": 0, "train/mse": np.nan, "train/corr": np.nan, "val/mse": 0.3, "val/corr": 0.05},
-            {"epoch": 1, "train/mse": 0.2, "train/corr": 0.08, "val/mse": np.nan, "val/corr": np.nan},
-            {"epoch": 1, "train/mse": np.nan, "train/corr": np.nan, "val/mse": 0.15, "val/corr": 0.12},
+            {"epoch": 2, "train/loss": 0.4, "train/corr": 0.01, "val/loss": np.nan, "val/corr": np.nan},
+            {"epoch": 2, "train/loss": np.nan, "train/corr": np.nan, "val/loss": 0.3, "val/corr": 0.05},
+            {"epoch": 3, "train/loss": 0.2, "train/corr": 0.08, "val/loss": np.nan, "val/corr": np.nan},
+            {"epoch": 3, "train/loss": np.nan, "train/corr": np.nan, "val/loss": 0.15, "val/corr": 0.12},
         ]
     )
     curves_path = tmp_path / "learning_curves.png"
-    figure = plot_learning_curves(metrics, title="none_mse", output_path=curves_path)
+    config = TrainConfig(
+        experiment_name="hybrid_test",
+        loss_name="peak_weighted_mse_corr",
+        peak_weight=10.0,
+        corr_weight=0.01,
+    )
+    figure = plot_learning_curves(
+        metrics, title="hybrid_test", config=config, output_path=curves_path
+    )
     assert curves_path.exists()
+    assert figure.axes[0].get_title() == (
+        "Peak-weighted MSE + Corr (peak_weight=10, corr_weight=0.01)"
+    )
+    assert figure.axes[0].get_ylabel() == "Loss"
     figure.clf()
 
     correlations = np.array([-0.1, 0.0, 0.2, 0.4, 0.4])

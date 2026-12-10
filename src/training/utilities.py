@@ -164,50 +164,79 @@ def load_experiment_metrics(metrics_path: Path | str) -> pd.DataFrame:
     return pd.read_csv(metrics_path)
 
 
+def format_loss_title(config: TrainConfig | None) -> str:
+    """Format the loss-panel title with the loss name and its hyperparameters."""
+    if config is None:
+        return "Loss"
+    if config.loss_name == "mse":
+        return "MSE"
+    if config.loss_name == "peak_weighted_mse":
+        return f"Peak-weighted MSE (peak_weight={config.peak_weight:g})"
+    if config.loss_name == "peak_weighted_mse_corr":
+        return (
+            f"Peak-weighted MSE + Corr "
+            f"(peak_weight={config.peak_weight:g}, corr_weight={config.corr_weight:g})"
+        )
+    if config.loss_name == "brain_masked_mse":
+        return "Brain-masked MSE"
+    if config.loss_name == "brain_masked_peak_weighted_mse":
+        return f"Brain-masked peak-weighted MSE (peak_weight={config.peak_weight:g})"
+    return config.loss_name
+
+
 def plot_learning_curves(
     metrics: pd.DataFrame,
     *,
     first_epoch: int = 2,
     title: str | None = None,
+    config: TrainConfig | None = None,
     output_path: Path | str | None = None,
 ) -> Figure:
-    """Plot train/val MSE and Pearson curves from epoch 2 onward."""
+    """Plot train/val loss and Pearson curves from epoch 2 onward."""
     if "epoch" in metrics:
         metrics = metrics.loc[metrics["epoch"] >= first_epoch]
+    train_loss_col = "train/loss" if "train/loss" in metrics.columns else "train/mse"
+    val_loss_col = "val/loss" if "val/loss" in metrics.columns else "val/mse"
     train_metrics = (
-        metrics.dropna(subset=["train/mse"]).sort_values("epoch")
-        if "train/mse" in metrics.columns
+        metrics.dropna(subset=[train_loss_col]).sort_values("epoch")
+        if train_loss_col in metrics.columns
         else metrics.iloc[0:0]
     )
     validation_metrics = (
-        metrics.dropna(subset=["val/mse"]).sort_values("epoch")
-        if "val/mse" in metrics.columns
+        metrics.dropna(subset=[val_loss_col]).sort_values("epoch")
+        if val_loss_col in metrics.columns
         else metrics.iloc[0:0]
     )
     fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharex=True)
 
     if not train_metrics.empty:
-        axes[0].plot(train_metrics["epoch"], train_metrics["train/mse"], label="train")
+        axes[0].plot(
+            train_metrics["epoch"], train_metrics[train_loss_col], label="train"
+        )
     if not validation_metrics.empty:
         axes[0].plot(
-            validation_metrics["epoch"], validation_metrics["val/mse"], label="validation"
+            validation_metrics["epoch"],
+            validation_metrics[val_loss_col],
+            label="validation",
         )
-        best_mse_row = validation_metrics.loc[validation_metrics["val/mse"].idxmin()]
+        best_loss_row = validation_metrics.loc[
+            validation_metrics[val_loss_col].idxmin()
+        ]
         axes[0].axvline(
-            best_mse_row["epoch"],
+            best_loss_row["epoch"],
             color="0.35",
             linestyle="--",
             linewidth=1,
-            label=f"best val MSE (epoch {int(best_mse_row['epoch'])})",
+            label=f"best val loss (epoch {int(best_loss_row['epoch'])})",
         )
-        mse_values = [float(validation_metrics["val/mse"].max())]
+        loss_values = [float(validation_metrics[val_loss_col].max())]
         if not train_metrics.empty:
-            mse_values.append(float(train_metrics["train/mse"].max()))
-        if max(mse_values) > 0:
-            axes[0].set_ylim(0, max(mse_values) * 1.35)
+            loss_values.append(float(train_metrics[train_loss_col].max()))
+        if max(loss_values) > 0:
+            axes[0].set_ylim(0, max(loss_values) * 1.35)
     axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("MSE")
-    axes[0].set_title("Mean squared error")
+    axes[0].set_ylabel("Loss")
+    axes[0].set_title(format_loss_title(config))
     if axes[0].get_legend_handles_labels()[0]:
         axes[0].legend(fontsize=8)
 

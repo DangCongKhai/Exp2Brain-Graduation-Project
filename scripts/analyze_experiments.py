@@ -226,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
                 metrics_path = find_latest_metrics_csv(run_dir)
                 if metrics_path is not None:
                     figure = plot_learning_curves(
-                        load_experiment_metrics(metrics_path), title=experiment_name,
+                        load_experiment_metrics(metrics_path),
+                        title=experiment_name,
+                        config=config,
                         output_path=analysis_dir / "learning_curves.png",
                     )
                     plt.close(figure)
