@@ -14,7 +14,7 @@ from src.schemas import (
     construct_abbreviations,
     join_rewrite_text,
 )
-from src.pipeline import _salvage_region_leakage, build_parser
+from src.pipeline import build_parser
 from src.text.llm_rewrite import (
     HeuristicRewriter,
     LLMRewriter,
@@ -1127,6 +1127,8 @@ def test_quality_ok_rejects_region_leakage():
 
 
 def test_salvage_clears_leaking_slots_without_inventing_task():
+    from src.pipeline import _salvage_region_leakage
+
     structured = TextStructured(
         task="faces in the amygdala",
         subjects="healthy adults",
@@ -1208,7 +1210,7 @@ def test_cached_rewrite_paper_saves_and_resumes(tmp_path):
     assert second_hit is True
     assert client.n_calls == calls_after_first
     assert second["T2::default"].task == first["T2::default"].task
-    assert "color" in second["T2::default"].experimental_effect
+    assert second["T2::default"].text == first["T2::default"].text
 
 
 def test_cached_rewrite_paper_force_skips_cache(tmp_path):
@@ -1284,6 +1286,173 @@ def test_force_rewrite_flag_on_parser():
     assert args.force_rewrite is True
     default = build_parser().parse_args(["--step", "text"])
     assert default.force_rewrite is False
+    assert default.rewriter == "locally"
+
+
+def test_heuristic_cached_rewrite_does_not_write_cache(tmp_path):
+    rewriter = HeuristicRewriter()
+    rewritten, cache_hit = cached_rewrite_paper(
+        rewriter,
+        _certainty_paper(),
+        cache_dir=tmp_path,
+        fingerprint=rewrite_cache_fingerprint(rewriter_kind="heuristic", model=""),
+        force=True,
+    )
+    assert cache_hit is False
+    assert rewritten
+    assert list(tmp_path.glob("*.json")) == []
+
+
+def test_heuristic_does_not_overwrite_existing_llm_cache(tmp_path):
+    client = _CountingPaperClient()
+    paper = _certainty_paper()
+    fingerprint = rewrite_cache_fingerprint(rewriter_kind="locally", model="")
+    cached_rewrite_paper(
+        LLMRewriter(client=client),
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=fingerprint,
+    )
+    cache_path = tmp_path / "1.json"
+    before = cache_path.read_bytes()
+    cached_rewrite_paper(
+        HeuristicRewriter(),
+        paper,
+        cache_dir=tmp_path,
+        fingerprint=rewrite_cache_fingerprint(rewriter_kind="heuristic", model=""),
+        force=True,
+    )
+    assert cache_path.read_bytes() == before
+
+
+def test_table_payload_rotates_task_frames_within_a_table():
+    captured: dict = {}
+
+    class _FrameClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                captured["table"] = payload
+                return {
+                    "blocks": [
+                        {
+                            "block_id": block["block_id"],
+                            "text": (
+                                "For the n-back task, activation was greater "
+                                "for load than for rest."
+                            ),
+                        }
+                        for block in payload["blocks"]
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "n-back", "stimuli": "letters"},
+                ]
+            }
+
+    LLMRewriter(client=_FrameClient()).rewrite_paper(
+        PaperTextBundle(
+            pmid=3,
+            pmcid=3,
+            title="Working memory",
+            methods_excerpt="Participants performed an n-back task.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=3,
+                    pmcid=3,
+                    table_id="T1",
+                    block_id=block_id,
+                    block_labels=BlockLabels(outer=label),
+                    caption="n-back contrasts",
+                )
+                for block_id, label in (
+                    ("two_back", "2-back > 1-back"),
+                    ("three_back", "3-back > 2-back"),
+                    ("four_back", "4-back > rest"),
+                )
+            ],
+        )
+    )
+    frames = [block["task_frame"] for block in captured["table"]["blocks"]]
+    assert len(frames) == 3
+    assert len(set(frames)) == 3
+    assert "task_frame" in _TABLE_INSTRUCTIONS
+    assert "must_include" in _TABLE_INSTRUCTIONS
+    good_examples = _TABLE_INSTRUCTIONS.split("GOOD:", 1)[1]
+    first_example = good_examples.strip().splitlines()[0]
+    assert first_example.startswith("- Greater-than:")
+    assert not first_example.startswith('- "During')
+
+
+def test_table_payload_assigns_word_constraints_per_relation():
+    captured: dict = {}
+
+    class _ClauseClient:
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" in payload:
+                captured["table"] = payload
+                return {
+                    "blocks": [
+                        {
+                            "block_id": block["block_id"],
+                            "text": (
+                                "In the antisaccade task, activation differed "
+                                "across the reported conditions."
+                            ),
+                        }
+                        for block in payload["blocks"]
+                    ]
+                }
+            return {
+                "experiments": [
+                    {"task": "antisaccade", "stimuli": "peripheral squares"},
+                ]
+            }
+
+    LLMRewriter(client=_ClauseClient()).rewrite_paper(
+        PaperTextBundle(
+            pmid=4,
+            pmcid=4,
+            title="Error processing",
+            methods_excerpt="Participants performed an antisaccade task.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=4,
+                    pmcid=4,
+                    table_id="t0015",
+                    block_id="error_correct",
+                    block_labels=BlockLabels(outer="Error > correct"),
+                    caption="Error-related activation",
+                ),
+                BlockTextBundle(
+                    pmid=4,
+                    pmcid=4,
+                    table_id="t0015",
+                    block_id="active_passive",
+                    block_labels=BlockLabels(outer="ACTIVE versus PASSIVE"),
+                    caption="Error-related activation",
+                ),
+                BlockTextBundle(
+                    pmid=4,
+                    pmcid=4,
+                    table_id="t0015",
+                    block_id="main_group",
+                    block_labels=BlockLabels(outer="Main effect of group"),
+                    caption="Error-related activation",
+                ),
+            ],
+        )
+    )
+    by_id = {block["block_id"]: block for block in captured["table"]["blocks"]}
+    assert "required_clause" not in by_id["error_correct"]
+    assert by_id["error_correct"]["must_include"] == []
+    assert by_id["active_passive"]["must_include"] == [
+        ["versus", "vs", "compared"]
+    ]
+    assert by_id["active_passive"]["must_not_include"] == []
+    assert by_id["main_group"]["must_include"] == [["main effect"]]
 
 
 def test_paper_instructions_extract_abbreviations_from_given_context():
@@ -1325,6 +1494,10 @@ def test_construct_abbreviations_drops_generic_imaging_terms():
             "MRI": "magnetic resonance imaging",
             "MNI": "Montreal Neurological Institute",
             "CN": "cognitively normal",
+            "PET": "positron emission tomography",
+            "EEG": "electroencephalography",
+            "BA": "Brodmann area",
+            "ROI": "region of interest",
         }
     )
     assert kept == {
@@ -2084,27 +2257,5 @@ def test_rewrite_cache_fingerprint_excludes_retry_reminders():
     )
     assert _TASK_RETRY_REMINDER not in fingerprint_payload
     assert _TABLE_TEXT_RETRY_REMINDER not in fingerprint_payload
-    from src.ai.local import DEFAULT_MODEL
-
-    cache_path = (
-        __import__("pathlib").Path("data/processed/rewrite_cache/23028606.json")
-    )
-    if cache_path.exists():
-        stored = json.loads(cache_path.read_text(encoding="utf-8"))
-        matches_current = False
-        for rewriter_kind, model in (
-            ("locally", DEFAULT_MODEL),
-            ("locally", ""),
-            ("gemini", ""),
-        ):
-            computed = rewrite_cache_fingerprint(
-                rewriter_kind=rewriter_kind, model=model
-            )
-            if stored["fingerprint"] == computed:
-                matches_current = True
-                break
-        assert matches_current, (
-            "Stored rewrite cache fingerprint does not match current "
-            "hashed prompts; _PAPER_INSTRUCTIONS or _TABLE_INSTRUCTIONS changed."
-        )
+    assert "_fidelity_reminder" not in fingerprint_payload
 

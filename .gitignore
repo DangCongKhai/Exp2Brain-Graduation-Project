@@ -46,4 +46,12 @@ data/processed/table_inventory.jsonl
 data/processed/text_metrics.json
 data/processed/text_rejected.jsonl
 data/processed/work_queue.jsonl
+data/processed/fidelity_failures.jsonl
+data/processed/nonpeak_coordinate_tables.jsonl
 data/external/
+data/processed/paraphrase_cache/
+data/processed/paraphrase_metrics.json
+
+
+# Ignore log
+*.log

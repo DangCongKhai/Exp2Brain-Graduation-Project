@@ -1,0 +1,564 @@
+"""Relation records and sentence checks for table rewrites."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+
+from src.schemas import BlockLabels, BlockRelation, MapKind, RelationKind
+from src.tables.coords import normalize_text
+from src.tables.label_patterns import spaced_condition_contrast, strip_stats_clauses
+
+_CONTRAST = re.compile(
+    r"(?i)(?P<left>[A-Za-z0-9][^<>]{0,80}?)\s*"
+    r"(?P<op>>|<|≥|≤|>=|<=|vs\.?|versus|\bminus\b|"
+    r"compared\s+to|compared\s+with)\s*"
+    r"(?P<right>[A-Za-z0-9][^<>]{0,40})"
+)
+_MAIN_EFFECT = re.compile(r"(?i)\bmain\s+effects?\s+of\s+(.+)")
+_ASSOCIATION = re.compile(
+    r"(?i)\b(?:correlat\w*\s+with|associated\s+with)\s+"
+    r"(?:higher\s+|lower\s+)?(.+?)\s+scores?\b"
+)
+_ASSOCIATION_WORD = re.compile(r"(?i)\b(correlat\w*|associated\s+with|covar\w*)\b")
+_CONNECTIVITY = re.compile(
+    r"(?i)\b(psychophysiological|\bppi\b|connectivity)\b"
+)
+_SEED = re.compile(
+    r"(?i)(?:with|from)\s+(?:the\s+)?([A-Za-z][\w\-]+)\s+(?:cluster|seed)"
+)
+_ANOVA = re.compile(r"(?i)\b(anova|main\s+effects?\s+of)\b")
+_STOP_WORDS = {
+    "a",
+    "an",
+    "the",
+    "of",
+    "in",
+    "on",
+    "for",
+    "to",
+    "from",
+    "with",
+    "during",
+    "between",
+    "and",
+    "or",
+    "by",
+    "showing",
+    "greater",
+    "activation",
+    "regions",
+    "brain",
+    "effect",
+    "main",
+    "condition",
+    "conditions",
+    "task",
+    "versus",
+    "within",
+    "inside",
+    "across",
+    "among",
+}
+_GREATER_WORDS = ("greater", "higher", "more", ">")
+_LESS_WORDS = ("less", "lower", "<")
+_VERSUS_WORDS = ("versus", "vs", "compared")
+_OPERATOR_WORDS = {
+    ">": _GREATER_WORDS,
+    "<": _LESS_WORDS,
+    "vs": _VERSUS_WORDS,
+    "minus": ("minus",),
+}
+_HEMISPHERE_TOKENS = {"rh", "lh", "left", "right"}
+_GLUED_CONDITION_ENDINGS = ("baseline", "control", "action", "rest", "task")
+_TASK_FRAMES = (
+    ("During the {task}, {clause}.", "{clause} during the {task}."),
+    ("In the {task}, {clause}.", "{clause} in the {task}."),
+    ("For the {task}, {clause}.", "{clause} for the {task}."),
+    (
+        "While performing the {task}, {clause}.",
+        "{clause} while performing the {task}.",
+    ),
+)
+
+
+def assigned_task_frame(table_id: str, block_index: int) -> str:
+    """Pick one task-frame template for a block inside a table.
+
+    Args:
+        table_id (str): Table id. The same table always starts at the same frame.
+        block_index (int): Position of the block inside that table.
+
+    Returns:
+        str: A leading or trailing ``_TASK_FRAMES`` template.
+        Consecutive blocks in one table do not share the same stem.
+    """
+    digest = int(hashlib.sha256(table_id.encode("utf-8")).hexdigest()[:8], 16)
+    slot = digest + max(0, block_index)
+    leading, trailing = _TASK_FRAMES[slot % len(_TASK_FRAMES)]
+    task_last = (slot % 2) == 1
+    if task_last:
+        return trailing
+    return leading
+
+
+def required_relation_clause(relation: BlockRelation) -> str:
+    """Pick one literal fallback clause for a relation.
+
+    Args:
+        relation (BlockRelation): Question built from the block label.
+
+    Returns:
+        str: One clause from ``_relation_clauses``. Used when the model
+        sentence fails fidelity. Call 2 does not paste this clause.
+    """
+    clauses = _relation_clauses(relation)
+    digest = _relation_digest(relation)
+    return clauses[(digest // 4) % len(clauses)]
+
+
+def relation_word_constraints(
+    relation: BlockRelation,
+) -> tuple[list[list[str]], list[str]]:
+    """Soft cue words for Call 2. Not used to fail a sentence.
+
+    Args:
+        relation (BlockRelation): Question built from the block label.
+
+    Returns:
+        tuple[list[list[str]], list[str]]: ``(must_include, must_not_include)``.
+        ``must_not_include`` is always empty. Condition names can contain
+        words such as ``less`` or ``higher``, so those are never banned.
+        ``must_include`` stays a soft prompt hint only.
+    """
+    must_include: list[list[str]] = []
+    if (
+        relation.relation_kind == RelationKind.DIRECTIONAL_CONTRAST
+        and relation.operator == "vs"
+    ):
+        must_include.append(["versus", "vs", "compared"])
+    elif relation.relation_kind == RelationKind.MAIN_EFFECT:
+        must_include.append(["main effect"])
+    elif relation.relation_kind == RelationKind.ASSOCIATION:
+        must_include.append(["associated with", "correlat", "covar"])
+    if relation.map_kind == MapKind.CONNECTIVITY:
+        must_include.append(["connectivity", "PPI", "psychophysiological"])
+    return must_include, []
+
+
+def build_block_relation(
+    block_labels: BlockLabels | dict | None,
+    caption: str | None,
+) -> BlockRelation:
+    """Build the statistical question for one block.
+
+    Args:
+        block_labels (BlockLabels | dict | None): Parsed outer and inner labels.
+        caption (str | None): Table caption. Used when the label has no operator.
+
+    Returns:
+        BlockRelation: Direction, association, main effect, or unspecified.
+        A label operator wins over the caption.
+    """
+    outer, inner = _label_parts(block_labels)
+    label = _preferred_label(outer, inner)
+    caption_text = normalize_text(caption)
+    source_label = label or _short_text(caption_text)
+    map_kind = (
+        MapKind.CONNECTIVITY
+        if _CONNECTIVITY.search(f"{label} {caption_text}")
+        else MapKind.ACTIVATION
+    )
+    seed_match = _SEED.search(caption_text)
+    seed = seed_match.group(1) if seed_match else ""
+
+    parsed = _parse_contrast(label) if label else None
+    if parsed is None and label:
+        spaced = spaced_condition_contrast(label)
+        if spaced is not None:
+            left, right, _alias = spaced
+            parsed = (left, "minus", right)
+    if parsed is not None:
+        left, operator, right = parsed
+        return BlockRelation(
+            relation_kind=RelationKind.DIRECTIONAL_CONTRAST,
+            left=left,
+            right=right,
+            operator=operator,
+            map_kind=map_kind,
+            seed=seed,
+            source_label=source_label,
+        )
+
+    if label and _MAIN_EFFECT.search(label) and _parse_contrast(label) is None:
+        return BlockRelation(
+            relation_kind=RelationKind.MAIN_EFFECT,
+            factor=_main_effect_factor(label),
+            map_kind=map_kind,
+            seed=seed,
+            source_label=source_label,
+        )
+
+    association = _ASSOCIATION.search(caption_text) if caption_text else None
+    caption_contrast = _parse_contrast(caption_text) if caption_text else None
+    if association is not None and caption_contrast is None:
+        covariates = _split_covariates(association.group(1))
+        return BlockRelation(
+            relation_kind=RelationKind.ASSOCIATION,
+            covariates=covariates,
+            map_kind=map_kind,
+            seed=seed,
+            source_label=source_label,
+        )
+    if caption_contrast is not None:
+        left, operator, right = caption_contrast
+        return BlockRelation(
+            relation_kind=RelationKind.DIRECTIONAL_CONTRAST,
+            left=left,
+            right=right,
+            operator=operator,
+            map_kind=map_kind,
+            seed=seed,
+            source_label=source_label,
+        )
+    if caption_text and _ANOVA.search(caption_text):
+        return BlockRelation(
+            relation_kind=RelationKind.MAIN_EFFECT,
+            factor=_main_effect_factor(caption_text),
+            map_kind=map_kind,
+            seed=seed,
+            source_label=source_label,
+        )
+    if caption_text:
+        spaced = spaced_condition_contrast(caption_text)
+        if spaced is not None:
+            left, right, _alias = spaced
+            return BlockRelation(
+                relation_kind=RelationKind.DIRECTIONAL_CONTRAST,
+                left=left,
+                right=right,
+                operator="minus",
+                map_kind=map_kind,
+                seed=seed,
+                source_label=source_label,
+            )
+    return BlockRelation(
+        map_kind=map_kind,
+        seed=seed,
+        source_label=source_label,
+    )
+
+
+def relation_signature(relation: BlockRelation) -> tuple[str, ...]:
+    """Return the fields that make two block questions different."""
+    covariates = tuple(name.lower() for name in relation.covariates)
+    return (
+        relation.relation_kind.value,
+        relation.left.lower(),
+        relation.right.lower(),
+        relation.operator,
+        relation.map_kind.value,
+        relation.factor.lower(),
+        relation.seed.lower(),
+        relation.source_label.lower(),
+        ",".join(covariates),
+    )
+
+
+def relation_fidelity(
+    sentence: str,
+    relation: BlockRelation,
+    *,
+    abbreviations: dict[str, str] | None = None,
+    label_text: str = "",
+) -> tuple[bool, str]:
+    """Check that a rewritten sentence is non-empty.
+
+    Keyword bans and required phrases are not enforced. Condition names such
+    as ``less well-learned`` or ``higher impulsivity`` may contain direction
+    words without claiming a greater/less contrast.
+
+    Args:
+        sentence (str): Rewritten block sentence.
+        relation (BlockRelation): Unused. Kept for call sites.
+        abbreviations (dict[str, str] | None): Unused. Kept for call sites.
+        label_text (str): Unused. Kept for call sites.
+
+    Returns:
+        tuple[bool, str]: ``(ok, reason)``. Only an empty sentence fails.
+    """
+    del relation, abbreviations, label_text
+    text = normalize_text(sentence)
+    if not text:
+        return False, "empty"
+    return True, "ok"
+
+
+def literal_relation_sentence(task: str, relation: BlockRelation) -> str:
+    """Render a relation record without asking the model again.
+
+    Args:
+        task (str): Paradigm name from Call 1.
+        relation (BlockRelation): Question to render.
+
+    Returns:
+        str: One sentence that keeps the operator or the question type.
+        The task phrase opens the sentence or closes it. The same relation
+        always picks the same wording.
+    """
+    task_text = normalize_text(task) or "The experiment"
+    digest = _relation_digest(relation)
+    clause = required_relation_clause(relation)
+    task_last = ((digest // 16) % 2) == 1
+    if _task_contains_side(task_text, relation):
+        task_last = True
+    if task_text == "The experiment":
+        if task_last:
+            return f"{_capitalize_clause(clause)} in the experiment."
+        return f"In the experiment, {clause}."
+    leading, trailing = _TASK_FRAMES[digest % len(_TASK_FRAMES)]
+    if task_last:
+        return trailing.format(task=task_text, clause=_capitalize_clause(clause))
+    return leading.format(task=task_text, clause=clause)
+
+
+def _label_parts(block_labels: BlockLabels | dict | None) -> tuple[str, str]:
+    if block_labels is None:
+        return "", ""
+    if isinstance(block_labels, BlockLabels):
+        return block_labels.outer or "", block_labels.inner or ""
+    return (
+        str(block_labels.get("outer") or ""),
+        str(block_labels.get("inner") or ""),
+    )
+
+
+def _preferred_label(outer: str, inner: str) -> str:
+    outer_text = normalize_text(outer)
+    inner_text = normalize_text(inner)
+    if inner_text and (_parse_contrast(inner_text) or spaced_condition_contrast(inner_text)):
+        return inner_text
+    if outer_text and (_parse_contrast(outer_text) or spaced_condition_contrast(outer_text)):
+        return outer_text
+    return inner_text or outer_text
+
+
+def _side_has_letters(name: str) -> bool:
+    return bool(name) and bool(re.search(r"[A-Za-z]", name))
+
+
+def _parse_contrast(text: str) -> tuple[str, str, str] | None:
+    """Pick the contrast operator whose two sides name conditions.
+
+    Args:
+        text (str): Label or caption fragment, which may end in a p-value.
+
+    Returns:
+        tuple[str, str, str] | None: ``(left, operator, right)``. A trailing
+        ``p < 0.05`` is ignored so it cannot replace the real contrast.
+    """
+    if not text:
+        return None
+    cleaned = strip_stats_clauses(text)
+    for candidate in reversed(list(_CONTRAST.finditer(cleaned))):
+        left = _condition_name(candidate.group("left"), from_end=True)
+        right = _condition_name(candidate.group("right"), from_end=False)
+        if _side_has_letters(left) and _side_has_letters(right):
+            return left, _normalize_operator(candidate.group("op")), right
+    return None
+
+
+def _normalize_operator(raw: str) -> str:
+    token = raw.lower().strip()
+    if token in {">", ">=", "≥"}:
+        return ">"
+    if token in {"<", "<=", "≤"}:
+        return "<"
+    if token == "minus":
+        return "minus"
+    return "vs"
+
+
+def _condition_name(side: str, *, from_end: bool) -> str:
+    side = re.sub(r"\([^)]*\)", " ", side)
+    side = side.split(",")[0]
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9+\-]*", side)
+    expanded: list[str] = []
+    for word in words:
+        expanded.extend(_split_glued_condition_token(word))
+    if from_end:
+        expanded = list(reversed(expanded))
+    kept: list[str] = []
+    for word in expanded:
+        if word.lower() in _STOP_WORDS:
+            if kept:
+                break
+            continue
+        kept.append(word)
+        if len(kept) == 4:
+            break
+    if from_end:
+        kept.reverse()
+    return " ".join(_drop_edge_hemisphere(kept))
+
+
+def _split_glued_condition_token(word: str) -> list[str]:
+    """Split a lowercase token glued onto a condition name.
+
+    Args:
+        word (str): One token from a contrast side.
+
+    Returns:
+        list[str]: ``effect`` and ``action`` for ``effectaction``. A mixed-case
+        token is left whole.
+    """
+    if not word.islower():
+        return [word]
+    for ending in _GLUED_CONDITION_ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            return [word[: -len(ending)], word[-len(ending) :]]
+    return [word]
+
+
+def _drop_edge_hemisphere(words: list[str]) -> list[str]:
+    """Drop a leading or trailing hemisphere token when a condition remains."""
+    cleaned = list(words)
+    if len(cleaned) >= 2 and cleaned[-1].lower() in _HEMISPHERE_TOKENS:
+        cleaned.pop()
+    if len(cleaned) >= 2 and cleaned[0].lower() in _HEMISPHERE_TOKENS:
+        cleaned.pop(0)
+    return cleaned
+
+
+def _main_effect_factor(text: str) -> str:
+    cleaned = strip_stats_clauses(text)
+    without_parens = re.sub(r"\([^)]*\)", " ", cleaned)
+    match = _MAIN_EFFECT.search(without_parens)
+    if match is None:
+        return "the experimental factors"
+    factor = re.split(r"[.;]", match.group(1))[0]
+    factor = re.sub(r"(?i)\s*controlling\s+for\s+.*$", "", factor)
+    factor = factor.replace(",", " ")
+    factor = re.sub(r"\s+", " ", factor).strip(" ,")
+    return factor or "the experimental factors"
+
+
+def _split_covariates(phrase: str) -> list[str]:
+    parts = re.split(r"(?i)\s+and\s+|\s*,\s*", phrase)
+    names = [re.sub(r"\s+", " ", part).strip(" .") for part in parts]
+    return [name for name in names if name]
+
+
+def _short_text(text: str) -> str:
+    words = text.split()[:12]
+    return " ".join(words).strip(" .")
+
+
+def fidelity_missing_fragment(
+    sentence: str,
+    relation: BlockRelation,
+    *,
+    abbreviations: dict[str, str] | None = None,
+    label_text: str = "",
+) -> str:
+    """Name why a sentence failed fidelity.
+
+    Args:
+        sentence (str): Rewritten block sentence.
+        relation (BlockRelation): Unused. Kept for call sites.
+        abbreviations (dict[str, str] | None): Unused. Kept for call sites.
+        label_text (str): Unused. Kept for call sites.
+
+    Returns:
+        str: ``empty`` when the sentence is blank, otherwise empty string.
+    """
+    ok, reason = relation_fidelity(
+        sentence,
+        relation,
+        abbreviations=abbreviations,
+        label_text=label_text,
+    )
+    if ok:
+        return ""
+    return reason or "text"
+
+
+def _relation_clauses(relation: BlockRelation) -> list[str]:
+    noun = _measured_noun(relation)
+    left = relation.left
+    right = relation.right
+    if relation.relation_kind == RelationKind.MAIN_EFFECT:
+        factor = relation.factor or "the experimental factor"
+        if relation.map_kind == MapKind.CONNECTIVITY:
+            return [f"{noun} showed a main effect of {factor}"]
+        return [f"there was a main effect of {factor}"]
+    if relation.relation_kind == RelationKind.ASSOCIATION:
+        names = " and ".join(relation.covariates) or "the reported measures"
+        return [f"{noun} was associated with {names}"]
+    if left and right and relation.operator == ">":
+        return [
+            f"{noun} was greater for {left} than for {right}",
+            f"{left} showed greater {noun} than {right}",
+            f"{noun} was higher for {left} than for {right}",
+        ]
+    if left and right and relation.operator == "<":
+        return [
+            f"{noun} was less for {left} than for {right}",
+            f"{noun} was lower for {left} than for {right}",
+        ]
+    if left and right and relation.operator == "vs":
+        if relation.map_kind == MapKind.CONNECTIVITY:
+            return [
+                f"{noun} was compared between {left} and {right}",
+                f"the comparison of {noun} was {left} versus {right}",
+            ]
+        return [
+            f"{noun} was compared between {left} and {right}",
+            f"the comparison was {left} versus {right}",
+        ]
+    if left and right and relation.operator == "minus":
+        if relation.map_kind == MapKind.CONNECTIVITY:
+            return [f"{noun} was {left} minus {right}"]
+        return [f"the map was {left} minus {right}"]
+    if relation.source_label:
+        return [relation.source_label]
+    return ["the reported contrast"]
+
+
+def _measured_noun(relation: BlockRelation) -> str:
+    if relation.map_kind != MapKind.CONNECTIVITY:
+        return "activation"
+    seed = relation.seed or "unknown seed"
+    if seed.lower().startswith("the "):
+        return f"connectivity with {seed}"
+    return f"connectivity with the {seed}"
+
+
+def _relation_digest(relation: BlockRelation) -> int:
+    payload = "|".join(
+        [
+            relation.relation_kind.value,
+            relation.left,
+            relation.operator,
+            relation.right,
+            relation.map_kind.value,
+            relation.seed,
+            relation.factor,
+            ",".join(relation.covariates),
+        ]
+    )
+    return int(hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12], 16)
+
+
+def _task_contains_side(task: str, relation: BlockRelation) -> bool:
+    lowered = task.lower()
+    for side in (relation.left, relation.right):
+        if side and side.lower() in lowered:
+            return True
+    return False
+
+
+def _capitalize_clause(clause: str) -> str:
+    if not clause:
+        return clause
+    return clause[0].upper() + clause[1:]

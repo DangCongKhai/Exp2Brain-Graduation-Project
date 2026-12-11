@@ -50,3 +50,39 @@ def mean_pearson_correlation(
     brain_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return pearson_correlations(prediction, target, brain_mask).mean()
+
+
+def differentiable_mean_pearson_correlation(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    brain_mask: torch.Tensor | None = None,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Mean masked Pearson correlation with a finite gradient on flat maps.
+
+    Evaluation uses ``pearson_correlations_with_validity``, which drops
+    undefined correlations. This helper is for the training loss: a constant
+    prediction keeps a non-zero denominator so backpropagation stays finite.
+
+    Args:
+        prediction (torch.Tensor): Predicted maps, shape ``(batch, ...)``.
+        target (torch.Tensor): Target maps, same shape as ``prediction``.
+        brain_mask (torch.Tensor | None): Optional brain voxel mask.
+        eps (float): Stabilizer added inside each standard deviation.
+
+    Returns:
+        torch.Tensor: Scalar mean correlation over the batch.
+    """
+    pred = prediction.reshape(prediction.shape[0], -1)
+    tgt = target.reshape(target.shape[0], -1)
+    if brain_mask is not None:
+        keep = brain_mask.reshape(-1) > 0
+        pred = pred[:, keep]
+        tgt = tgt[:, keep]
+    pred = pred - pred.mean(dim=1, keepdim=True)
+    tgt = tgt - tgt.mean(dim=1, keepdim=True)
+    numerator = (pred * tgt).sum(dim=1)
+    denominator = torch.sqrt((pred * pred).sum(dim=1) + eps) * torch.sqrt(
+        (tgt * tgt).sum(dim=1) + eps
+    )
+    return (numerator / denominator).mean()

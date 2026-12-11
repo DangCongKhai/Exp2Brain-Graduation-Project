@@ -10,3 +10,4 @@ pmid,table_id,reason
 22738125,T4,Rounding mismatch in both NQ and parser
 25583608,t0015,Ignore one additional peak
 23251704,pone-0052267-t001,NQ extracts wrong coordinates
+17389911,pone-0000320-t003,NQ misses 1 record

@@ -51,6 +51,34 @@ def _element_text(
     return text
 
 
+def _section_body_text(
+    section: etree._Element,
+    *,
+    max_chars: int | None = None,
+) -> str:
+    """Read a section without copying its own title into the body.
+
+    Args:
+        section (etree._Element): One JATS ``<sec>``.
+        max_chars (int | None): Optional truncation length.
+
+    Returns:
+        str: Paragraph and nested-section text. The section's own ``<title>``
+        is omitted, so a heading is not glued to the first sentence.
+    """
+    parts: list[str] = []
+    for child in section:
+        if _local_tag_name(child.tag) == "title":
+            continue
+        text = _element_text(child)
+        if text:
+            parts.append(text)
+    text = " ".join(parts)
+    if max_chars is not None and len(text) > max_chars:
+        return text[:max_chars].rstrip() + "…"
+    return text
+
+
 def _section_title(section: etree._Element) -> str:
     for child in section:
         if _local_tag_name(child.tag) == "title":
@@ -232,14 +260,14 @@ def extract_methods_chunks(article_path: Path | str) -> dict:
                     chunks.append(
                         {
                             "title": child_title,
-                            "text": _element_text(child, max_chars=4000),
+                            "text": _section_body_text(child, max_chars=4000),
                         }
                     )
             else:
                 chunks.append(
                     {
                         "title": _section_title(section),
-                        "text": _element_text(section, max_chars=6000),
+                        "text": _section_body_text(section, max_chars=6000),
                     }
                 )
     elif body is not None:

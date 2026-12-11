@@ -123,3 +123,12 @@ def test_resolve_comparison_cell_label_keeps_named_conditions():
 def test_cluster_index_is_chrome():
     assert classify_banner_label("Cluster 1") == BannerKind.CLUSTER
     assert is_chrome_label("Cluster 1")
+
+
+def test_statistic_cells_are_not_map_labels():
+    for text in ("Inf \u204e\u204e", "3.6; 91", "(ns)", "-4.21", "p < 0.001"):
+        assert classify_banner_label(text) == BannerKind.STATISTIC
+        assert resolve_comparison_cell_label(text) is None
+        assert is_chrome_label(text)
+    assert classify_banner_label("Year 5 vs. baseline") == BannerKind.CONTRAST
+    assert classify_banner_label("SMA") == BannerKind.ANATOMY

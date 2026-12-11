@@ -5,7 +5,7 @@ from lxml import etree
 from src.ai.base import TokenUsage, UsageMeter
 from src.pipeline import _resolve_provider, build_parser
 from src.schemas import ValidationStatus
-from src.tables.coords import detect_coordinate_space
+from src.tables.coords import detect_coordinate_space, reported_coordinate_space
 from src.tables.llm_coord_space import (
     extract_coordinate_space,
     load_pubget_coordinate_spaces,
@@ -69,6 +69,32 @@ def test_detect_coordinate_space_both_spaces_is_unknown():
             "Talairach coordinates after conversion from MNI152."
         )
         == "unknown"
+    )
+
+
+def test_reported_space_talairach_after_mni_overrides_both_names():
+    note = (
+        "Coordinates are Talairach after transforming from MNI."
+    )
+    assert detect_coordinate_space(note) == "unknown"
+    assert reported_coordinate_space(note) == "Talairach"
+    assert (
+        reported_coordinate_space(
+            "Talairach coordinates after conversion from MNI152."
+        )
+        == "Talairach"
+    )
+    assert (
+        reported_coordinate_space(
+            "Peaks were transformed from Talairach into MNI space."
+        )
+        == "MNI"
+    )
+    assert (
+        reported_coordinate_space(
+            "Images were normalized to MNI space."
+        )
+        == ""
     )
 
 

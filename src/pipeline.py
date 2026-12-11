@@ -17,6 +17,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from tqdm import tqdm
 
+from src.ai import get_json_client
 from src.ai.base import TokenUsage, UsageMeter
 from src.ids import load_pmcid_paths, resolve_article_paths
 from src.inventory import (
@@ -34,7 +35,7 @@ from src.schemas import (
     PaperTextBundle,
     ValidationStatus,
 )
-from src.tables.coords import detect_coordinate_space
+from src.tables.coords import detect_coordinate_space, reported_coordinate_space
 from src.tables.llm_coord_space import (
     coord_space_cache_fingerprint,
     coord_space_cache_key,
@@ -54,6 +55,7 @@ from src.tables.llm_structure import (
     structure_cache_fingerprint,
     structure_cache_key,
 )
+from src.tables.target_role import classify_target_role, partition_by_target_role
 from src.tables.parse_blocks import (
     iter_extracted_tables,
     parse_table_element,
@@ -68,6 +70,10 @@ from src.tables.validate import (
     write_quarantine,
 )
 from src.text.extract_methods import cache_methods, extract_results_mentions
+from src.text.paraphrase import (
+    paraphrase_blocks_cached,
+    paraphrase_cache_fingerprint,
+)
 from src.text.llm_rewrite import (
     block_text_key,
     flatten_text,
@@ -87,7 +93,7 @@ def _resolve_provider(args: argparse.Namespace, keyword: str) -> str:
     if explicit:
         return explicit
     if keyword == "llm_provider":
-        rewriter = getattr(args, "rewriter", "heuristic")
+        rewriter = getattr(args, "rewriter", "locally")
         if rewriter in {"gemini", "locally"}:
             return rewriter
         if rewriter in {"openai", "local"}:
@@ -139,6 +145,7 @@ def _parsed_block_record(
         "table_notes": table_notes,
         "validation_status": validation_status,
         "granularity": granularity,
+        "target_role": classify_target_role(caption, table_notes, block_labels),
     }
 
 
@@ -245,6 +252,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
 
     status_counts: Counter[str] = Counter()
     mode_counts: Counter[str] = Counter()
+    n_demoted_single_map = 0
     n_llm_structure = 0
     n_llm_structure_exact = 0
     n_llm_structure_cache_hits = 0
@@ -496,6 +504,21 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                 update={"coordinate_space": space}
                             )
 
+            if parsed is not None:
+                reported_space = reported_coordinate_space(
+                    parsed.caption, parsed.table_notes
+                )
+                if reported_space in {"MNI", "Talairach"}:
+                    parsed = parsed.model_copy(
+                        update={"coordinate_space": reported_space}
+                    )
+
+            if parsed is not None and any(
+                trace.get("type") == "demoted_single_map"
+                for trace in parsed.row_trace
+            ):
+                n_demoted_single_map += 1
+
             status_counts[result["status"]] += 1
             if result.get("mode"):
                 mode_counts[result["mode"]] += 1
@@ -676,6 +699,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "status_counts": dict(status_counts),
         "mode_counts": dict(mode_counts),
         "n_parsed_blocks": len(parsed_records),
+        "n_demoted_single_map": n_demoted_single_map,
         "n_llm_structure": n_llm_structure,
         "n_llm_structure_exact": n_llm_structure_exact,
         "n_llm_structure_cache_hits": n_llm_structure_cache_hits,
@@ -707,6 +731,10 @@ def step_text(args: argparse.Namespace) -> None:
         / "neuroquery_data/data/data-neuroquery_version-1_termcategories.csv"
     )
     lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
+    if args.rewriter == "heuristic":
+        logger.warning(
+            "Heuristic rewriter will not write data/processed/rewrite_cache."
+        )
     rewriter = get_rewriter(args.rewriter)
     rewrite_usage_meter = UsageMeter()
 
@@ -811,6 +839,7 @@ def step_text(args: argparse.Namespace) -> None:
     )
     structured_by_key: dict[tuple[int, str, str], object] = {}
     origin_by_key: dict[tuple[int, str, str], str] = {}
+    fidelity_failures: list[dict] = []
     n_rewrite_cache_hits = 0
     n_task_title_rejected = 0
     n_task_retries = 0
@@ -823,6 +852,7 @@ def step_text(args: argparse.Namespace) -> None:
         n_task_retries += result.n_task_retries
         n_table_rewrites += result.n_table_rewrites
         n_table_name_retries += result.n_table_name_retries
+        fidelity_failures.extend(result.fidelity_failures)
         if result.usage_paper and int(result.usage_paper.get("n_calls") or 0) > 0:
             rewrite_usage_meter.add(
                 TokenUsage(
@@ -872,6 +902,7 @@ def step_text(args: argparse.Namespace) -> None:
         record = {
             **row,
             "text": text,
+            "fallback_text": structured.fallback_text,
             "text_structured": structured.model_dump(),
             "text_sources": {
                 "caption": row.get("caption"),
@@ -895,6 +926,7 @@ def step_text(args: argparse.Namespace) -> None:
 
     write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
     write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
+    write_jsonl(fidelity_failures, repo / "data/processed/fidelity_failures.jsonl")
     t2 = time.time()
     logger.info("Text step completed in %s seconds", t2 - t1)
     text_metrics = {
@@ -933,6 +965,100 @@ def _take_papers_until_blocks(
     return taken, ordered[index:]
 
 
+def _coordinate_set_key(record: dict) -> tuple[tuple[float, float, float], ...] | None:
+    """Hash a block coordinate list when it has at least three points."""
+    coordinates = record.get("coordinates") or []
+    if len(coordinates) < 3:
+        return None
+    points: list[tuple[float, float, float]] = []
+    for coordinate in coordinates:
+        if coordinate is None or len(coordinate) < 3:
+            continue
+        points.append(
+            tuple(round(float(value), 3) for value in coordinate[:3])
+        )
+    if len(points) < 3:
+        return None
+    return tuple(sorted(points))
+
+
+def _pmid_groups_sharing_coordinates(
+    by_pmid: dict[int, list[dict]],
+) -> list[list[int]]:
+    """Group papers that print the same coordinate set of at least three points.
+
+    Args:
+        by_pmid (dict[int, list[dict]]): Records already grouped by PMID.
+
+    Returns:
+        list[list[int]]: PMID groups sorted by the smallest PMID. A paper with
+        no shared set is a group of one. Single-voxel coincidences stay apart.
+    """
+    parent = {pmid: pmid for pmid in by_pmid}
+
+    def find(pmid: int) -> int:
+        while parent[pmid] != pmid:
+            parent[pmid] = parent[parent[pmid]]
+            pmid = parent[pmid]
+        return pmid
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    owners: dict[tuple[tuple[float, float, float], ...], int] = {}
+    for pmid, pmid_records in by_pmid.items():
+        for record in pmid_records:
+            key = _coordinate_set_key(record)
+            if key is None:
+                continue
+            previous = owners.get(key)
+            if previous is None:
+                owners[key] = pmid
+            else:
+                union(previous, pmid)
+    buckets: dict[int, list[int]] = defaultdict(list)
+    for pmid in by_pmid:
+        buckets[find(pmid)].append(pmid)
+    groups = [sorted(members) for members in buckets.values()]
+    groups.sort(key=lambda members: members[0])
+    return groups
+
+
+def _groups_for_pmids(
+    groups: list[list[int]],
+    pmids: list[int],
+) -> list[list[int]]:
+    """Keep group membership for PMIDs that remain after keyword filtering."""
+    remaining = set(pmids)
+    kept: list[list[int]] = []
+    for group in groups:
+        members = [pmid for pmid in group if pmid in remaining]
+        if members:
+            kept.append(members)
+    return kept
+
+
+def _take_groups_until_blocks(
+    groups: list[list[int]],
+    by_pmid: dict[int, list[dict]],
+    n_blocks: int,
+) -> tuple[list[int], list[int]]:
+    """Take whole PMID groups until the block count reaches ``n_blocks``."""
+    taken: list[int] = []
+    count = 0
+    index = 0
+    while index < len(groups) and count < n_blocks:
+        for pmid in groups[index]:
+            taken.append(pmid)
+            count += len(by_pmid[pmid])
+        index += 1
+    leftover = [pmid for group in groups[index:] for pmid in group]
+    return taken, leftover
+
+
 def assign_splits(
     records: list[dict],
     *,
@@ -966,14 +1092,14 @@ def assign_splits(
         by_pmid[int(record["pmid"])].append(record)
 
     kept_keywords_by_pmid = kept_keywords_by_pmid or {}
-    ordered = sorted(by_pmid.keys())
+    groups = _pmid_groups_sharing_coordinates(by_pmid)
     rng = random.Random(seed)
-    rng.shuffle(ordered)
+    rng.shuffle(groups)
 
     n_original = len(records)
     n_test_target = math.ceil(test_ratio * n_original) if n_original else 0
-    test_pmids, leftover = _take_papers_until_blocks(
-        ordered, by_pmid, n_test_target
+    test_pmids, leftover = _take_groups_until_blocks(
+        groups, by_pmid, n_test_target
     )
 
     dropped_pmids: list[int] = []
@@ -993,8 +1119,9 @@ def assign_splits(
 
     n_remainder = sum(len(by_pmid[pmid]) for pmid in filtered)
     n_val_target = math.ceil(val_ratio * n_remainder) if n_remainder else 0
-    val_pmids, train_pmids = _take_papers_until_blocks(
-        filtered, by_pmid, n_val_target
+    filtered_groups = _groups_for_pmids(groups, filtered)
+    val_pmids, train_pmids = _take_groups_until_blocks(
+        filtered_groups, by_pmid, n_val_target
     )
     split_of = {pmid: "test" for pmid in test_pmids}
     split_of.update({pmid: "val" for pmid in val_pmids})
@@ -1049,6 +1176,12 @@ def step_export(args: argparse.Namespace) -> None:
         "Splitting dataset into train, val, test sets (%s)",
         "keyword hold-out" if keyword_split else "random PMID",
     )
+    peak_records, nonpeak_records = partition_by_target_role(records)
+    write_jsonl(
+        nonpeak_records,
+        repo / "data/processed/nonpeak_coordinate_tables.jsonl",
+    )
+    records = peak_records
     records, split_stats = assign_splits(
         records,
         seed=args.seed,
@@ -1063,6 +1196,11 @@ def step_export(args: argparse.Namespace) -> None:
         pmid = int(record["pmid"])
         keyword_row = keywords_by_pmid.get(pmid) or {}
         table_mode = record.get("table_mode") or "single_map"
+        fallback_text = record.get("fallback_text")
+        if fallback_text is None:
+            fallback_text = (record.get("text_structured") or {}).get(
+                "fallback_text"
+            ) or ""
         final.append(
             ExperimentBlockRecord(
                 pmid=pmid,
@@ -1079,6 +1217,8 @@ def step_export(args: argparse.Namespace) -> None:
                 coordinates=record.get("coordinates") or [],
                 coordinate_space=record.get("coordinate_space") or "unknown",
                 text=record.get("text") or "",
+                text_variants=list(record.get("text_variants") or []),
+                fallback_text=fallback_text,
                 text_structured=record.get("text_structured") or {},
                 text_sources=record.get("text_sources") or {},
                 validation_status=record.get("validation_status")
@@ -1086,6 +1226,7 @@ def step_export(args: argparse.Namespace) -> None:
                 granularity=record.get("granularity") or "effect",
                 split=record.get("split") or "train",
                 keywords=list(keyword_row.get("keywords") or []),
+                target_role=record.get("target_role") or "activation_peak",
             ).model_dump()
         )
 
@@ -1099,6 +1240,7 @@ def step_export(args: argparse.Namespace) -> None:
         "coordinates",
         "text_structured",
         "text_sources",
+        "text_variants",
         "keywords",
     ):
         if col in df.columns:
@@ -1114,6 +1256,12 @@ def step_export(args: argparse.Namespace) -> None:
     text_metrics_path = repo / "data/processed/text_metrics.json"
     if text_metrics_path.exists():
         text_metrics = json.loads(text_metrics_path.read_text(encoding="utf-8"))
+    paraphrase_metrics = {}
+    paraphrase_metrics_path = repo / "data/processed/paraphrase_metrics.json"
+    if paraphrase_metrics_path.exists():
+        paraphrase_metrics = json.loads(
+            paraphrase_metrics_path.read_text(encoding="utf-8")
+        )
 
     summary = {
         "n_blocks": len(final),
@@ -1127,6 +1275,7 @@ def step_export(args: argparse.Namespace) -> None:
         **split_stats,
         "parse_metrics": parse_metrics,
         "text_metrics": text_metrics,
+        "paraphrase_metrics": paraphrase_metrics,
         "jsonl": str(jsonl_path),
         "parquet": str(parquet_path),
     }
@@ -1136,6 +1285,65 @@ def step_export(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2, default=str))
 
 
+def step_paraphrase(args: argparse.Namespace) -> None:
+    """Add ``text_variants`` to every block, using a per-PMID cache.
+
+    Args:
+        args (argparse.Namespace): CLI arguments for the paraphrase step.
+    """
+    started = time.time()
+    repo = Path(args.repo_root)
+    source_path = repo / "data/processed/blocks_with_text.jsonl"
+    rows = read_jsonl(source_path)
+    limit = getattr(args, "limit", None)
+    if limit is None:
+        selected = rows
+        untouched = []
+    else:
+        selected = rows[:limit]
+        untouched = rows[len(selected):]
+    provider = getattr(args, "paraphrase_provider", None) or "locally"
+    client = get_json_client(provider)
+    fingerprint = paraphrase_cache_fingerprint(
+        provider=provider, model=str(getattr(client, "model", "") or "")
+    )
+    usage_meter = UsageMeter()
+    updated, stats = paraphrase_blocks_cached(
+        selected,
+        cache_dir=repo / "data/processed/paraphrase_cache",
+        provider=provider,
+        fingerprint=fingerprint,
+        usage_meter=usage_meter,
+        force=bool(getattr(args, "force_paraphrase", False)),
+        max_workers=max(1, int(getattr(args, "paraphrase_workers", 1) or 1)),
+        show_progress=True,
+    )
+    combined = updated + untouched
+    temporary_path = source_path.with_suffix(".jsonl.tmp")
+    write_jsonl(combined, temporary_path)
+    temporary_path.replace(source_path)
+    metrics = {
+        "n_blocks": stats.n_blocks,
+        "n_cache_hits": stats.n_cache_hits,
+        "n_generated": stats.n_generated,
+        "variant_count_histogram": stats.variant_counts,
+        "llm_paraphrase_block": usage_meter.job("llm_paraphrase_block"),
+        "elapsed_seconds": round(time.time() - started, 2),
+        "fingerprint": fingerprint,
+        "provider": provider,
+        "model": str(getattr(client, "model", "") or ""),
+    }
+    (repo / "data/processed/paraphrase_metrics.json").write_text(
+        json.dumps(metrics, indent=2), encoding="utf-8"
+    )
+    logger.info(
+        "Paraphrased %s blocks (%s cache hits, %s generated)",
+        stats.n_blocks,
+        stats.n_cache_hits,
+        stats.n_generated,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Experiment-block dataset pipeline")
     p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
@@ -1143,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--articles-root", type=Path, default=DEFAULT_ARTICLES)
     p.add_argument(
         "--step",
-        choices=["inventory", "parse", "text", "export", "all"],
+        choices=["inventory", "parse", "text", "paraphrase", "export", "all"],
         required=True,
     )
     p.add_argument("--skip-api", action="store_true", help="Do not call NCBI ID API")
@@ -1168,10 +1376,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--rewriter",
         choices=["heuristic", "gemini", "locally", "openai"],
-        default="heuristic",
+        default="locally",
         help=(
-            "Text rewrite backend. gemini = Gemini API; locally = LM Studio / "
-            "OpenAI-compatible endpoint; openai is an alias for locally."
+            "Text rewrite backend. locally = LM Studio / OpenAI-compatible "
+            "endpoint (default); openai is an alias for locally; gemini = "
+            "Gemini API. heuristic never writes rewrite_cache."
         ),
     )
     p.add_argument(
@@ -1245,6 +1454,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include Results paragraphs that xref the table (slower)",
     )
+    p.add_argument(
+        "--paraphrase-provider",
+        choices=["gemini", "locally", "openai"],
+        default="locally",
+        help="JSON client for --step paraphrase. openai is an alias for locally.",
+    )
+    p.add_argument(
+        "--paraphrase-workers",
+        type=int,
+        default=1,
+        help="Papers to paraphrase at once.",
+    )
+    p.add_argument(
+        "--force-paraphrase",
+        action="store_true",
+        help="Ignore paraphrase cache hits and call the model again.",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
         "--keyword-split",
@@ -1312,6 +1538,8 @@ def main(argv: list[str] | None = None) -> None:
         step_parse_validate(args)
     if args.step in {"text", "all"}:
         step_text(args)
+    if args.step == "paraphrase":
+        step_paraphrase(args)
     if args.step in {"export", "all"}:
         step_export(args)
 

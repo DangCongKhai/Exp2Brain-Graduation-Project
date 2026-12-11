@@ -41,7 +41,69 @@ def test_build_experiment_config_merges_base_and_overlay():
     assert config.experiment_name == "sigmoid_peak_weighted_mse"
     assert config.output_activation == "sigmoid"
     assert config.loss_name == "peak_weighted_mse"
+    assert config.freeze_encoder is False
     assert config.batch_size == base.batch_size
+
+
+def test_full_frozen_paraphrase_run_keeps_the_paraphrase_settings():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_full_text2brain.json"
+    )
+    paraphrase = build_experiment_config(
+        base, registry, "full_none_peak_weighted_mse_corr_paraphrase_v1"
+    )
+    frozen = build_experiment_config(
+        base,
+        registry,
+        "full_none_frozen_brain_masked_peak_weighted_mse_corr_paraphrase_v1",
+    )
+    assert frozen.output_activation == "none"
+    assert frozen.output_batchnorm is True
+    assert frozen.loss_name == "brain_masked_peak_weighted_mse_corr"
+    assert frozen.peak_weight == 10.0
+    assert frozen.corr_weight == 0.01
+    assert frozen.train_subset_size is None
+    assert frozen.input_text_mode == "original"
+    assert frozen.use_text_variants is True
+    assert frozen.early_stopping_patience == 150
+    assert frozen.freeze_encoder is True
+    assert paraphrase.use_text_variants is True
+    assert paraphrase.early_stopping_patience == frozen.early_stopping_patience
+    assert paraphrase.output_batchnorm is frozen.output_batchnorm
+
+
+def test_full_unfreeze_overlays_select_pooling_and_top_blocks():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_full_text2brain.json"
+    )
+    pooler = build_experiment_config(
+        base,
+        registry,
+        "full_none_unfreeze2_pooler_brain_masked_peak_weighted_mse_corr_paraphrase_v1",
+    )
+    mean = build_experiment_config(
+        base,
+        registry,
+        "full_none_unfreeze2_mean_brain_masked_peak_weighted_mse_corr_paraphrase_v1",
+    )
+    for config in (pooler, mean):
+        assert config.output_activation == "none"
+        assert config.output_batchnorm is True
+        assert config.loss_name == "brain_masked_peak_weighted_mse_corr"
+        assert config.peak_weight == 10.0
+        assert config.corr_weight == 0.01
+        assert config.train_subset_size is None
+        assert config.input_text_mode == "original"
+        assert config.use_text_variants is True
+        assert config.early_stopping_patience == 150
+        assert config.unfreeze_encoder_last_n_layers == 2
+        assert config.freeze_encoder is False
+    assert pooler.encoder_pooling == "pooler"
+    assert mean.encoder_pooling == "mean"
 
 
 def test_overfit_registry_uses_constant_lr_and_no_early_stopping():

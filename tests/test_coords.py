@@ -14,6 +14,7 @@ from src.tables.coords import (
     split_xyz_triplet,
     to_float,
     xyz_group_hit_count,
+    xyz_group_stem,
 )
 from src.schemas import TableMode
 from src.tables.classify import (
@@ -683,6 +684,11 @@ def test_inner_section_detection():
     assert not looks_like_inner_section("Autistic traits (ASD group only)")
 
 
+def test_negative_xyz_index_does_not_read_the_last_header():
+    assert xyz_group_stem(["Region", "x", "y", "z"], (-1, 0, 1)) == ""
+    assert extract_xyz_from_cells(["Insula", "-36", "21", "6"], (-1, 1, 2)) is None
+
+
 def test_map_label_includes_less_than():
     assert looks_like_map_label("SR < HC")
     assert looks_like_map_label("SR > HC")
@@ -730,6 +736,12 @@ def test_map_label_includes_less_than():
     assert not looks_like_map_label("main effects of")
     assert not looks_like_map_label("compared to controls")
     assert not looks_like_map_label("PD compared to")
+    assert looks_like_map_label(
+        "ExpectEarlyGetLate - ExpectEarlyGetEarly (Unexpected Late)"
+    )
+    assert not looks_like_map_label("Caudate (extra-nuclear)")
+    assert not looks_like_map_label("Insula (extra-nuclear)")
+    assert not looks_like_map_label("Sublobar (extra-nuclear)")
 
 
 def test_grouping_chrome_networks_participants_lobes():
@@ -1015,4 +1027,58 @@ def test_pmcid_3536745_left_right_talairach_skips_zmax_mm3():
     assert (22.0, -68.0, 9.0) in coords
     assert (22.0, 27.0, 4.3) not in coords
     assert (22.0, 27.0, 4.28) not in coords
+
+
+def test_peak_and_zmax_axis_headers_name_one_coordinate():
+    assert _axis_letter_from_header("Peak Z") is None
+    assert _axis_letter_from_header("Peak Z Value") is None
+    assert _axis_letter_from_header("Z-MAX") is None
+    assert _axis_letter_from_header("Max Z") is None
+    assert _axis_letter_from_header("Z-MAX X (mm)") == "x"
+    assert _axis_letter_from_header("Z-MAX Y (mm)") == "y"
+    assert _axis_letter_from_header("Z-MAX Z (mm)") == "z"
+    header_cells = [
+        {"text": text, "col_index": index, "col_span": 1, "row_span": 1, "row_index": 0}
+        for index, text in enumerate(["Peak X", "Peak Y", "Peak Z"])
+    ]
+    assert extract_xyz_candidates_from_header_cells(header_cells, max_cols=3) == [
+        (0, 1, 2)
+    ]
+
+
+def test_select_keeps_axis_groups_beside_a_coordinate_header():
+    """GE and SE x/y/z stay when a third group sits under Mean coordinates."""
+    header_cells = []
+    for index, text in enumerate(["Node", "Network"]):
+        header_cells.append(
+            {"text": text, "col_index": index, "col_span": 1, "row_span": 2, "row_index": 0}
+        )
+    header_cells.extend(
+        [
+            {"text": "GE", "col_index": 2, "col_span": 3, "row_span": 1, "row_index": 0},
+            {"text": "SE", "col_index": 5, "col_span": 3, "row_span": 1, "row_index": 0},
+            {"text": "Mean coordinates", "col_index": 8, "col_span": 3, "row_span": 1, "row_index": 0},
+        ]
+    )
+    for start in (2, 5, 8):
+        for offset, axis in enumerate("xyz"):
+            header_cells.append(
+                {
+                    "text": axis.upper(),
+                    "col_index": start + offset,
+                    "col_span": 1,
+                    "row_span": 1,
+                    "row_index": 1,
+                }
+            )
+    groups = select_xyz_groups_from_candidates(
+        tbody_grid=[[
+            "L_M1", "Motor", "", "", "", "", "", "", "-33", "-28", "51",
+        ], [
+            "SMA", "Motor", "-3", "-25", "50", "-1", "-23", "51", "-2", "-24", "50",
+        ]],
+        candidates=[(2, 3, 4), (5, 6, 7), (8, 9, 10)],
+        header_cells=header_cells,
+    )
+    assert groups == [(2, 3, 4), (5, 6, 7), (8, 9, 10)]
 

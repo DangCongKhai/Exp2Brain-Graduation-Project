@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src.ai.base import JSONClient, UsageMeter
 from src.schemas import (
+    BlockRelation,
     BlockTextBundle,
     PaperContextLLMResponse,
     PaperTextBundle,
@@ -22,6 +23,15 @@ from src.schemas import (
     TextStructured,
     construct_abbreviations,
     join_rewrite_text,
+)
+from src.text.relation import (
+    assigned_task_frame,
+    build_block_relation,
+    fidelity_missing_fragment,
+    literal_relation_sentence,
+    relation_fidelity,
+    relation_signature,
+    relation_word_constraints,
 )
 from src.tables.chrome import is_chrome_label
 from src.tables.coords import normalize_text
@@ -64,7 +74,7 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 # Abbreviations
 - Extract verified acronym expansions from the given title, abstract, and methods. Sibling of experiments. Use {} if none.
 - Extract only study-specific acronyms (clinical groups, tasks, conditions).
-- Do NOT extract generic imaging or coordinate-space jargon such as fMRI, MRI, or MNI.
+- Do NOT extract generic imaging or coordinate-space jargon such as fMRI, MRI, MNI, PET, EEG, BA, or ROI.
 - Do not invent expansions. Do not put expansions into task.
 - If the given context does not define an acronym, omit it from abbreviations. In task and stimuli, keep the acronym; do not drop the field.
 - Do not blank a real unexpanded abbreviation.
@@ -97,7 +107,9 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 # Content Integration Rules
 - Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
 - Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
-- Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Ignore statistical footnotes in 'table_notes'.
+- Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Do not invent an expansion. Ignore statistical footnotes in 'table_notes'.
+- Relation: Write a fluent sentence for this block's relation. Do not paste a template. must_include is an optional soft hint of useful phrases; prefer them when they fit, but do not force awkward wording. Condition names may contain words such as less, higher, or more. A versus block should prefer versus, vs, or compared. A greater-than or less-than block may say greater, higher, less, or lower. Different blocks follow their own relation records.
+- Task placement: Use this block's task_frame from the payload. Fill {task} with the experiment task and {clause} with a fluent contrast. Do not replace an assigned In, For, or While performing frame with During.
 - Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
 - If paper_context.experiments has several items, pick the one that matches this table.
 - Do not invent stimuli.
@@ -109,15 +121,28 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 
 # Examples
 GOOD:
-- "Listening to music with the contrast between normal sound and abnormal sound."
-- "Creative cognition ALE meta-analysis with the contrast between combination and generation tasks."
-- "Resting-state with the contrast between CPI (chronic primary insomnia) and HC (healthy controls)."
+- Greater-than: "For the balloon analog risk task, activation was greater for active choice than for passive choice."
+- Less-than: "In the go/no-go task, activation was lower for no-go trials than for go trials."
+- Association: "BOLD activity was associated with anxiety and catastrophizing scores in the picture imagination task."
+- Association, correlation: "Working-memory activation correlated with anxiety scores in the n-back task."
+- Association, covariate: "Symptom severity covaried with activation during the antisaccade task."
+- Main effect: "Group showed a main effect on inhibition-related activation in the stop signal task."
+- Main effect: "Emotion had a main effect on activation for the picture viewing task."
+- Connectivity, greater-than: "Connectivity with the thalamus was higher for stop errors than for stop successes while performing the stop signal task."
+- Connectivity, versus: "Connectivity with the amygdala was compared between threat and neutral trials in the emotion task."
+- Connectivity, main effect: "PPI with the amygdala showed a main effect of group in the emotion task."
+- Versus: "Activation was compared between condition A and condition B in the n-back task."
+- Versus: "The flanker task contrasted congruent versus incongruent trials."
+- Minus: "For the localizer, the contrast was faces minus houses."
+- Greater-than, meta-analysis: "Combination was greater than generation in a creative cognition ALE meta-analysis."
 
 BAD:
-- "Locations of clusters with significant ALE values for ..."
-- "The table displays ..."
-- "Summary of results for the contrast ..."
-- "Peak activations in ..."
+- Template, not a sentence: "Balloon Analog Risk Task with the contrast between active and passive choice conditions."
+- Association written as a contrast: "Picture Imagination Task with the contrast between higher anxiety and catastrophizing scores."
+- Table chrome: "Locations of clusters with significant ALE values for ..."
+- Table chrome: "The table displays ..."
+- Table chrome: "Summary of results for the contrast ..."
+- Table chrome: "Peak activations in ..."
 """
 
 _TASK_RETRY_REMINDER = """\
@@ -143,6 +168,7 @@ If block_labels are empty, the caption contrast is the map identity (e.g. JRD > 
 Pick the paper_context.experiments item whose name appears in the caption; do not default to the first experiment.
 Do not copy the caption or write "the table displays".
 Do not invent stimuli. Do not leave text empty.
+Prefer each block's must_include cues when they fit. Do not paste a canned clause.
 """
 
 REWRITE_MAX_RETRIES = 3
@@ -150,6 +176,7 @@ REWRITE_TEMPERATURES = (0.1, 0.2, 0.3, 0.3)
 TEXT_ORIGIN_LLM = "llm"
 TEXT_ORIGIN_HEURISTIC_EMPTY = "heuristic_empty"
 TEXT_ORIGIN_HEURISTIC = "heuristic"
+TEXT_ORIGIN_LITERAL = "literal"
 
 
 def rewrite_temperature(attempt_index: int) -> float:
@@ -270,25 +297,37 @@ def has_caption_chrome(text: str) -> bool:
     return bool(_CAPTION_CHROME.search(text or ""))
 
 
+def _training_sentence(structured: TextStructured) -> str:
+    """Return the sentence training should learn.
+
+    Args:
+        structured (TextStructured): Model sentence and optional literal fallback.
+
+    Returns:
+        str: ``fallback_text`` when the fidelity check failed, otherwise ``text``.
+    """
+    return (structured.fallback_text or structured.text or "").strip()
+
+
 def quality_ok(
     structured: TextStructured,
     lexicon: set[str],
     *,
     require_task: bool = False,
 ) -> tuple[bool, str]:
-    """Return whether flattened experiment text is usable.
+    """Return whether the training sentence is usable.
 
     Args:
         structured (TextStructured): Sentence and optional Call 1 provenance.
         lexicon (set[str]): Anatomy terms used for leakage detection.
-        require_task (bool): If True, blank ``text`` is rejected (LLM rewrite path).
+        require_task (bool): If True, a blank training sentence is rejected.
 
     Returns:
         tuple[bool, str]: ``(ok, reason)`` where reason is ``ok`` or a reject code.
     """
-    if require_task and not flatten_text(structured).strip():
+    if require_task and not _training_sentence(structured):
         return False, "missing_task"
-    text = flatten_text(structured)
+    text = _training_sentence(structured)
     if not text.strip():
         return False, "empty"
     if len(text.split()) > 512:
@@ -415,6 +454,55 @@ def _abbreviations_from_mapping(data: dict) -> dict[str, str]:
     return construct_abbreviations(raw)
 
 
+def _expansion_words_occur(phrase: str, source_lower: str) -> bool:
+    words = [word.lower() for word in re.findall(r"[A-Za-z]{4,}", phrase)]
+    if not words:
+        return phrase.lower() in source_lower
+    return all(word in source_lower for word in words)
+
+
+def _abbreviations_found_in_source(
+    abbreviations: dict[str, str],
+    source_text: str,
+) -> dict[str, str]:
+    """Drop expansions whose long words are not in the paper.
+
+    Args:
+        abbreviations (dict[str, str]): Call 1 dictionary.
+        source_text (str): Title, abstract, methods, and table notes.
+
+    Returns:
+        dict[str, str]: Expansions written with the paper's own words.
+    """
+    source = source_text.lower()
+    kept: dict[str, str] = {}
+    for token, expansion in abbreviations.items():
+        if _expansion_words_occur(expansion, source):
+            kept[token] = expansion
+    return kept
+
+
+def _task_named_in_sentence(sentence: str, experiments: list[dict]) -> str:
+    """Return the one experiment task that the sentence names.
+
+    Args:
+        sentence (str): Model sentence.
+        experiments (list[dict]): Call 1 experiments.
+
+    Returns:
+        str: The task when exactly one experiment name occurs in the sentence.
+    """
+    lowered = (sentence or "").lower()
+    found: list[str] = []
+    for experiment in experiments:
+        task = join_rewrite_text(experiment.get("task"))
+        if task and task.lower() in lowered and task not in found:
+            found.append(task)
+    if len(found) == 1:
+        return found[0]
+    return ""
+
+
 def _assign_experiment_ids(experiments: list[dict]) -> list[dict]:
     """Drop blank tasks and stamp unique 1..n experiment ids.
 
@@ -511,6 +599,98 @@ def _table_text_needs_retry(
     return False
 
 
+def _fidelity_failures(
+    table_data: dict,
+    table_blocks: list[BlockTextBundle],
+    abbreviations: dict,
+    relations_by_block_id: dict[str, BlockRelation],
+) -> list[tuple[BlockTextBundle, BlockRelation, str]]:
+    """Blocks whose sentence does not match the relation record."""
+    assigned = _block_text_from_table_data(table_data)
+    failures: list[tuple[BlockTextBundle, BlockRelation, str]] = []
+    for block in table_blocks:
+        relation = relations_by_block_id[block.block_id]
+        label_text = (
+            f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
+        )
+        ok, reason = relation_fidelity(
+            assigned.get(block.block_id, ""),
+            relation,
+            abbreviations=abbreviations,
+            label_text=label_text,
+        )
+        if not ok:
+            failures.append((block, relation, reason))
+    return failures
+
+
+def _fidelity_reminder(
+    failures: list[tuple[BlockTextBundle, BlockRelation, str]],
+) -> str:
+    """Quote the relation records the previous sentences missed."""
+    if not failures:
+        return ""
+    lines = [
+        "The previous sentences do not match these relation records.",
+        "Rewrite each listed block so the sentence states that record.",
+    ]
+    for block, relation, reason in failures:
+        lines.append(
+            f"- {block.block_id} failed {reason}: {relation.model_dump()}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _collapse_duplicate_sentences(
+    paper: PaperTextBundle,
+    assigned: dict[str, TextStructured],
+) -> dict[str, TextStructured]:
+    """Store a literal fallback when one sentence covers different relations.
+
+    Args:
+        paper (PaperTextBundle): Source labels and captions.
+        assigned (dict[str, TextStructured]): Sentences from Call 2.
+
+    Returns:
+        dict[str, TextStructured]: Same mapping. ``text`` stays the model
+        sentence. ``fallback_text`` holds the literal for each relation.
+    """
+    grouped: dict[str, list[BlockTextBundle]] = defaultdict(list)
+    for block in paper.blocks:
+        key = block_text_key(block.table_id, block.block_id)
+        structured = assigned.get(key)
+        if structured is None:
+            continue
+        folded = " ".join(structured.text.lower().split())
+        if folded:
+            grouped[folded].append(block)
+    for blocks in grouped.values():
+        if len(blocks) < 2:
+            continue
+        relations = {
+            block_text_key(block.table_id, block.block_id): build_block_relation(
+                block.block_labels, block.caption
+            )
+            for block in blocks
+        }
+        signatures = {
+            relation_signature(relation) for relation in relations.values()
+        }
+        if len(signatures) < 2:
+            continue
+        for block in blocks:
+            key = block_text_key(block.table_id, block.block_id)
+            previous = assigned[key]
+            assigned[key] = previous.model_copy(
+                update={
+                    "fallback_text": literal_relation_sentence(
+                        previous.task, relations[key]
+                    )
+                }
+            )
+    return assigned
+
+
 def _structured_from_sentence(
     text: str,
     *,
@@ -572,6 +752,7 @@ class LLMRewriter:
         self.last_call1: dict | None = None
         self.last_call2_by_table: dict[str, dict] = {}
         self.last_text_origins: dict[str, str] = {}
+        self.last_fidelity_failures: list[dict] = []
 
     def rewrite(
         self,
@@ -606,10 +787,11 @@ class LLMRewriter:
         self.last_call1 = None
         self.last_call2_by_table = {}
         self.last_text_origins = {}
+        self.last_fidelity_failures = []
         paper_payload = {
             "article_title": paper.title,
-            "abstract_excerpt": paper.abstract_excerpt[:500],
-            "methods_excerpt": paper.methods_excerpt[:4000],
+            "abstract_excerpt": paper.abstract_excerpt,
+            "methods_excerpt": paper.methods_excerpt,
             "instructions": _PAPER_INSTRUCTIONS,
         }
         paper_data = self._generate(
@@ -658,7 +840,18 @@ class LLMRewriter:
                 experiment["task"] = ""
                 self.n_task_title_rejected += 1
         experiments = _assign_experiment_ids(experiments)
-        abbreviations = _abbreviations_from_mapping(paper_data)
+        source_text = "\n".join(
+            [
+                paper.title,
+                paper.abstract_excerpt,
+                paper.methods_excerpt,
+                *[block.table_notes for block in paper.blocks],
+            ]
+        )
+        abbreviations = _abbreviations_found_in_source(
+            _abbreviations_from_mapping(paper_data),
+            source_text,
+        )
 
         paper_context = {
             "experiments": experiments,
@@ -683,7 +876,7 @@ class LLMRewriter:
                 temperature=temperature,
             )
             out.update(table_assigned)
-        return out
+        return _collapse_duplicate_sentences(paper, out)
 
     def _generate(
         self,
@@ -725,17 +918,30 @@ class LLMRewriter:
             (block.table_notes for block in table_blocks if block.table_notes),
             "",
         )
+        abbreviations = paper_context.get("abbreviations") or {}
+        relations_by_block_id = {
+            block.block_id: build_block_relation(block.block_labels, block.caption)
+            for block in table_blocks
+        }
+        block_payloads: list[dict] = []
+        for block_index, block in enumerate(table_blocks):
+            relation = relations_by_block_id[block.block_id]
+            must_include, must_not_include = relation_word_constraints(relation)
+            block_payloads.append(
+                {
+                    "block_id": block.block_id,
+                    "block_labels": block.block_labels.model_dump(),
+                    "relation": relation.model_dump(),
+                    "task_frame": assigned_task_frame(table_id, block_index),
+                    "must_include": must_include,
+                    "must_not_include": must_not_include,
+                }
+            )
         table_payload = {
             "table_id": table_id,
             "caption": caption,
             "table_notes": table_notes,
-            "blocks": [
-                {
-                    "block_id": block.block_id,
-                    "block_labels": block.block_labels.model_dump(),
-                }
-                for block in table_blocks
-            ],
+            "blocks": block_payloads,
             "paper_context": paper_context,
             "instructions": _TABLE_INSTRUCTIONS,
         }
@@ -748,10 +954,18 @@ class LLMRewriter:
         self.n_table_rewrites += 1
         experiments = paper_context.get("experiments") or []
         n_table_retries = 0
-        while (
-            _table_text_needs_retry(table_data, table_blocks)
-            and n_table_retries < REWRITE_MAX_RETRIES
-        ):
+        fidelity_attempts = 0
+        while n_table_retries < REWRITE_MAX_RETRIES:
+            needs_text = _table_text_needs_retry(table_data, table_blocks)
+            fidelity_failures = _fidelity_failures(
+                table_data, table_blocks, abbreviations, relations_by_block_id
+            )
+            if not needs_text and (
+                not fidelity_failures or fidelity_attempts >= 1
+            ):
+                break
+            if not needs_text:
+                fidelity_attempts += 1
             n_table_retries += 1
             self.n_table_name_retries += 1
             retry_payload = {
@@ -761,6 +975,7 @@ class LLMRewriter:
                     + "\n\n"
                     + _TABLE_TEXT_RETRY_REMINDER.strip()
                     + "\n"
+                    + _fidelity_reminder(fidelity_failures)
                 ),
                 "previous_response": (
                     table_data if isinstance(table_data, dict) else {}
@@ -779,21 +994,80 @@ class LLMRewriter:
 
         assigned_text = _block_text_from_table_data(table_data)
         sole = _sole_experiment(experiments)
+        task_name = sole.get("task", "") if sole else ""
         out: dict[str, TextStructured] = {}
         for block in table_blocks:
             key = block_text_key(block.table_id, block.block_id)
-            text = assigned_text.get(block.block_id, "")
+            model_sentence = assigned_text.get(block.block_id, "")
+            text = model_sentence
             origin = TEXT_ORIGIN_LLM
+            relation = relations_by_block_id[block.block_id]
+            label_text = (
+                f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
+            )
+            faithful, reason = relation_fidelity(
+                text,
+                relation,
+                abbreviations=abbreviations,
+                label_text=label_text,
+            )
             if not text.strip():
                 text = heuristic_block_sentence(
-                    sole.get("task", "") if sole else "",
+                    task_name,
                     sole.get("stimuli", "") if sole else "",
                     _effect_from_bundle(block),
                 )
                 origin = TEXT_ORIGIN_HEURISTIC_EMPTY
+                faithful, reason = relation_fidelity(
+                    text,
+                    relation,
+                    abbreviations=abbreviations,
+                    label_text=label_text,
+                )
+            if not faithful:
+                fallback_task = task_name or _task_named_in_sentence(
+                    model_sentence, experiments
+                )
+                fallback = literal_relation_sentence(fallback_task, relation)
+                checked = model_sentence if model_sentence.strip() else text
+                self.last_fidelity_failures.append(
+                    {
+                        "pmid": block.pmid,
+                        "pmcid": block.pmcid,
+                        "table_id": block.table_id,
+                        "block_id": block.block_id,
+                        "reason": reason,
+                        "missing": fidelity_missing_fragment(
+                            checked,
+                            relation,
+                            abbreviations=abbreviations,
+                            label_text=label_text,
+                        ),
+                        "text": text,
+                        "fallback_text": fallback,
+                    }
+                )
+                origin = TEXT_ORIGIN_LITERAL
             structured = _structured_from_sentence(
                 text, experiments=experiments
             )
+            if not faithful:
+                task_update = fallback_task
+                stimuli_update = structured.stimuli
+                if not structured.task and task_update:
+                    for experiment in experiments:
+                        if join_rewrite_text(experiment.get("task")) == task_update:
+                            stimuli_update = join_rewrite_text(
+                                experiment.get("stimuli")
+                            )
+                            break
+                structured = structured.model_copy(
+                    update={
+                        "fallback_text": fallback,
+                        "task": structured.task or task_update,
+                        "stimuli": stimuli_update,
+                    }
+                )
             if reject_title_as_task(structured, paper.title):
                 self.n_task_title_rejected += 1
             out[key] = structured
@@ -885,6 +1159,28 @@ def load_rewrite_cache(
     return out
 
 
+def load_fidelity_failures(path: Path | str) -> list[dict]:
+    """Read logged fidelity failures from a rewrite cache file.
+
+    Args:
+        path (Path | str): Per-PMID rewrite cache path.
+
+    Returns:
+        list[dict]: Failure rows. Missing or invalid files yield ``[]``.
+    """
+    cache_path = Path(path)
+    if not cache_path.exists():
+        return []
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_failures = payload.get("fidelity_failures") if isinstance(payload, dict) else None
+    if not isinstance(raw_failures, list):
+        return []
+    return [item for item in raw_failures if isinstance(item, dict)]
+
+
 def load_rewrite_text_origins(path: Path | str) -> dict[str, str]:
     """Read optional per-block rewrite origins from a cache file.
 
@@ -926,6 +1222,7 @@ def save_rewrite_cache(
     call1: dict | None = None,
     call2: dict[str, dict] | None = None,
     text_origins: dict[str, str] | None = None,
+    fidelity_failures: list[dict] | None = None,
 ) -> Path:
     """Atomically write one paper's rewritten blocks and LLM traces."""
     cache_path = Path(path)
@@ -937,6 +1234,7 @@ def save_rewrite_cache(
         "call1": call1,
         "call2": call2 or {},
         "text_origins": text_origins or {},
+        "fidelity_failures": fidelity_failures or [],
         "blocks": {
             key: structured.model_dump(mode="json")
             for key, structured in blocks.items()
@@ -966,7 +1264,8 @@ def cached_rewrite_paper(
         paper: Paper bundle to rewrite.
         cache_dir: Directory of per-PMID JSON files.
         fingerprint: Prompt/schema/model hash from ``rewrite_cache_fingerprint``.
-        force: If True, ignore any existing cache and overwrite it.
+        force: If True, ignore any existing cache. An LLM rewriter then
+            overwrites the file. A heuristic rewriter never writes the cache.
 
     Returns:
         tuple: (structured by ``table_id::block_id``, cache_hit).
@@ -980,8 +1279,12 @@ def cached_rewrite_paper(
         if cached is not None:
             if hasattr(rewriter, "last_text_origins"):
                 rewriter.last_text_origins = load_rewrite_text_origins(cache_path)
+            if hasattr(rewriter, "last_fidelity_failures"):
+                rewriter.last_fidelity_failures = load_fidelity_failures(cache_path)
             return cached, True
     rewritten = rewriter.rewrite_paper(paper)
+    if not isinstance(rewriter, LLMRewriter):
+        return rewritten, False
     save_rewrite_cache(
         cache_path,
         fingerprint=fingerprint,
@@ -991,6 +1294,7 @@ def cached_rewrite_paper(
         call1=getattr(rewriter, "last_call1", None),
         call2=getattr(rewriter, "last_call2_by_table", None),
         text_origins=getattr(rewriter, "last_text_origins", None),
+        fidelity_failures=getattr(rewriter, "last_fidelity_failures", None),
     )
     return rewritten, False
 
@@ -1000,6 +1304,7 @@ class CachedPaperRewrite(BaseModel):
     blocks: dict[str, TextStructured]
     cache_hit: bool
     text_origins: dict[str, str] = Field(default_factory=dict)
+    fidelity_failures: list[dict] = Field(default_factory=list)
     n_task_title_rejected: int = 0
     n_task_retries: int = 0
     n_table_rewrites: int = 0
@@ -1077,6 +1382,7 @@ def _rewrite_one_cached_paper(
         blocks=blocks,
         cache_hit=cache_hit,
         text_origins=dict(getattr(rewriter, "last_text_origins", {}) or {}),
+        fidelity_failures=list(getattr(rewriter, "last_fidelity_failures", []) or []),
         n_task_title_rejected=int(delta.get("n_task_title_rejected", 0)),
         n_task_retries=int(delta.get("n_task_retries", 0)),
         n_table_rewrites=int(delta.get("n_table_rewrites", 0)),

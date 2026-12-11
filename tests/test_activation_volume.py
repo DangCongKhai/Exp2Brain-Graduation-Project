@@ -148,6 +148,36 @@ def test_write_activation_maps_saves_cropped_npy_and_index(tmp_path):
     assert float(saved_mask.min()) == 1.0
 
 
+def test_write_activation_maps_skips_nonpeak_roles(tmp_path):
+    peak = voxel_to_millimetres(23, 27, 23)
+    records = [
+        {
+            "pmid": 25566037,
+            "pmcid": 1,
+            "table_id": "T1",
+            "block_id": "rois",
+            "split": "val",
+            "coordinates": [list(peak)],
+            "coordinate_space": "MNI",
+            "target_role": "roi_catalog",
+        },
+        {
+            "pmid": 27806119,
+            "pmcid": 2,
+            "table_id": "t002",
+            "block_id": "optodes",
+            "split": "val",
+            "coordinates": [list(peak)],
+            "coordinate_space": "MNI",
+            "target_role": "instrument_geometry",
+        },
+    ]
+    brain_mask = np.ones(FULL_SHAPE, dtype=np.float32)
+    index_rows = write_activation_maps(records, tmp_path, brain_mask=brain_mask)
+    assert index_rows == []
+    assert list(tmp_path.glob("*/*.npy")) == []
+
+
 def test_brain_decoder_matches_cropped_map_shape():
     decoder = BrainDecoder(64, 1)
     prediction = decoder(torch.rand(2, 64, 4, 5, 4))

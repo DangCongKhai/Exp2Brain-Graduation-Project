@@ -30,6 +30,7 @@ from src.tables.classify import (
     is_section_row,
     looks_like_abbreviation_section,
     looks_like_inner_section,
+    looks_like_map_label,
     strip_lettered_peer_prefix,
 )
 from src.tables.coords import (
@@ -310,6 +311,7 @@ def parse_table_element(
     outer_label: str | None = None
     inner_label: str | None = None
     current_coords: list[tuple[float, float, float]] = []
+    all_peaks: list[tuple[float, float, float]] = []
     current_key: tuple[str | None, str | None] | None = None
     last_was_section = False
     nested_banner_mode = mode == TableMode.TWO_LEVEL and not label_cols
@@ -317,6 +319,12 @@ def parse_table_element(
         header_column = label_cols[0] # Headers might contain contrast label
         if 0 <= header_column < len(headers):
             inner_label = resolve_leaf_label(headers[header_column], caption)
+    if mode == TableMode.LABEL_SPANS_COL:
+        for header in headers:
+            if not looks_like_map_label(header):
+                continue
+            outer_label = resolve_leaf_label(header, caption)
+            break
 
     def flush() -> None:
         nonlocal current_coords, current_key
@@ -604,6 +612,7 @@ def parse_table_element(
             if peaks:
                 append_peaks(peaks)
 
+        all_peaks.extend(peaks)
         row_trace.append(
             {
                 "row": row_index,
@@ -624,6 +633,25 @@ def parse_table_element(
                 labels=BlockLabels(),
                 coordinates=list(current_coords),
             )
+        )
+
+    # Every row label was a statistic or other chrome, so the keyed path
+    # created no block and would have dropped the peaks.
+    if not blocks and all_peaks:
+        blocks.append(
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=list(all_peaks),
+            )
+        )
+        mode = TableMode.SINGLE_MAP
+        row_trace.append(
+            {
+                "type": "demoted_single_map",
+                "n_peaks": len(all_peaks),
+                "reason": "rejected_row_labels",
+            }
         )
 
     return ParsedTable(

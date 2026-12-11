@@ -17,5 +17,90 @@
     "loss_name": "mse",
     "train_subset_size": null,
     "input_text_mode": "title-only"
+  },
+  "full_none_peak_weighted_mse": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse",
+    "peak_weight": 10.0,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "early_stopping_patience": 300
+  },
+  "full_none_mse_rewrite_v2": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "mse",
+    "train_subset_size": null,
+    "early_stopping_patience": 300
+  },
+  "full_none_peak_weighted_mse_rewrite_v2": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse",
+    "peak_weight": 10.0,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "early_stopping_patience": 300
+  },
+  "full_none_peak_weighted_mse_corr_rewrite_v2": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": false,
+    "early_stopping_patience": 150
+  },
+  "full_none_peak_weighted_mse_corr_paraphrase_v1": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 150
+  },
+  "full_none_frozen_brain_masked_peak_weighted_mse_corr_paraphrase_v1": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 150,
+    "freeze_encoder": true
+  },
+  "full_none_unfreeze2_pooler_brain_masked_peak_weighted_mse_corr_paraphrase_v1": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 150,
+    "unfreeze_encoder_last_n_layers": 2,
+    "encoder_pooling": "pooler"
+  },
+  "full_none_unfreeze2_mean_brain_masked_peak_weighted_mse_corr_paraphrase_v1": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 150,
+    "unfreeze_encoder_last_n_layers": 2,
+    "encoder_pooling": "mean"
   }
 }

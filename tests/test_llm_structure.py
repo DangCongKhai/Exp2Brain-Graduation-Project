@@ -306,6 +306,33 @@ def test_sanitize_drops_none_and_empty_peak_banners():
     assert all(s.role == TableSectionRole.OUTER for s in hint.section_rows)
 
 
+def test_sanitize_drops_xyz_groups_outside_the_table():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead><tr><th>Region</th><th>x</th><th>y</th><th>z</th></tr></thead>
+          <tbody>
+            <tr><td colspan="4">patients &gt; controls</td></tr>
+            <tr><td>Insula</td><td>-36</td><td>21</td><td>6</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    raw = hint_from_llm_json(
+        {
+            "mode": "label_spans_col",
+            "comparison_cols": [],
+            "xyz_groups": [[-1, 0, 1], [1, 2, 3], [8, 9, 10]],
+            "section_rows": [
+                {"row": 0, "role": "outer", "label": "patients > controls"},
+            ],
+        }
+    )
+    hint = sanitize_structure_hint(raw, table)
+    assert hint is not None
+    assert [tuple(group) for group in hint.xyz_groups] == [(1, 2, 3)]
+
+
 def test_sanitize_rejects_two_level_without_inner():
     table = etree.fromstring(
         """
