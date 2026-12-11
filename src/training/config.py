@@ -21,6 +21,8 @@ class TrainConfig(BaseModel):
     decoder_input_shape: list[int] = Field(default_factory=lambda: [4, 5, 4])
     pretrained_bert_dir: str = "allenai/scibert_scivocab_uncased"
     freeze_encoder: bool = False
+    encoder_pooling: Literal["pooler", "mean"] = "pooler"
+    unfreeze_encoder_last_n_layers: int | None = Field(default=None, ge=0)
     loss_name: str = "mse"
     peak_weight: float = 10.0
     corr_weight: float = Field(default=0.01, ge=0.0)

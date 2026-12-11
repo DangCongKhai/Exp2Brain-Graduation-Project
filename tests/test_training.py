@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from src.maps.activation_volume import CROP_SHAPE
+from src.models.text2brain_model import Text2BrainModel, mean_pool_token_embeddings
 from src.training.config import (
     TrainConfig,
     experiment_run_dir,
@@ -495,6 +496,161 @@ def test_train_config_defaults_corr_weight_and_variants():
     config = TrainConfig()
     assert config.corr_weight == 0.01
     assert config.use_text_variants is False
+    assert config.encoder_pooling == "pooler"
+    assert config.unfreeze_encoder_last_n_layers is None
+
+
+def test_mean_pool_token_embeddings_ignores_padding():
+    token_embeddings = torch.tensor(
+        [
+            [[1.0, 3.0], [5.0, 7.0], [100.0, 100.0]],
+            [[2.0, 4.0], [9.0, 9.0], [9.0, 9.0]],
+        ]
+    )
+    attention_mask = torch.tensor([[1, 1, 0], [1, 0, 0]])
+    pooled = mean_pool_token_embeddings(token_embeddings, attention_mask)
+    expected = torch.tensor([[3.0, 5.0], [2.0, 4.0]])
+    assert torch.allclose(pooled, expected)
+
+
+def _fake_scibert(n_blocks: int = 4):
+    class FakeTransformerBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = torch.nn.Linear(4, 4)
+            self.feed_forward = torch.nn.Linear(4, 4)
+
+    class FakeBertEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.ModuleList(
+                [FakeTransformerBlock() for _ in range(n_blocks)]
+            )
+
+    class FakeBert(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embeddings = torch.nn.Embedding(8, 4)
+            self.encoder = FakeBertEncoder()
+            self.pooler = torch.nn.Linear(4, 768)
+
+        def forward(self, input_ids, attention_mask=None):
+            del attention_mask
+            batch_size, sequence_length = input_ids.shape
+            positions = torch.arange(sequence_length, dtype=torch.float32).view(
+                1, sequence_length, 1
+            )
+            hidden = positions + input_ids.unsqueeze(-1).float()
+            hidden = hidden.expand(batch_size, sequence_length, 768).contiguous()
+            return SimpleNamespace(
+                last_hidden_state=hidden,
+                pooler_output=torch.full((batch_size, 768), 7.0),
+            )
+
+    return FakeBert()
+
+
+def test_mean_pooling_reaches_the_projection_and_ignores_padding(monkeypatch):
+    monkeypatch.setattr(
+        "src.models.text2brain_model.transformers.BertModel.from_pretrained",
+        lambda *_args, **_kwargs: _fake_scibert(),
+    )
+    model = Text2BrainModel(
+        out_channels=1,
+        fc_channels=1,
+        decoder_filters=4,
+        pretrained_bert_dir="fake",
+        drop_p=0.0,
+        decoder_input_shape=[1, 1, 1],
+        encoder_pooling="mean",
+    )
+    captured = []
+    original_forward = model.fc.forward
+
+    def capture(embedding):
+        captured.append(embedding.detach().clone())
+        return original_forward(embedding)
+
+    model.fc.forward = capture
+    input_ids = torch.tensor([[1, 2, 3, 0], [4, 5, 0, 0]])
+    attention_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]])
+    model(input_ids, attention_mask)
+    hidden = model.encoder(input_ids, attention_mask).last_hidden_state
+    expected = mean_pool_token_embeddings(hidden, attention_mask)
+    assert torch.allclose(captured[0], expected)
+
+
+def test_unfreeze_last_blocks_keeps_lower_blocks_frozen(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "src.models.text2brain_model.transformers.BertModel.from_pretrained",
+        lambda *_args, **_kwargs: _fake_scibert(4),
+    )
+    mask_path = tmp_path / "brain_mask.npy"
+    np.save(mask_path, np.ones(CROP_SHAPE, dtype=np.float32))
+
+    def build_module(encoder_pooling: str) -> Text2BrainLightningModule:
+        module = Text2BrainLightningModule(
+            TrainConfig(
+                encoder_pooling=encoder_pooling,
+                unfreeze_encoder_last_n_layers=2,
+                lr_schedule="constant",
+                brain_mask_path=str(mask_path),
+                fc_channels=1,
+                decoder_filters=4,
+                decoder_input_shape=[1, 1, 1],
+            )
+        )
+        module.trainer = SimpleNamespace(estimated_stepping_batches=4)
+        return module
+
+    pooled = build_module("pooler")
+    pooled.train()
+    encoder = pooled.model.encoder
+    blocks = list(encoder.encoder.layer)
+    assert not encoder.embeddings.training
+    assert all(not parameter.requires_grad for parameter in encoder.embeddings.parameters())
+    assert all(not blocks[index].training for index in (0, 1))
+    assert all(blocks[index].training for index in (2, 3))
+    assert encoder.pooler.training
+    assert all(parameter.requires_grad for parameter in encoder.pooler.parameters())
+    assert all(parameter.requires_grad for parameter in blocks[2].parameters())
+    assert all(not parameter.requires_grad for parameter in blocks[0].parameters())
+    optimizer = pooled.configure_optimizers()
+    trained_ids = {
+        id(parameter)
+        for group in optimizer.param_groups
+        for parameter in group["params"]
+    }
+    trainable_encoder_ids = {
+        id(parameter)
+        for parameter in encoder.parameters()
+        if parameter.requires_grad
+    }
+    frozen_encoder_ids = {
+        id(parameter)
+        for parameter in encoder.parameters()
+        if not parameter.requires_grad
+    }
+    assert trainable_encoder_ids <= trained_ids
+    assert frozen_encoder_ids.isdisjoint(trained_ids)
+
+    averaged = build_module("mean")
+    averaged.train()
+    assert not averaged.model.encoder.pooler.training
+    assert all(
+        not parameter.requires_grad
+        for parameter in averaged.model.encoder.pooler.parameters()
+    )
+    mean_optimizer = averaged.configure_optimizers()
+    mean_trained_ids = {
+        id(parameter)
+        for group in mean_optimizer.param_groups
+        for parameter in group["params"]
+    }
+    assert all(
+        id(parameter) not in mean_trained_ids
+        for parameter in averaged.model.encoder.pooler.parameters()
+    )
 
 
 def test_dataset_samples_a_variant_only_when_asked(tmp_path, monkeypatch):

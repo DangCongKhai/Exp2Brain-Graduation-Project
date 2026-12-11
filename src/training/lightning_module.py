@@ -197,6 +197,8 @@ class Text2BrainLightningModule(LightningModule):
             output_activation=config.output_activation,
             output_batchnorm=config.output_batchnorm,
             freeze_encoder=config.freeze_encoder,
+            encoder_pooling=config.encoder_pooling,
+            unfreeze_encoder_last_n_layers=config.unfreeze_encoder_last_n_layers,
         )
         self.loss_fn = build_loss(
             config.loss_name, config.peak_weight, config.corr_weight
@@ -266,10 +268,15 @@ class Text2BrainLightningModule(LightningModule):
                 "lr": self.config.decoder_learning_rate,
             },
         ]
-        if not self.config.freeze_encoder:
+        trainable_encoder_parameters = [
+            parameter
+            for parameter in self.model.encoder.parameters()
+            if parameter.requires_grad
+        ]
+        if trainable_encoder_parameters:
             parameter_groups.append(
                 {
-                    "params": self.model.encoder.parameters(),
+                    "params": trainable_encoder_parameters,
                     "lr": self.config.encoder_learning_rate,
                 }
             )
