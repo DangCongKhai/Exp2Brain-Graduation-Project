@@ -1,167 +1,85 @@
-# Text2Brain Graduation Project
+# Exp2Brain: Investigating Experiment-Level Supervision for Text-to-Brain Activation Prediction
 
-Contrast-level **text → brain activation map** modeling.
+Exp2Brain predicts a brain activation map from a short description of one neuroimaging contrast. Supervision is at the experiment level: each training example is one contrast, paired with the activation volume built from the peaks reported for that contrast.
 
-Given a short neuroimaging contrast description, the model predicts a cropped 4 mm MNI activation volume. The dataset is built from NeuroQuery peak coordinates and PubMed Central full text. The model is a SciBERT encoder plus a 3D convolutional decoder, trained with Lightning.
+The encoder is SciBERT. The decoder is a 3D convolutional network. Training uses PyTorch Lightning. Maps live on a cropped 4 mm MNI grid of shape `(40, 48, 40)`.
 
-## Quick start
-
-If `data/processed/experiment_blocks.jsonl` and `data/processed/activation_maps/` are already present:
+## Setup
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-
-# train one experiment
-python scripts/run_experiments.py \
-  --experiments configs/experiments_full_text2brain.json \
-  --only full_none_mse \
-  --keep-alive
-
-# score checkpoints
-python scripts/analyze_experiments.py \
-  --experiments configs/experiments_full_text2brain.json \
-  --only full_none_mse \
-  --splits train,val,test \
-  --checkpoints best-corr,last
+.venv/bin/python -m pytest -q
 ```
 
-## Repository layout
+Python 3.12 or newer. A GPU is needed for full training. Optional `.env` keys:
 
-| Path | Role |
-|---|---|
-| `src/` | Pipeline, table parsing, text rewrite, activation maps, training |
-| `scripts/` | CLI entry points for pipeline, training, analysis, and cloud runs |
-| `configs/` | Base train config and experiment overlay registries |
-| `data/mappings/` | PMID/PMCID and article-path indexes |
-| `data/processed/` | Exported experiment blocks and activation maps |
-| `outputs/text2brain/` | Run directories, checkpoints, logs, and analysis reports |
-| `tests/` | Unit and integration tests |
+```bash
+GEMINI_API_KEY=...    # text rewrite
+HF_TOKEN=...          # upload or download runs
+HF_REPO=your-user/text2brains-runs
+```
 
-## Prerequisites and data sources
-
-### Software
-
-- Python `>= 3.12`
-- A GPU is strongly recommended for training
-- Optional: Hugging Face account for uploading finished runs
-- Optional: Gemini API key or a local OpenAI-compatible LLM for text rewrite
-
-### External corpora
-
-| Source | Used for |
-|---|---|
-| [NeuroQuery](https://neuroquery.org/) coordinate release | Peak coordinates and paper inventory |
-| [Pubget](https://pypi.org/project/pubget/) / PMC full text | Article XML, tables, captions, methods |
-| Nilearn MNI152 mask | Brain mask resampled onto the project grid |
-| [SciBERT](https://huggingface.co/allenai/scibert_scivocab_uncased) | Text encoder weights |
-
-### Artifacts needed for training
-
-These are enough to train and analyze without rebuilding the dataset:
+Training and analysis need these files already built:
 
 - `data/processed/experiment_blocks.jsonl`
 - `data/processed/activation_maps/index.jsonl`
 - `data/processed/activation_maps/**/*.npy`
 - `data/processed/activation_maps/brain_mask.npy`
 
-Rebuild from raw text/XML only if you need to change parsing, rewriting, or map construction. That path also needs `pubget_data/`, NeuroQuery files, and the caches under `data/processed/`.
+## Layout
 
-## Environment setup
+| Path | Role |
+|---|---|
+| `src/` | Parsing, map construction, training |
+| `src/benchmark/` | HCP/IBC evaluation |
+| `scripts/` | Pipeline, training, analysis, and benchmark CLIs |
+| `configs/` | Base training config and experiment registries |
+| `data/processed/` | Exported blocks and activation maps |
+| `data/external/` | Local HCP, IBC, and Neurosynth files (not committed) |
+| `docs/benchmark/` | Figures embedded below |
+| `outputs/text2brain/` | Checkpoints, logs, and correlation reports |
+| `outputs/external_benchmark/` | Benchmark tables and brain figures |
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-```
+## Data
 
-Create a `.env` in the repo root when needed:
+Training maps come from published peak coordinates, not from the original statistical images.
 
-```bash
-# text rewrite
-GEMINI_API_KEY=...
-# or a local OpenAI-compatible endpoint for --rewriter locally
+| Source | Use |
+|---|---|
+| [NeuroQuery](https://neuroquery.org/) coordinate release | Peak coordinates and the paper inventory |
+| [Pubget](https://pypi.org/project/pubget/) / PMC full text | Article XML, tables, captions, and methods |
+| Nilearn MNI152 mask | Brain mask on the project grid |
+| [SciBERT](https://huggingface.co/allenai/scibert_scivocab_uncased) | Encoder weights |
 
-# cloud experiment upload / download
-HF_TOKEN=...
-HF_REPO=your-user/text2brains-runs
-```
-
-Run tests with the project interpreter:
-
-```bash
-.venv/bin/python -m pytest -q
-```
-
-## How to run
-
-### 1. Build the dataset
-
-Pipeline stages:
-
-```bash
-python scripts/run_pipeline.py --step inventory
-python scripts/run_pipeline.py --step parse
-python scripts/run_pipeline.py --step text --rewriter gemini
-python scripts/run_pipeline.py --step export
-python scripts/build_activation_maps.py
-```
-
-Or run the first four together:
+Rebuild only when parsing or map construction changes. That path also needs `pubget_data/` and the NeuroQuery files.
 
 ```bash
 python scripts/run_pipeline.py --step all --rewriter gemini
 python scripts/build_activation_maps.py
 ```
 
-Useful options:
+`--llm-structure` and `--llm-coord-space` handle harder tables. `--keyword-split` holds out by keyword instead of by PMID. `--limit N` is for debugging.
 
-- `--llm-structure` / `--llm-coord-space` for harder tables
-- `--keyword-split` for a stricter keyword hold-out instead of a random PMID split
-- `--limit N` while debugging
+Each reported peak is converted to MNI when needed, rendered as a 9 mm FWHM Gaussian on the 4 mm grid, brain-masked, cropped, and max-normalized.
 
-### 2. Train
+## Train and score
 
-Base hyperparameters live in `configs/train_text2brain.json`. Experiment overlays live in:
+Base hyperparameters are in `configs/train_text2brain.json`.
 
-| Registry | Purpose |
+| Registry | Runs |
 |---|---|
-| `configs/experiments_text2brain.json` | Output activation × loss grid |
-| `configs/experiments_full_text2brain.json` | Full-data runs, including title-only control |
-| `configs/experiments_overfit_text2brain.json` | Subset ladder, BatchNorm ablations, matched-step runs |
-
-Single run:
-
-```bash
-python scripts/train_text2brain.py --config configs/train_text2brain.json
-```
-
-Named experiment grid, with analysis and optional Hugging Face upload:
+| `configs/experiments_text2brain.json` | Output activation and loss grid |
+| `configs/experiments_full_text2brain.json` | Full-data runs, including the title-only control |
+| `configs/experiments_overfit_text2brain.json` | Subset size, BatchNorm, and matched-step runs |
 
 ```bash
 python scripts/run_experiments.py \
-  --experiments configs/experiments_overfit_text2brain.json \
-  --only overfit_subset128_mse,overfit_subset256_mse,overfit_subset512_mse \
+  --experiments configs/experiments_full_text2brain.json \
+  --only full_none_mse \
   --keep-alive
-```
 
-Each run is written to:
-
-```text
-outputs/text2brain/<experiment_name>/seed42/
-  train_config.json
-  checkpoints/
-    best-corr-*.ckpt
-    best-mse-*.ckpt
-    last-epoch=*.ckpt
-  logs/
-  analysis/
-```
-
-### 3. Analyze
-
-```bash
 python scripts/analyze_experiments.py \
   --experiments configs/experiments_full_text2brain.json \
   --only full_none_mse \
@@ -169,17 +87,17 @@ python scripts/analyze_experiments.py \
   --checkpoints best-corr,last
 ```
 
-Text controls:
+A run is stored at `outputs/text2brain/<experiment>/seed42/`, with `best-corr`, `best-mse`, and `last` checkpoints. Use **best-corr** for held-out claims. The last checkpoint is a memorization check. Train-mode correlation can disagree with eval-mode correlation when BatchNorm is on.
+
+Title-only and shuffled-text controls:
 
 ```bash
-# title only
 python scripts/analyze_experiments.py \
   --experiments configs/experiments_full_text2brain.json \
   --only full_none_mse \
   --text-mode title-only \
   --splits val,test
 
-# shuffled text within the split
 python scripts/analyze_experiments.py \
   --experiments configs/experiments_full_text2brain.json \
   --only full_none_mse \
@@ -188,32 +106,9 @@ python scripts/analyze_experiments.py \
   --splits val,test
 ```
 
-What analysis writes:
+Those reports go under `analysis/diagnostics/` and do not replace the original-text scores. The aggregate table is `outputs/text2brain/correlation_summary.csv`. Per-sample files are `analysis/val_per_sample_correlations_best.csv` and `analysis/test_per_sample_correlations_best.csv`.
 
-- Learning curves for original-text runs
-- Correlation summaries, histograms, and peak-count plots
-- Per-sample CSVs for **val** and **test**, e.g. `val_per_sample_correlations_best.csv`
-- Aggregate tables under `outputs/text2brain/correlation_summary.csv`
-
-Diagnostic text modes are stored under `analysis/diagnostics/...` so they do not overwrite the original-text report.
-
-If you have older analysis folders:
-
-```bash
-python scripts/analyze_experiments.py --migrate-analysis
-python scripts/analyze_experiments.py --summary-only
-```
-
-### 4. Cloud notes
-
-On VastAI / RunPod, sync the processed dataset and code rather than re-parsing by default:
-
-1. Upload code, configs, `experiment_blocks.jsonl`, and `activation_maps/`
-2. Install the environment
-3. Train with `scripts/run_experiments.py`
-4. Download runs from Hugging Face if upload was enabled
-
-Example download:
+On a cloud machine, upload the code, configs, `experiment_blocks.jsonl`, and `activation_maps/`, then train there. Download a finished run with:
 
 ```bash
 hf download <HF_REPO> \
@@ -221,41 +116,9 @@ hf download <HF_REPO> \
   --local-dir outputs/text2brain
 ```
 
-## Method notes
+## In-distribution results
 
-### Targets
-
-- Reported peaks are converted to MNI when needed
-- Each peak becomes a 9 mm FWHM Gaussian on a 4 mm grid
-- Volumes are brain-masked, cropped to `(40, 48, 40)`, and max-normalized per map
-
-### Model
-
-- Encoder: SciBERT (`allenai/scibert_scivocab_uncased`)
-- Projection into a low-resolution 3D tensor
-- Decoder: transposed 3D convolutions to the cropped map
-- Optional output BatchNorm and output activations (`none`, `sigmoid`, `relu`)
-
-### Training and evaluation
-
-- Losses include MSE, brain-masked MSE, peak-weighted MSE, and combinations
-- Main metric is brain-masked Pearson correlation
-- Prefer the **best validation correlation** checkpoint for generalization claims
-- The final checkpoint is useful for memorization checks; it is not always the best held-out model
-- Train-mode logged correlation can disagree with eval-mode scoring because of BatchNorm
-
-### Important experimental findings so far
-
-- More training examples improve best validation correlation on the 128 → 256 → 512 ladder, but gains are modest
-- Removing output BatchNorm makes memorization easier, but the best validation checkpoint can get worse because memorization starts earlier
-- Output BatchNorm can collapse after a large update: gamma shrinks toward zero and predictions become nearly constant
-- Matched-update comparisons (`max_steps` + shared validation grid) are the right way to compare 512-example vs full-data learning
-
-## Current results
-
-Numbers below are mean Pearson *r* from `outputs/text2brain/correlation_summary.csv` for seed 42. Prefer the **best** checkpoint columns for generalization.
-
-### Full-data and baseline grid
+Mean brain-masked Pearson *r*, seed 42, from `correlation_summary.csv`.
 
 | Experiment | Train best | Val best | Test best |
 |---|---:|---:|---:|
@@ -264,67 +127,105 @@ Numbers below are mean Pearson *r* from `outputs/text2brain/correlation_summary.
 | `sigmoid_peak_weighted_mse` | 0.089 | — | 0.064 |
 | `none_peak_weighted_mse` | 0.092 | — | 0.060 |
 
-`full_none_mse` is currently the strongest full-data original-text run in the summary table. ReLU output activation collapses and should not be treated as a competitive baseline.
+`full_none_mse` is the strongest full-data run in that table. A ReLU output activation collapses and is not a useful baseline. Output BatchNorm can also collapse: after a large update its scale goes toward zero and the predicted map becomes nearly constant. Removing output BatchNorm makes small subsets easier to memorize, and the best validation checkpoint can get worse because that memorization starts earlier.
 
-### Subset ladder
+## External benchmark
 
-| Experiment | Train best | Val best | Test best | Notes |
-|---|---:|---:|---:|---|
-| `overfit_subset128_mse` | 0.073 | 0.034 | 0.035 | Slow fit; last ≈ best |
-| `overfit_subset256_mse` | 0.060 | 0.039 | 0.040 | Final checkpoint collapsed |
-| `overfit_subset512_mse` | 0.071 | 0.044 | 0.043 | Last checkpoint memorizes train (~0.97) |
-| `...128_no_output_bn` | 0.128 | 0.025 | 0.024 | Easy train fit; weaker held-out best |
-| `...512_no_output_bn` | 0.121 | 0.032 | 0.031 | Same pattern at 512 |
+The benchmark asks whether a model trained on peak-derived maps can recover Human Connectome Project (HCP) group z-maps from short contrast sentences. It is separate from the training Pearson score.
 
-Interpretation in one sentence: the model can memorize small subsets, especially without output BatchNorm, but held-out correlation stays low and selected generalization checkpoints remain around 0.03–0.07.
+The reported checkpoint is `full_none_peak_weighted_mse_corr_paraphrase_v1`, seed 42, `best-corr`. Figures label it **Exp2Brain**. **Text2Brain** is the official Ngo et al. checkpoint.
 
-Per-sample files for inspection:
+### Benchmark data
 
-```text
-outputs/text2brain/<experiment>/seed42/analysis/val_per_sample_correlations_best.csv
-outputs/text2brain/<experiment>/seed42/analysis/test_per_sample_correlations_best.csv
+`scripts/build_contrast_registry.py` writes `data/external/benchmark/hcp_ibc_contrast_registry.json`. The NIfTI files stay local.
+
+| Source | Role |
+|---|---|
+| [HCP S1200](https://www.humanconnectome.org/) group task z-maps in `data/external/hcp/` | Targets. 47 contrasts. |
+| [IBC](https://project.inria.fr/IBC/) maps in `data/external/ibc/` | The query is the IBC contrast sentence. For 38 contrasts, subject maps are averaged into a group map. |
+| NeuroQuery | Baseline map from the same sentence. |
+| Neurosynth v7 term associations, through NiMARE, in `data/external/neurosynth_cache/` | Baseline. A sentence with no vocabulary hit scores Dice AUC 0. |
+| Mean of the training maps | Same prediction for every query. |
+| Official Text2Brain weights | Cached under `outputs/external_benchmark/_cache/`. |
+
+The mean IBC↔HCP Dice AUC on those 38 contrasts is 0.120. The 21 contrasts above that mean are the reliable subset. The IBC map is a reliability reference, not a model score.
+
+Targets and predictions are resampled to `(40, 48, 40)`. Scores use voxels inside `brain_mask.npy`.
+
+### Scores
+
+- **Dice AUC.** From 5% to 30% of in-mask voxels, in steps of 1%, keep the voxels with the highest signed intensity and compute Dice. Integrate with the trapezoid rule. Perfect overlap is **0.25**.
+- **Pearson *r*.** Correlation of the continuous masked values, before thresholding.
+- **Pairwise accuracy.** For each prediction, how often it matches its own target better than the other targets. Chance is 0.50. The mean map sits at chance.
+
+```bash
+.venv/bin/python -m src.benchmark.run \
+  --our-run outputs/text2brain/full_none_peak_weighted_mse_corr_paraphrase_v1/seed42
 ```
+
+Add `--qualitative-only` to redraw figures from saved predictions. Outputs go to `outputs/external_benchmark/full_none_peak_weighted_mse_corr_paraphrase_v1/`.
+
+### Benchmark results
+
+| Model | Dice AUC, all 47 | Dice AUC, 21 reliable | Pearson *r*, all | Pearson *r*, reliable | Pairwise |
+|---|---:|---:|---:|---:|---:|
+| Exp2Brain | 0.107 | 0.109 | 0.294 | 0.319 | 0.605 |
+| Text2Brain | 0.100 | 0.104 | 0.274 | 0.318 | 0.637 |
+| NeuroQuery | 0.096 | 0.096 | 0.264 | 0.266 | 0.692 |
+| Mean training map | 0.078 | 0.081 | 0.165 | 0.196 | 0.500 |
+| Neurosynth | 0.061 | 0.058 | 0.103 | 0.108 | 0.681 |
+
+Neurosynth misses `Move tongue` and `2-back vs 0-back`. Those two queries add Dice AUC 0.
+
+Paired tests compare per-contrast Dice AUC. Positive *t* means Exp2Brain is higher.
+
+| Baseline | *t* | *p* | *n* |
+|---|---:|---:|---:|
+| Text2Brain | 2.87 | 6.12×10⁻³ | 47 |
+| NeuroQuery | 3.18 | 2.66×10⁻³ | 47 |
+| Neurosynth | 11.61 | 2.86×10⁻¹⁵ | 47 |
+| Mean training map | 9.96 | 4.63×10⁻¹³ | 47 |
+
+Exp2Brain overlaps the correct HCP map more than the baselines. It is less able to tell contrasts apart: pairwise accuracy is lower than Text2Brain, NeuroQuery, and Neurosynth.
+
+![Paired Dice AUC. Exp2Brain is the top row. Other rows show the paired p-value.](docs/benchmark/dice_auc_paired_tests.png)
+
+Grey bars are the IBC↔HCP Dice AUC. Contrasts are sorted from the most reliable on the left.
+
+![Dice AUC on the 21 reliable contrasts.](docs/benchmark/dice_auc_barplot_reliable.png)
+
+The brain figures are three contrasts where Exp2Brain beats every baseline, drawn with seed 0: emotional face comparison vs shape comparison, move right hand, and body image 2-back vs fixation. In the overlap figure, blue is the target only, red is the prediction only, and yellow is the intersection. The left-hand percent is the top-k threshold.
+
+![Overlap for emotional face comparison vs shape comparison.](docs/benchmark/dice_overlap_faces_shapes.png)
+
+![Top-k surfaces for the same contrast. Each row is one threshold.](docs/benchmark/threshold_montage_faces_shapes.png)
+
+![All three sampled contrasts at the top 20%.](docs/benchmark/contrasts_dice_20.png)
 
 ## Limitations
 
-- Targets are sparse coordinate-derived maps, not full statistical images from the original studies
-- Rewritten text quality varies; residual caption chrome or weak task wording still appears
-- Pearson correlation on sparse maps is noisy for few-peak contrasts
-- Large decoder learning rates without clipping can produce irreversible blank-map collapses
-- Checkpoints are large (~1 GB each); keep uploads and local sync deliberate
+- Training targets are sparse Gaussians on reported peaks. They are not the original study images, and Pearson *r* is noisy when a contrast has few peaks.
+- Rewritten training text still varies in quality.
+- A large decoder step can drive an output BatchNorm toward zero and blank the prediction. Checkpoints are about 1 GB each.
+- The Dice gain does not come with a pairwise gain.
+- IBC reliability exists for 38 contrasts, and 21 of those sit above the mean. That reference is not a score the model is expected to reach.
+- The Neurosynth baseline is a term association, not the full website meta-analysis, and two queries have no vocabulary entry.
+- One seed is reported. The brain panels are three winning contrasts, not every task.
 
-## Next steps
+## References
 
-1. **Text paraphrase augmentation**  
-   Generate multiple paraphrases per contrast sentence and sample among original + paraphrases during training. Keep val/test on the original wording.
-
-2. **Matched-update full vs 512 comparison**  
-   Finish and interpret `overfit_subset512_mse_matched_steps` against `overfit_full_mse_matched_steps` with `scripts/compare_matched_updates.py`.
-
-3. **Stabilization without relying on output BatchNorm**  
-   Keep output BatchNorm off or carefully controlled; lower decoder LR and/or add gradient clipping so memorization does not outrun generalization.
-
-4. **External benchmark**  
-   Evaluate on HCP group z-maps using contrast sentences written in the same style as the training text, after resampling onto the project grid.
-
-5. **Text-quality audit**  
-   Continue peak-count stratified inspection of training sentences and reject or rewrite weak examples before the next large train.
-
-## Resources
-
-- Dockès et al., NeuroQuery: comprehensive atlas of the human brain map
+- Dockès et al., NeuroQuery
+- Ngo et al., Text2Brain
 - SciBERT: `allenai/scibert_scivocab_uncased`
-- Nilearn / NiMARE for MNI handling and coordinate utilities
-- PyTorch Lightning for training
-- Hugging Face Hub for run storage
-- Pubget for PMC article download
+- HCP S1200 and the Individual Brain Charting (IBC) dataset
+- Nilearn, NiMARE, NeuroQuery, PyTorch Lightning, Hugging Face Hub, Pubget
 
 ## Troubleshooting
 
-| Symptom | Likely fix |
+| Symptom | Fix |
 |---|---|
-| `ModuleNotFoundError: nimare` | Use `.venv/bin/python`, not system Python |
-| Analysis refuses to overwrite old folders | Run `--migrate-analysis` once |
-| Missing joined rows | Confirm activation map files exist for the exported blocks |
-| `last-epoch` epoch mismatch | Training now fails if the final checkpoint is not the last logged epoch; rerun or restore the correct file |
-| HF download path looks wrong | Download into `outputs/text2brain` so paths stay `<experiment>/seed42/...` |
+| `ModuleNotFoundError: nimare` | Run `.venv/bin/python`, not system Python |
+| Analysis will not overwrite an old folder | Run `python scripts/analyze_experiments.py --migrate-analysis` once |
+| Missing joined rows | Confirm an activation map exists for each exported block |
+| `last-epoch` does not match the log | Training expects the final checkpoint to be the last logged epoch |
+| A Hugging Face download lands in the wrong place | Download into `outputs/text2brain` |
