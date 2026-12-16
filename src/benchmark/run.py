@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import random
+import shutil
 import traceback
 from pathlib import Path
 
@@ -22,10 +24,13 @@ from src.benchmark.predictors import (
 )
 from src.benchmark.reliability import reliability_rows
 from src.benchmark.report import (
-    plot_fig4_surface_montages,
-    plot_fig_s1_dice_overlaps,
-    plot_qualitative_glass_brains,
+    paired_tests,
+    plot_contrast_threshold_summaries,
+    plot_dice_auc_distribution,
+    plot_dice_overlaps,
     plot_reliable_dice,
+    plot_surface_montages,
+    plot_threshold_montages,
     write_score_tables,
     write_summary,
 )
@@ -38,12 +43,31 @@ DEFAULT_OUR_RUN = (
     "outputs/text2brain/"
     "full_none_unfreeze2_pooler_brain_masked_peak_weighted_mse_corr_paraphrase_v1/seed42"
 )
-LEGACY_MODEL_NAMES = {"official_text2brain": "ngohgia_text2brain"}
+_KNOWN_MODEL_NAMES = {
+    "exp2brain",
+    "text2brain",
+    "neuroquery",
+    "neurosynth",
+    "mean_train_map",
+}
+_TEXT2BRAIN_ALIASES = {"official_text2brain", "ngohgia_text2brain"}
+_COMPARISON_MODELS = ("text2brain", "neuroquery", "neurosynth", "mean_train_map")
+_QUALITATIVE_SAMPLE_SEED = 0
+_GLASS_PNG_NAMES = {
+    "exp2brain.png",
+    "text2brain.png",
+    "hcp_target.png",
+    "neuroquery.png",
+    "neurosynth.png",
+    "mean_train_map.png",
+    "ngohgia_text2brain.png",
+    "official_text2brain.png",
+}
 NGOHGIA_CHECKPOINT = "outputs/external_benchmark/_cache/ngohgia_text2brain/text2brain.safetensors"
 
 
 def canonical_model_name(model_name: str) -> str:
-    """Map the old official-Text2Brain label onto the ngohgia name.
+    """Map legacy folder names onto exp2brain and text2brain.
 
     Args:
         model_name (str): Model folder or score-table name.
@@ -51,7 +75,39 @@ def canonical_model_name(model_name: str) -> str:
     Returns:
         str: Canonical name used in new reports.
     """
-    return LEGACY_MODEL_NAMES.get(model_name, model_name)
+    if model_name in _TEXT2BRAIN_ALIASES:
+        return "text2brain"
+    if model_name in _KNOWN_MODEL_NAMES:
+        return model_name
+    return "exp2brain"
+
+
+def experiment_name(run: str | Path) -> str:
+    """Return the experiment directory name for a checkpoint run.
+
+    Args:
+        run (str | Path): Run directory, or a ``seed*`` directory inside it.
+
+    Returns:
+        str: Folder name used under ``outputs/external_benchmark``.
+    """
+    path = Path(run)
+    if path.name.startswith("seed"):
+        return path.parent.name
+    return path.name
+
+
+def output_dir_for_run(run: str | Path, repo_root: Path) -> Path:
+    """Build the benchmark directory for one checkpoint.
+
+    Args:
+        run (str | Path): Checkpoint run passed as ``--our-run``.
+        repo_root (Path): Repository root.
+
+    Returns:
+        Path: ``outputs/external_benchmark/<experiment name>``.
+    """
+    return repo_root / "outputs" / "external_benchmark" / experiment_name(run)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -64,13 +120,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--our-checkpoint", default="best-corr")
     parser.add_argument(
         "--baselines",
-        default="ngohgia_text2brain,neuroquery,neurosynth,mean_train_map",
+        default="text2brain,neuroquery,neurosynth,mean_train_map",
     )
     parser.add_argument(
         "--train-maps-glob",
         default="data/processed/activation_maps/**/*.npy",
     )
-    parser.add_argument("--output-dir", default="outputs/external_benchmark/pooler_v1")
     parser.add_argument(
         "--official-checkpoint",
         default=NGOHGIA_CHECKPOINT,
@@ -82,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--qualitative-only",
         action="store_true",
-        help="Redraw glass brains and paper figures from saved predictions.",
+        help="Redraw qualitative figures from saved predictions.",
     )
     parser.add_argument(
         "--neurosynth-only",
@@ -94,6 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
     our_runs = args.our_run or [DEFAULT_OUR_RUN]
+    if len(our_runs) != 1:
+        raise SystemExit("Pass exactly one --our-run. Each checkpoint gets its own output folder.")
+    repo_root = Path(args.repo_root).resolve()
     baselines = [name.strip() for name in args.baselines.split(",") if name.strip()]
     return BenchmarkConfig(
         registry_path=args.registry,
@@ -101,7 +159,7 @@ def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
         our_checkpoint=args.our_checkpoint,
         baselines=baselines,
         train_maps_glob=args.train_maps_glob,
-        output_dir=args.output_dir,
+        output_dir=str(output_dir_for_run(our_runs[0], repo_root)),
         official_checkpoint=args.official_checkpoint,
         official_bert_dir=args.official_bert_dir,
         neuroquery_data_dir=args.neuroquery_data_dir,
@@ -223,7 +281,7 @@ def build_predictors(config: BenchmarkConfig, repo_root: Path, reference_image) 
             if baseline == "mean_train_map":
                 paths = training_map_paths(config.train_maps_glob, repo_root)
                 predictors.append(MeanTrainingMapPredictor(paths))
-            elif baseline in {"official_text2brain", "ngohgia_text2brain"}:
+            elif baseline in {"text2brain", "official_text2brain", "ngohgia_text2brain"}:
                 checkpoint = Path(config.official_checkpoint)
                 if not checkpoint.is_absolute():
                     checkpoint = repo_root / checkpoint
@@ -337,11 +395,83 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
         output_dir,
     )
     plot_reliable_dice(scores, reliability, output_dir / "dice_auc_barplot_reliable.png")
+    plot_dice_auc_distribution(
+        scores,
+        summary["paired_tests_vs_reference"],
+        reference_model,
+        output_dir / "dice_auc_paired_tests.png",
+    )
+    example_contrast_ids = select_qualitative_contrasts(scores)
     _write_qualitative_figures(
-        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask
+        entries,
+        predictions_by_model,
+        targets,
+        ibc_maps,
+        output_dir,
+        brain_mask,
+        example_contrast_ids,
     )
     logger.info("Wrote benchmark report to %s", output_dir)
     return summary
+
+
+def select_qualitative_contrasts(
+    scores: list[PerContrastScore],
+    limit: int = 3,
+) -> list[str]:
+    """Pick contrasts where Exp2Brain beats every other model.
+
+    When more than ``limit`` contrasts win, three of them are drawn with
+    ``random.Random(0)`` so the same scores always produce the same sample.
+    When fewer win, the remaining slots are filled from Exp2Brain's next-highest
+    Dice AUC, in that order.
+
+    Args:
+        scores (list[PerContrastScore]): Per-contrast scores for every model.
+        limit (int): Number of contrasts to return.
+
+    Returns:
+        list[str]: Contrast ids. Sampled winners keep the random order.
+    """
+    dice_by_model: dict[str, dict[str, float]] = {}
+    for score in scores:
+        dice_by_model.setdefault(score.model, {})[score.contrast_id] = score.dice_auc
+    exp2brain_scores = dice_by_model.get("exp2brain", {})
+    winners: list[tuple[float, str]] = []
+    remaining: list[tuple[float, str]] = []
+    for contrast_id, exp2brain_dice in exp2brain_scores.items():
+        beats_every_other_model = True
+        for model_name in _COMPARISON_MODELS:
+            other_dice = dice_by_model.get(model_name, {}).get(contrast_id)
+            if other_dice is not None and not exp2brain_dice > other_dice:
+                beats_every_other_model = False
+                break
+        if beats_every_other_model:
+            winners.append((exp2brain_dice, contrast_id))
+        else:
+            remaining.append((exp2brain_dice, contrast_id))
+    winners.sort(key=lambda item: (-item[0], item[1]))
+    remaining.sort(key=lambda item: (-item[0], item[1]))
+    if len(winners) > limit:
+        sampled = random.Random(_QUALITATIVE_SAMPLE_SEED).sample(winners, limit)
+        chosen = [contrast_id for _, contrast_id in sampled]
+    else:
+        chosen = [contrast_id for _, contrast_id in winners]
+    for _, contrast_id in remaining:
+        if len(chosen) >= limit:
+            break
+        chosen.append(contrast_id)
+    return chosen
+
+
+def _prediction_load_rank(folder_name: str) -> tuple[int, str]:
+    priority = {
+        "exp2brain": 0,
+        "text2brain": 0,
+        "ngohgia_text2brain": 1,
+        "official_text2brain": 2,
+    }
+    return (priority.get(folder_name, 3), folder_name)
 
 
 def load_saved_predictions(
@@ -363,9 +493,13 @@ def load_saved_predictions(
     if not predictions_root.is_dir():
         raise FileNotFoundError(f"No saved predictions at {predictions_root}")
     predictions_by_model: dict[str, dict[str, np.ndarray]] = {}
-    for model_dir in sorted(path for path in predictions_root.iterdir() if path.is_dir()):
+    model_dirs = sorted(
+        (path for path in predictions_root.iterdir() if path.is_dir()),
+        key=lambda path: _prediction_load_rank(path.name),
+    )
+    for model_dir in model_dirs:
         model_name = canonical_model_name(model_dir.name)
-        if model_name in predictions_by_model and model_dir.name in LEGACY_MODEL_NAMES:
+        if model_name in predictions_by_model:
             continue
         model_maps: dict[str, np.ndarray] = {}
         for contrast_id in contrast_ids:
@@ -398,16 +532,46 @@ def _write_qualitative_figures(
     ibc_maps: dict[str, np.ndarray],
     output_dir: Path,
     brain_mask: np.ndarray,
+    contrast_ids: list[str],
 ) -> None:
-    plot_qualitative_glass_brains(
-        entries, predictions_by_model, targets, output_dir, brain_mask
+    selected = set(contrast_ids)
+    _remove_replaced_glass_brains(output_dir, selected)
+    plot_surface_montages(
+        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask, selected
     )
-    plot_fig4_surface_montages(
-        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask
+    plot_dice_overlaps(
+        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask, selected
     )
-    plot_fig_s1_dice_overlaps(
-        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask
+    plot_threshold_montages(
+        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask, selected
     )
+    plot_contrast_threshold_summaries(
+        entries,
+        predictions_by_model,
+        targets,
+        ibc_maps,
+        output_dir,
+        brain_mask,
+        contrast_ids,
+    )
+
+
+def _remove_replaced_glass_brains(output_dir: Path, contrast_ids: set[str]) -> None:
+    """Delete per-model glass PNGs and contrast folders that are no longer selected."""
+    qualitative_dir = output_dir / "qualitative"
+    if not qualitative_dir.is_dir():
+        return
+    selected_names = {contrast_id.lower() for contrast_id in contrast_ids}
+    for path in qualitative_dir.iterdir():
+        if path.is_dir() and path.name not in selected_names:
+            shutil.rmtree(path)
+            continue
+        if not path.is_dir():
+            continue
+        for image_name in _GLASS_PNG_NAMES:
+            image_path = path / image_name
+            if image_path.is_file():
+                image_path.unlink()
 
 
 def regenerate_qualitative_figures(config: BenchmarkConfig) -> None:
@@ -427,15 +591,38 @@ def regenerate_qualitative_figures(config: BenchmarkConfig) -> None:
         output_dir.parent / "_cache" / "ibc_group",
         reference_image,
     )
-    contrast_ids = {entry.contrast_id for entry in entries if entry.paper_in_fig4}
-    predictions_by_model = load_saved_predictions(output_dir, contrast_ids)
+    scores = _scores_from_table(output_dir / "per_contrast_scores.csv")
+    reliability_path = output_dir / "reliability_by_contrast.csv"
+    if reliability_path.is_file():
+        reliability = _reliability_from_table(reliability_path)
+    else:
+        reliability = reliability_rows(entries, ibc_maps, targets, brain_mask)
+    reference_model = "exp2brain"
+    summary_path = output_dir / "summary.json"
+    if summary_path.is_file():
+        stored_reference = json.loads(summary_path.read_text()).get("reference_model", reference_model)
+        reference_model = canonical_model_name(str(stored_reference))
+    plot_reliable_dice(scores, reliability, output_dir / "dice_auc_barplot_reliable.png")
+    other_models = [
+        model_name
+        for model_name in dict.fromkeys(score.model for score in scores)
+        if model_name != reference_model
+    ]
+    plot_dice_auc_distribution(
+        scores,
+        paired_tests(reference_model, scores, other_models),
+        reference_model,
+        output_dir / "dice_auc_paired_tests.png",
+    )
+    contrast_ids = select_qualitative_contrasts(scores)
+    predictions_by_model = load_saved_predictions(output_dir, set(contrast_ids))
     _write_qualitative_figures(
-        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask
+        entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask, contrast_ids
     )
     logger.info("Rewrote qualitative figures in %s", output_dir / "qualitative")
 
 
-def _scores_from_table(table_path: Path) -> list[PerContrastScore]:
+def _scores_from_table(table_path: Path, canonicalize: bool = True) -> list[PerContrastScore]:
     import pandas as pd
 
     frame = pd.read_csv(table_path)
@@ -449,11 +636,14 @@ def _scores_from_table(table_path: Path) -> list[PerContrastScore]:
         failure_reason = row.get("failure_reason", "")
         if failure_reason is None or pd.isna(failure_reason):
             failure_reason = ""
+        model_name = str(row["model"])
+        if canonicalize:
+            model_name = canonical_model_name(model_name)
         scores.append(
             PerContrastScore(
                 contrast_id=str(row["contrast_id"]),
                 query_text=str(row["query_text"]),
-                model=canonical_model_name(str(row["model"])),
+                model=model_name,
                 dice_auc=float(row["dice_auc"]),
                 pearson_r=pearson_value,
                 failed=bool(row["failed"]),
@@ -461,6 +651,25 @@ def _scores_from_table(table_path: Path) -> list[PerContrastScore]:
             )
         )
     return scores
+
+
+def _reliability_from_table(table_path: Path):
+    import pandas as pd
+
+    from src.benchmark.schemas import ReliabilityRow
+
+    frame = pd.read_csv(table_path)
+    rows = []
+    for row in frame.to_dict(orient="records"):
+        rows.append(
+            ReliabilityRow(
+                contrast_id=str(row["contrast_id"]),
+                query_text=str(row["query_text"]),
+                dice_auc=float(row["dice_auc"]),
+                reliable=bool(row["reliable"]),
+            )
+        )
+    return rows
 
 
 def refresh_neurosynth_scores(config: BenchmarkConfig) -> None:

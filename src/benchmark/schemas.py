@@ -24,7 +24,7 @@ class BenchmarkConfig(BaseModel):
     our_checkpoint: str = "best-corr"
     baselines: list[str] = Field(default_factory=list)
     train_maps_glob: str = "data/processed/activation_maps/**/*.npy"
-    output_dir: str = "outputs/external_benchmark/pooler_v1"
+    output_dir: str = ""
     official_checkpoint: str = "outputs/external_benchmark/_cache/ngohgia_text2brain/text2brain.safetensors"
     official_bert_dir: str = "allenai/scibert_scivocab_uncased"
     neuroquery_data_dir: str | None = None

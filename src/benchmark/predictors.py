@@ -74,13 +74,14 @@ def training_map_paths(pattern: str, repo_root: Path) -> list[Path]:
 class OurModelPredictor:
     """Run a trained project checkpoint on contrast queries."""
 
+    name = "exp2brain"
+
     def __init__(self, run_dir: Path, checkpoint_name: str, repo_root: Path) -> None:
         from transformers import BertTokenizer
 
         from src.training.config import load_train_config
         from src.training.utilities import find_named_checkpoint, load_trained_module
 
-        self.name = Path(run_dir).parent.name if Path(run_dir).name.startswith("seed") else Path(run_dir).name
         checkpoint_path = find_named_checkpoint(run_dir, checkpoint_name)
         if checkpoint_path is None:
             raise FileNotFoundError(f"No {checkpoint_name} checkpoint in {run_dir}")
@@ -107,9 +108,9 @@ class OurModelPredictor:
 
 
 class OfficialText2BrainPredictor:
-    """Run the public Text2Brain checkpoint from Ngo et al. (ngohgia/text2brain)."""
+    """Run the public Text2Brain checkpoint from Ngo et al."""
 
-    name = "ngohgia_text2brain"
+    name = "text2brain"
 
     def __init__(self, checkpoint_path: Path, pretrained_bert_dir: str) -> None:
         from src.benchmark.official_text2brain import (

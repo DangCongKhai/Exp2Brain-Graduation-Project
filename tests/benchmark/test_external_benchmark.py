@@ -84,13 +84,70 @@ def test_query_terms_expand_hyphenated_contrasts():
     assert query_terms("Move tongue") == ["move", "tongue", "move tongue"]
 
 
-def test_ngohgia_baseline_name_and_alias():
-    from src.benchmark.predictors import OfficialText2BrainPredictor
-    from src.benchmark.run import canonical_model_name
+def test_exp2brain_and_text2brain_names():
+    from src.benchmark.predictors import OfficialText2BrainPredictor, OurModelPredictor
+    from src.benchmark.run import canonical_model_name, experiment_name
 
-    assert OfficialText2BrainPredictor.name == "ngohgia_text2brain"
-    assert canonical_model_name("official_text2brain") == "ngohgia_text2brain"
-    assert canonical_model_name("neurosynth") == "neurosynth"
+    assert OurModelPredictor.name == "exp2brain"
+    assert OfficialText2BrainPredictor.name == "text2brain"
+    assert canonical_model_name("official_text2brain") == "text2brain"
+    assert canonical_model_name("ngohgia_text2brain") == "text2brain"
+    assert canonical_model_name("full_none_peak_weighted_mse_corr_paraphrase_v1") == "exp2brain"
+    assert canonical_model_name("neuroquery") == "neuroquery"
+    assert experiment_name("outputs/text2brain/full_none_peak_weighted_mse_corr_paraphrase_v1/seed42") == (
+        "full_none_peak_weighted_mse_corr_paraphrase_v1"
+    )
+
+
+def test_select_qualitative_contrasts_samples_winners_then_fills():
+    import random
+
+    from src.benchmark.run import select_qualitative_contrasts
+    from src.benchmark.schemas import PerContrastScore
+
+    def score(contrast_id: str, model: str, dice_auc: float) -> PerContrastScore:
+        return PerContrastScore(
+            contrast_id=contrast_id,
+            query_text=contrast_id,
+            model=model,
+            dice_auc=dice_auc,
+        )
+
+    contrast_dice = {
+        "win_high": {"exp2brain": 0.90, "text2brain": 0.40, "neuroquery": 0.30, "neurosynth": 0.10, "mean_train_map": 0.20},
+        "win_mid": {"exp2brain": 0.40, "text2brain": 0.20, "neuroquery": 0.10, "neurosynth": 0.10, "mean_train_map": 0.10},
+        "lose_high_ours": {"exp2brain": 0.35, "text2brain": 0.50, "neuroquery": 0.10, "neurosynth": 0.10, "mean_train_map": 0.10},
+        "win_other": {"exp2brain": 0.30, "text2brain": 0.10, "neuroquery": 0.10, "neurosynth": 0.10, "mean_train_map": 0.10},
+        "win_low": {"exp2brain": 0.20, "text2brain": 0.10, "neuroquery": 0.05, "neurosynth": 0.05, "mean_train_map": 0.05},
+    }
+    scores = [
+        score(contrast_id, model, dice_auc)
+        for contrast_id, model_scores in contrast_dice.items()
+        for model, dice_auc in model_scores.items()
+    ]
+    winner_rows = [
+        (0.90, "win_high"),
+        (0.40, "win_mid"),
+        (0.30, "win_other"),
+        (0.20, "win_low"),
+    ]
+    winner_rows.sort(key=lambda item: (-item[0], item[1]))
+    expected_sample = [
+        contrast_id for _, contrast_id in random.Random(0).sample(winner_rows, 3)
+    ]
+    assert select_qualitative_contrasts(scores, limit=3) == expected_sample
+    assert select_qualitative_contrasts(scores, limit=3) == expected_sample
+    assert expected_sample != ["win_high", "win_mid", "win_other"]
+    fewer_winners = [
+        item
+        for item in scores
+        if item.contrast_id not in {"win_low", "win_other"}
+    ]
+    assert select_qualitative_contrasts(fewer_winners, limit=3) == [
+        "win_high",
+        "win_mid",
+        "lose_high_ours",
+    ]
 
 
 def test_overlap_label_volume_marks_target_prediction_and_intersection():
