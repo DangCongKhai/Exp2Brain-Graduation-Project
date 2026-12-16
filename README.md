@@ -207,7 +207,6 @@ The brain figures are three contrasts where Exp2Brain beats every baseline, draw
 - Training targets are sparse Gaussians on reported peaks. They are not the original study images, and Pearson *r* is noisy when a contrast has few peaks.
 - Rewritten training text still varies in quality.
 - A large decoder step can drive an output BatchNorm toward zero and blank the prediction. Checkpoints are about 1 GB each.
-- HCP z-maps are a different kind of target from the peak maps used in training. A Dice AUC near 0.11 is above the baselines and far from the perfect value of 0.25.
 - The Dice gain does not come with a pairwise gain.
 - IBC reliability exists for 38 contrasts, and 21 of those sit above the mean. That reference is not a score the model is expected to reach.
 - The Neurosynth baseline is a term association, not the full website meta-analysis, and two queries have no vocabulary entry.
