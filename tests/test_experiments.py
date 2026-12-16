@@ -106,6 +106,38 @@ def test_full_unfreeze_overlays_select_pooling_and_top_blocks():
     assert mean.encoder_pooling == "mean"
 
 
+def test_regularization_overlays_share_dropout_and_weight_decay():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_full_text2brain.json"
+    )
+    control = build_experiment_config(
+        base, registry, "full_none_peak_weighted_mse_corr_paraphrase_v1"
+    )
+    unfreeze2 = build_experiment_config(
+        base,
+        registry,
+        "full_none_peak_weighted_mse_corr_paraphrase_v1_unfreeze2_dropout_0_7_weight_decay_0_01",
+    )
+    unfreeze1 = build_experiment_config(
+        base,
+        registry,
+        "full_none_peak_weighted_mse_corr_paraphrase_v1_unfreeze1_dropout_0_7_weight_decay_0_01",
+    )
+    for config in (unfreeze2, unfreeze1):
+        assert config.loss_name == control.loss_name
+        assert config.use_text_variants is True
+        assert config.peak_weight == control.peak_weight
+        assert config.corr_weight == control.corr_weight
+        assert config.early_stopping_patience == control.early_stopping_patience
+        assert config.output_batchnorm is True
+        assert config.dropout == 0.7
+        assert config.weight_decay == 0.01
+    assert unfreeze2.unfreeze_encoder_last_n_layers == 2
+    assert unfreeze1.unfreeze_encoder_last_n_layers == 1
+
+
 def test_overfit_registry_uses_constant_lr_and_no_early_stopping():
     repo_root = Path(__file__).resolve().parents[1]
     base = load_train_config(repo_root / "configs/train_text2brain.json")

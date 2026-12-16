@@ -102,5 +102,33 @@
     "early_stopping_patience": 150,
     "unfreeze_encoder_last_n_layers": 2,
     "encoder_pooling": "mean"
+  },
+  "full_none_peak_weighted_mse_corr_paraphrase_v1_unfreeze2_dropout_0_7_weight_decay_0_01": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 150,
+    "dropout": 0.7,
+    "weight_decay": 0.01,
+    "unfreeze_encoder_last_n_layers": 2
+  },
+  "full_none_peak_weighted_mse_corr_paraphrase_v1_unfreeze1_dropout_0_7_weight_decay_0_01": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "early_stopping_patience": 150,
+    "unfreeze_encoder_last_n_layers": 1,
+    "dropout": 0.7,
+    "weight_decay": 0.01
   }
 }
