@@ -11,3 +11,7 @@ pmid,table_id,reason
 25583608,t0015,Ignore one additional peak
 23251704,pone-0052267-t001,NQ extracts wrong coordinates
 17389911,pone-0000320-t003,NQ misses 1 record
+28053642,tab3,NQ shifted onto the t column
+22682434,T3,NQ stored y z and T instead of x y z
+27799910,T3,NQ misses the ragged-row peak
+23936212,pone-0070480-t001,NQ repeated y as z

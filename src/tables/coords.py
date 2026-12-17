@@ -64,6 +64,23 @@ _COORD_DATA_TRIPLET = _TRIPLET.format(
     prefix=r"\s*",
     postfix=r"\s*",
 )
+# Same triple, without ^ and $, so one cell can hold several peaks.
+# A following peak may be glued on by a minus sign ("−8−42").
+_COORD_DATA_TRIPLET_REPEAT = re.compile(
+    r"""(?ix)
+    [\[({{]?
+    \s*(?P<x>"""
+    + _NB_PATTERN
+    + r""")\s*(?:,|;|\s)\s*
+    (?P<y>"""
+    + _NB_PATTERN
+    + r""")\s*(?:,|;|\s)\s*
+    (?P<z>"""
+    + _NB_PATTERN
+    + r""")\s*
+    [])}}]?
+    """
+)
 
 _COMPARISON_KEYWORD = re.compile(
     r"(?i)\b(comparisons?|contrasts?|conditions?|protocols?)\b"
@@ -135,16 +152,64 @@ def to_float(value: str | None) -> float | None:
         return None
 
 
-def split_xyz_triplet(cell: str) -> tuple[float, float, float] | None:
-    found = re.match(_COORD_DATA_TRIPLET, normalize_text(cell))
-    if found is None:
-        return None
+def _triplet_from_match(found: re.Match[str]) -> tuple[float, float, float] | None:
     x = to_float(found.group("x"))
     y = to_float(found.group("y"))
     z = to_float(found.group("z"))
     if x is None or y is None or z is None:
         return None
     return (x, y, z)
+
+
+def split_all_xyz_triplets(cell: str) -> list[tuple[float, float, float]]:
+    """Return every x, y, z triple written in one cell.
+
+    Args:
+        cell (str): A coordinate cell. Several peaks may be separated by
+            spaces, or glued where one z meets the next minus sign.
+
+    Returns:
+        list[tuple[float, float, float]]: Peaks in left-to-right order.
+    """
+    peaks: list[tuple[float, float, float]] = []
+    for found in _COORD_DATA_TRIPLET_REPEAT.finditer(normalize_text(cell)):
+        coord = _triplet_from_match(found)
+        if coord is not None:
+            peaks.append(coord)
+    return peaks
+
+
+def peaks_in_packed_cell(cell: str) -> list[tuple[float, float, float]]:
+    """Return the peaks written in one coordinate cell.
+
+    Several peaks are kept only when the cell contains more than one distinct
+    triple, including a later triple glued on by a minus sign. A single triple
+    is kept only when it is the whole cell. A trailing comma, a repeated
+    parenthetical, or a trailing letter does not become an extra peak.
+
+    Args:
+        cell (str): Text of one packed x, y, z cell.
+
+    Returns:
+        list[tuple[float, float, float]]: Peaks in left-to-right order.
+    """
+    distinct: list[tuple[float, float, float]] = []
+    for coord in split_all_xyz_triplets(cell):
+        if coord not in distinct:
+            distinct.append(coord)
+    if len(distinct) >= 2:
+        return distinct
+    single = split_xyz_triplet(cell)
+    if single is None:
+        return []
+    return [single]
+
+
+def split_xyz_triplet(cell: str) -> tuple[float, float, float] | None:
+    found = re.match(_COORD_DATA_TRIPLET, normalize_text(cell))
+    if found is None:
+        return None
+    return _triplet_from_match(found)
 
 
 def is_coord_header(text: str) -> bool:
@@ -775,33 +840,53 @@ def is_plausible_brain_coord(coord: tuple[float, float, float]) -> bool:
     return True
 
 
-def extract_xyz_from_cells(
+def extract_xyz_list_from_cells(
     cells: Sequence[str],
     xyz_group: tuple[int, int, int],
-) -> tuple[float, float, float] | None:
-    """Extract x,y,z from a row given one (x,y,z) column-index group.
+) -> list[tuple[float, float, float]]:
+    """Extract every peak in one (x, y, z) column group.
 
-    If all three indices are equal, treat that cell as an x,y,z triplet string.
+    A packed group (the same column three times) can hold several triples
+    in that one cell. Split columns still yield at most one peak.
+
+    Args:
+        cells (Sequence[str]): One body row.
+        xyz_group (tuple[int, int, int]): Column indexes for x, y, and z.
+
+    Returns:
+        list[tuple[float, float, float]]: Plausible peaks, in cell order.
     """
     xi, yi, zi = xyz_group
     if min(xi, yi, zi) < 0:
-        return None
+        return []
     if xi == yi == zi:
         if xi >= len(cells):
-            return None
-        coord = split_xyz_triplet(cells[xi])
+            return []
+        coords = peaks_in_packed_cell(cells[xi])
     else:
         if max(xi, yi, zi) >= len(cells):
-            return None
+            return []
         x = to_float(cells[xi])
         y = to_float(cells[yi])
         z = to_float(cells[zi])
         if x is None or y is None or z is None:
-            return None
-        coord = (x, y, z)
-    if coord is None or not is_plausible_brain_coord(coord):
+            return []
+        coords = [(x, y, z)]
+    return [coord for coord in coords if is_plausible_brain_coord(coord)]
+
+
+def extract_xyz_from_cells(
+    cells: Sequence[str],
+    xyz_group: tuple[int, int, int],
+) -> tuple[float, float, float] | None:
+    """Extract the first x,y,z from a row given one column-index group.
+
+    If all three indices are equal, treat that cell as an x,y,z triplet string.
+    """
+    peaks = extract_xyz_list_from_cells(cells, xyz_group)
+    if not peaks:
         return None
-    return coord
+    return peaks[0]
 
 
 _SIDE_TOKEN = re.compile(r"(?i)^(l|r|lh|rh|left|right)$")
@@ -851,21 +936,8 @@ def extract_all_xyz_from_cells(
         found.append(coord)
 
     for group in xyz_groups:
-        _add(extract_xyz_from_cells(cell_list, group))
-
-    # Only scan numeric runs when header groups produced nothing
-    # if not found:
-    #     print("No xyz groups found, scanning numeric runs")
-    #     for i in range(len(cell_list) - 2):
-    #         x = to_float(cell_list[i])
-    #         y = to_float(cell_list[i + 1])
-    #         z = to_float(cell_list[i + 2])
-    #         if x is None or y is None or z is None:
-    #             continue
-    #         coord = (x, y, z)
-    #         if is_plausible_brain_coord(coord):
-    #             _add(coord)
-
+        for coord in extract_xyz_list_from_cells(cell_list, group):
+            _add(coord)
     return found
 
 

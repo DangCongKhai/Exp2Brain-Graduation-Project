@@ -36,7 +36,7 @@ from src.tables.classify import (
 from src.tables.coords import (
     detect_coordinate_space,
     extract_all_xyz_from_cells,
-    extract_xyz_from_cells,
+    extract_xyz_list_from_cells,
     normalize_text,
     slugify,
     split_header_leaf_label,
@@ -450,14 +450,14 @@ def parse_table_element(
         nonlocal current_coords, current_key
         found: list[tuple[float, float, float]] = []
         for group, stem in zip(xyz_groups, group_labels):
-            peak = extract_xyz_from_cells(cells, group)
-            if peak is None:
+            group_peaks = extract_xyz_list_from_cells(cells, group)
+            if not group_peaks:
                 continue
-            found.append(peak)
+            found.extend(group_peaks)
             field, contrast = split_header_leaf_label(stem)
             set_key((field, contrast))
             if current_key is not None:
-                current_coords.append(peak)
+                current_coords.extend(group_peaks)
         return found
 
     # Use expanded grid so rowspan contrast labels appear on every covered row
@@ -598,15 +598,15 @@ def parse_table_element(
             # Row label × header group (e.g. 1.5 T / 3 T)
             peaks = []
             for group, stem in zip(xyz_groups, group_labels):
-                peak = extract_xyz_from_cells(cells, group)
-                if peak is None:
+                group_peaks = extract_xyz_list_from_cells(cells, group)
+                if not group_peaks:
                     continue
-                peaks.append(peak)
+                peaks.extend(group_peaks)
                 field, rest = split_header_leaf_label(stem)
                 outer = field or stem
                 set_key((outer, inner_label))
                 if current_key is not None:
-                    current_coords.append(peak)
+                    current_coords.extend(group_peaks)
         else:
             peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=len(cells))
             if peaks:

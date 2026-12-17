@@ -2,6 +2,7 @@
 
 from src.tables.coords import (
     _axis_letter_from_header,
+    extract_all_xyz_from_cells,
     extract_xyz_candidates_from_header_cells,
     extract_xyz_from_cells,
     find_comparison_column,
@@ -11,6 +12,7 @@ from src.tables.coords import (
     normalize_text,
     select_xyz_groups_from_candidates,
     slugify,
+    split_all_xyz_triplets,
     split_xyz_triplet,
     to_float,
     xyz_group_hit_count,
@@ -1081,4 +1083,34 @@ def test_select_keeps_axis_groups_beside_a_coordinate_header():
         header_cells=header_cells,
     )
     assert groups == [(2, 3, 4), (5, 6, 7), (8, 9, 10)]
+
+
+def test_packed_cell_keeps_every_peak_including_a_glued_minus():
+    assert split_all_xyz_triplets("70 −12 −14") == [(70.0, -12.0, -14.0)]
+    assert split_xyz_triplet("70 −12 −14") == (70.0, -12.0, -14.0)
+    assert split_all_xyz_triplets("54 −48 8 48 −56 0 64 −32 −2") == [
+        (54.0, -48.0, 8.0),
+        (48.0, -56.0, 0.0),
+        (64.0, -32.0, -2.0),
+    ]
+    assert split_all_xyz_triplets("−62 −10 −8−42 −10 −4−38 −14 12") == [
+        (-62.0, -10.0, -8.0),
+        (-42.0, -10.0, -4.0),
+        (-38.0, -14.0, 12.0),
+    ]
+    assert extract_all_xyz_from_cells(
+        ["region", "54 −48 8 48 −56 0 64 −32 −2"],
+        [(1, 1, 1)],
+    ) == [
+        (54.0, -48.0, 8.0),
+        (48.0, -56.0, 0.0),
+        (64.0, -32.0, -2.0),
+    ]
+    assert extract_all_xyz_from_cells(["region", "36,10,-22,"], [(1, 1, 1)]) == []
+    assert extract_all_xyz_from_cells(
+        ["region", "+12.0, −55.0, +16.0 (+12, −55, +16)"],
+        [(1, 1, 1)],
+    ) == []
+    assert extract_all_xyz_from_cells(["region", "34.5. −72. −10.5"], [(1, 1, 1)]) == []
+    assert extract_all_xyz_from_cells(["region", "(48,7,26)a"], [(1, 1, 1)]) == []
 
