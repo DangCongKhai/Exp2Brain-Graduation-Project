@@ -111,7 +111,7 @@ def test_reconcile_keeps_large_same_count_deltas_as_mismatch():
     assert result["status"] == ValidationStatus.MISMATCH.value
 
 
-def test_reconcile_accepts_superset_with_more_than_one_extra_peak():
+def test_reconcile_keeps_more_than_one_extra_peak_as_superset():
     parsed = _parsed_with_coords(
         [
             (10.0, 20.0, 30.0),
@@ -120,10 +120,10 @@ def test_reconcile_accepts_superset_with_more_than_one_extra_peak():
         ]
     )
     result = reconcile(parsed, {(10.0, 20.0, 30.0)})
-    assert result["status"] == ValidationStatus.EXACT_MATCH.value
+    assert result["status"] == ValidationStatus.SUPERSET.value
 
 
-def test_reconcile_keeps_single_extra_peak_as_superset():
+def test_reconcile_accepts_single_extra_peak_as_exact_match():
     parsed = _parsed_with_coords(
         [
             (10.0, 20.0, 30.0),
@@ -131,4 +131,4 @@ def test_reconcile_keeps_single_extra_peak_as_superset():
         ]
     )
     result = reconcile(parsed, {(10.0, 20.0, 30.0)})
-    assert result["status"] == ValidationStatus.SUPERSET.value
+    assert result["status"] == ValidationStatus.EXACT_MATCH.value

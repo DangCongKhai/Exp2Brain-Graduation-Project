@@ -268,6 +268,10 @@ def _axis_letter_from_header(text: str) -> str | None:
         return axis_leaf.group(1).lower()
     if re.match(r"(?i)^(?:z-?max|zmax)$", normalized):
         return None
+    # "Max Z (mm)" names the z coordinate. "Max z-score" and a bare "Max Z"
+    # have no unit, so they stay statistics.
+    if re.match(r"(?i)^max(?:imum)?\s+z\s*\([^)]+\)$", normalized):
+        return "z"
     if _STAT_AXIS_NOISE.search(normalized):
         return None
     if _COORD_HEAD_XYZ.search(normalized):
@@ -284,21 +288,40 @@ def _axis_triplets_from_cells(
 ) -> list[tuple[int, int, int]]:
     """Build x/y/z triplets from axis-labelled cells in one row or span."""
     axis_cells: list[tuple[int, str]] = []
-    peak_axes: dict[str, int] = {}
-    for cell in cells:
+    peak_groups: list[tuple[int, int, int]] = []
+    current_peak: dict[str, int] = {}
+
+    def flush_peak_group() -> None:
+        if (
+            {"x", "y", "z"} <= set(current_peak)
+            and current_peak["x"] < current_peak["y"] < current_peak["z"]
+        ):
+            peak_groups.append(
+                (current_peak["x"], current_peak["y"], current_peak["z"])
+            )
+
+    ordered_cells = sorted(
+        cells,
+        key=lambda cell: int(_cell_value(cell, "col_index") or 0),
+    )
+    for cell in ordered_cells:
         text = _cell_text(cell)
         peak_axis = re.match(
             r"(?i)^peak\s+([xyz])(?:\s*\([^)]*\))?$",
             text,
         )
         if peak_axis is not None:
-            peak_axes[peak_axis.group(1).lower()] = int(
-                _cell_value(cell, "col_index") or 0
-            )
+            letter = peak_axis.group(1).lower()
+            column = int(_cell_value(cell, "col_index") or 0)
+            if letter == "x" and "x" in current_peak:
+                flush_peak_group()
+                current_peak = {}
+            current_peak[letter] = column
         axis = _axis_letter_from_header(text)
         if axis is None:
             continue
         axis_cells.append((int(_cell_value(cell, "col_index") or 0), axis))
+    flush_peak_group()
     axis_cells.sort(key=lambda item: item[0])
     triplets: list[tuple[int, int, int]] = []
     index = 0
@@ -319,9 +342,51 @@ def _axis_triplets_from_cells(
         if y_col is not None and z_col is not None:
             triplets.append((col_index, y_col, z_col))
         index += 1
-    if {"x", "y", "z"} <= set(peak_axes) and peak_axes["x"] < peak_axes["y"] < peak_axes["z"]:
-        triplets.append((peak_axes["x"], peak_axes["y"], peak_axes["z"]))
+    for peak_group in peak_groups:
+        if peak_group not in triplets:
+            triplets.append(peak_group)
     return triplets
+
+
+_STAT_PACKED_COLUMN = re.compile(
+    r"(?i)\b("
+    r"sd|s\.d\.|std\.?|standard\s+deviation|"
+    r"voxel|voxels|volume|cluster|size|"
+    r"t-?value|t-?score|z-?score|p-?value|peak\s*z"
+    r")\b"
+)
+
+
+def _packed_column_is_statistic(
+    cells_by_row: dict[int, list[HeaderCellDict | Any]],
+    row_indices: Sequence[int],
+    parent_row: int,
+    column: int,
+) -> bool:
+    """True when the leaf under ``column`` is a statistic, not a coordinate.
+
+    A header such as "Coordinates (x, y, z)" can span both the mean and the
+    standard deviation. The mean column is a peak. The SD column is not.
+
+    Args:
+        cells_by_row: Header cells grouped by row index.
+        row_indices: Row indexes in the header.
+        parent_row: Row of the spanning coordinate header.
+        column: Column to test.
+
+    Returns:
+        bool: Whether a single-column leaf names a statistic.
+    """
+    for row_index in row_indices:
+        if row_index <= parent_row:
+            continue
+        for cell in cells_by_row.get(row_index, []):
+            start, end = _cell_range(cell)
+            if start != column or end != column:
+                continue
+            if _STAT_PACKED_COLUMN.search(_cell_text(cell)):
+                return True
+    return False
 
 
 def _packed_and_split_candidates(
@@ -502,9 +567,18 @@ def extract_xyz_candidates_from_header_cells(
             if not text or not is_coord_header(text):
                 continue
             start, end = _cell_range(cell)
-            # Case B: header already names xyz.
+            # Case B: header already names xyz. Each column of the span can
+            # be its own packed triple (left and right). A statistic leaf
+            # under the span, such as SD, is not a coordinate column.
             if _COORD_HEAD_XYZ.search(text):
-                candidates.extend(_packed_and_split_candidates(start, end))
+                for column in range(start, end + 1):
+                    if _packed_column_is_statistic(
+                        cells_by_row, row_indices, row_index, column
+                    ):
+                        continue
+                    candidates.append((column, column, column))
+                if end >= start + 2:
+                    candidates.append((start, start + 1, start + 2))
                 continue
             # Case C: coord span without xyz — look only at rows below.
             descendants = _descendant_cells_in_span(

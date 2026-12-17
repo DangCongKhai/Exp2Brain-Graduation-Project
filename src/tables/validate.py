@@ -153,7 +153,7 @@ def reconcile(
         status = ValidationStatus.SUBSET
     elif extra and not missing:
         status = ValidationStatus.SUPERSET
-        if len(extra) > 1:
+        if len(extra) <= 1:
             status = ValidationStatus.EXACT_MATCH
     else:
         status = ValidationStatus.MISMATCH

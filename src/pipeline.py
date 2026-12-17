@@ -59,6 +59,7 @@ from src.tables.target_role import classify_target_role, partition_by_target_rol
 from src.tables.parse_blocks import (
     iter_extracted_tables,
     parse_table_element,
+    select_extracted_table,
 )
 from src.tables.regression import compare_parse_inventories, write_parse_diff
 from src.tables.validate import (
@@ -324,30 +325,25 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     matched_table_label = None
                     matched_caption = None
                     matched_table_notes = ""
-                    for candidate in iter_extracted_tables(tables_xml):
-                        candidate_table_element = candidate["table_element"]
-                        candidate_table_id = candidate["table_id"]
-                        candidate_table_label = candidate["table_label"]
-                        candidate_caption = candidate["caption"]
-                        candidate_table_notes = candidate.get("table_notes") or ""
-
-                        label = (candidate_table_label or "").lower().replace(".", "")
-                        name = (item.get("table_name") or "").lower().replace(".", "")
-                        if candidate_table_id == table_id or (name and name in label):
-                            matched_table_element = candidate_table_element
-                            matched_table_id = candidate_table_id
-                            matched_table_label = candidate_table_label
-                            matched_caption = candidate_caption
-                            matched_table_notes = candidate_table_notes
-                            parsed = parse_table_element(
-                                matched_table_element,
-                                table_id=matched_table_id,
-                                table_label=matched_table_label,
-                                caption=matched_caption,
-                                table_notes=matched_table_notes,
-                                coordinate_space_hint=csv_spaces.get(pmcid),
-                            )
-                            break
+                    matched = select_extracted_table(
+                        iter_extracted_tables(tables_xml),
+                        table_id=table_id,
+                        table_name=item.get("table_name"),
+                    )
+                    if matched is not None:
+                        matched_table_element = matched["table_element"]
+                        matched_table_id = matched["table_id"]
+                        matched_table_label = matched["table_label"]
+                        matched_caption = matched["caption"]
+                        matched_table_notes = matched.get("table_notes") or ""
+                        parsed = parse_table_element(
+                            matched_table_element,
+                            table_id=matched_table_id,
+                            table_label=matched_table_label,
+                            caption=matched_caption,
+                            table_notes=matched_table_notes,
+                            coordinate_space_hint=csv_spaces.get(pmcid),
+                        )
 
                     result = reconcile(parsed, expected)
                     result = apply_parser_trusted_override(

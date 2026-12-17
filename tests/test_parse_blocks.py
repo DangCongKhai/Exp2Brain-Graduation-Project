@@ -200,8 +200,14 @@ def test_nested_banner_sections_28516421():
     assert parsed.xyz_groups == [(2, 3, 4)]
     labels = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
     assert ("TD > ASD", "Happiness > anger") in labels
+    # The autistic-traits correlation is its own analysis, not a TD > ASD map.
+    assert (
+        "Autistic traits (ASD group only)",
+        "Happiness > disappointment",
+    ) in labels
     assert not any(
-        outer and "Autistic traits" in outer for outer, _inner in labels
+        outer == "TD > ASD" and inner and "disappointment" in inner
+        for outer, inner in labels
     )
     for _x, _y, z in parsed.union_coords():
         assert abs(z) < 150
@@ -1468,4 +1474,106 @@ def test_printed_coordinates_are_kept_when_neuroquery_shifted_a_column():
     assert (22.0, -6.0, -34.0) in printed_coords
     assert (-6.0, -6.0, -34.0) not in printed_coords
 
+
+def test_select_extracted_table_prefers_the_id_over_a_repeated_label():
+    from src.tables.parse_blocks import select_extracted_table
+
+    tables = [
+        {"table_id": "T1a", "table_label": "(a)"},
+        {"table_id": "T2a", "table_label": "(a)"},
+    ]
+    selected = select_extracted_table(
+        tables, table_id="T2a", table_name="(a)"
+    )
+    assert selected["table_id"] == "T2a"
+    fallback = select_extracted_table(
+        [{"table_id": "T1", "table_label": "Table 1"}],
+        table_id="missing",
+        table_name="Table 1",
+    )
+    assert fallback["table_id"] == "T1"
+
+
+def test_statistic_column_with_contrast_like_values_is_not_a_label_column():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>ROIs</th><th>Vol mm3</th><th>Talairach coord. x y z</th>
+                <th>Side effect</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Precuneus</td><td>569</td><td>4 -60 30</td><td>13.9* (R&gt;L)</td></tr>
+            <tr><td>Cingulate</td><td>412</td><td>4 21 44</td><td>10.8* (R&gt;L)</td></tr>
+            <tr><td>Insula</td><td>300</td><td>46 -31 32</td><td>13.4* (R&gt;L)</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t004")
+    labels = {block.labels.inner for block in parsed.blocks}
+    assert not any(label and "R>L" in label for label in labels)
+    assert not any(label and label[0].isdigit() for label in labels)
+
+
+def test_contrast_banner_with_degrees_of_freedom_cell_still_splits_blocks():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Contrasts and regions</th><th colspan="3">Talairach coordinates</th>
+                <th>Volume (mm3)</th><th>Maximum t</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Sequence&gt;Control (all subjects)</td><td></td><td></td><td></td><td></td><td>t(21)</td></tr>
+            <tr><td>Right precuneus (BA7)</td><td>21</td><td>-62</td><td>49</td><td>2698</td><td>6.12</td></tr>
+            <tr><td>Right SMA (BA6)</td><td>24</td><td>-14</td><td>53</td><td>730</td><td>5.29</td></tr>
+            <tr><td>Sequence&gt;Control (Global&gt;Incremental)</td><td></td><td></td><td></td><td></td><td>t(10)</td></tr>
+            <tr><td>Right STG (BA21)</td><td>54</td><td>-22</td><td>-2</td><td>830</td><td>3.84</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t002")
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    assert [block.labels.outer for block in parsed.blocks] == [
+        "Sequence>Control (all subjects)",
+        "Sequence>Control (Global>Incremental)",
+    ]
+    assert [len(block.coordinates) for block in parsed.blocks] == [2, 1]
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_nested_banners_keep_group_headings_24348371():
+    parsed = _parse(24348371, "TA1")
+    assert parsed is not None
+    labels = {(block.labels.outer, block.labels.inner) for block in parsed.blocks}
+    assert labels == {
+        ("EXPERTS", "Chess minus random chess"),
+        ("EXPERTS", "Random chess minus chess"),
+        ("LESS EXPERIENCED PLAYERS", "Random chess minus chess"),
+        ("EXPERT > LESS EXPERIENCED PLAYERS", "Chess minus random chess"),
+        ("EXPERT > LESS EXPERIENCED PLAYERS", "Random chess minus chess"),
+    }
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_nested_banners_do_not_use_region_names_27670428():
+    parsed = _parse(27670428, "Tab2")
+    assert parsed is not None
+    labels = [(block.labels.outer, block.labels.inner) for block in parsed.blocks]
+    assert labels == [
+        ("EM vs. NC", "EM<NC"),
+        ("CM vs. NC", "CM<NC"),
+        ("MOH + CMvs. NC", "MOH + CM>NC"),
+    ]
+
+
+def test_header_words_that_only_start_like_statistics_do_not_block_labels():
+    from src.tables.classify import _header_blocks_label_column
+
+    assert _header_blocks_label_column("t-contrast") is False
+    assert _header_blocks_label_column("Voxel-based cortical thickness analysis") is False
+    assert _header_blocks_label_column("F value (best>worst blocks)") is True
+    assert _header_blocks_label_column("Vol mm3") is True
 

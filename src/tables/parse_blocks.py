@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, Generator, Sequence
 
 from lxml import etree
 
@@ -24,6 +25,7 @@ from src.tables.chrome import (
 from src.tables.classify import (
     _looks_numeric_or_ns,
     analyze_table_layout,
+    banner_text_role,
     cell_text,
     expand_tbody_grid,
     is_note_banner_row,
@@ -138,6 +140,34 @@ def _rightmost_spanning_label(
         if label:
             return label
     return None
+
+
+# "K Hit > R Hit (nothing)", "SAD > HC - none", "... N/A": a contrast with no peaks.
+_EMPTY_RESULT_BANNER = re.compile(
+    r"(?i)\bnone\b|\bnothing\b|n/a\s*$|no\s+(?:suprathreshold|significant)"
+)
+
+
+def _full_width_heading(
+    table_row: etree._Element, n_cols: int, caption: str | None
+) -> str | None:
+    """Text of a one-cell row spanning the table, e.g. "EXPERTS".
+
+    Group names like "EXPERTS" or "At-risk" do not look like contrasts, so
+    only notes and anatomy/network chrome are rejected here.
+    """
+    tds = table_row.findall("./td")
+    if len(tds) != 1:
+        return None
+    colspan = int(tds[0].get("colspan") or 1)
+    if colspan < max(n_cols - 1, 1):
+        return None
+    text = cell_text(tds[0])
+    if not text or split_xyz_triplet(text) is not None:
+        return None
+    if banner_text_role(text) in {"note", "chrome"}:
+        return None
+    return resolve_leaf_label(text, caption) or normalize_text(text) or None
 
 
 def prefer_neuroquery_coords_for_single_map(
@@ -395,7 +425,7 @@ def parse_table_element(
         else:
             set_key((outer_label, inner_label))
 
-    def handle_section(label: str) -> None:
+    def handle_section(label: str, *, followed_by_banner: bool = False) -> None:
         nonlocal outer_label, inner_label, last_was_section
         # Alias banner: merge into current outer, do not start a new leaf level
         if looks_like_abbreviation_section(label) and outer_label is not None:
@@ -425,6 +455,10 @@ def parse_table_element(
         if nested_banner_mode:
             if last_was_section:
                 inner_label = resolved
+            elif followed_by_banner and not _EMPTY_RESULT_BANNER.search(resolved):
+                # A banner stacked on another banner opens a new group.
+                outer_label = resolved
+                inner_label = None
             elif outer_label is not None and looks_like_inner_section(resolved):
                 inner_label = resolved
             else:
@@ -464,6 +498,12 @@ def parse_table_element(
     grid = expand_tbody_grid(table_element, n_cols)
     tbody = table_element.find(".//tbody")
     body_rows = tbody.findall("./tr") if tbody is not None else []
+    banner_row_indices = {
+        row_index
+        for row_index, table_row in enumerate(body_rows)
+        if is_section_row(table_row, n_cols)
+        or _full_width_heading(table_row, n_cols, caption) is not None
+    }
 
     for row_index, table_row in enumerate(body_rows):
         hinted = section_by_row.get(row_index)
@@ -543,7 +583,9 @@ def parse_table_element(
 
         if is_section_row(table_row, n_cols):
             label = strip_lettered_peer_prefix(cell_text(table_row.find("./td")))
-            handle_section(label)
+            handle_section(
+                label, followed_by_banner=(row_index + 1) in banner_row_indices
+            )
             row_trace.append(
                 {
                     "row": row_index,
@@ -562,6 +604,23 @@ def parse_table_element(
         if not any(cells):
             continue
 
+        if nested_banner_mode:
+            heading = _full_width_heading(table_row, n_cols, caption)
+            if heading is not None:
+                flush()
+                outer_label = heading
+                inner_label = None
+                last_was_section = True
+                row_trace.append(
+                    {
+                        "row": row_index,
+                        "type": "section",
+                        "outer": outer_label,
+                        "inner": inner_label,
+                    }
+                )
+                continue
+
         last_was_section = False
 
         if mode in (TableMode.LABEL_SPANS_ROW, TableMode.TWO_LEVEL):
@@ -574,7 +633,8 @@ def parse_table_element(
                 map_label = _join_comparison_cells(cells, label_cols) or None
             if map_label:
                 map_label = resolve_comparison_cell_label(map_label, caption)
-            if not comparison_label_by_row:
+            # Under nested banners, text beside a peak is anatomy, not a map.
+            if not comparison_label_by_row and not nested_banner_mode:
                 spanning_label = _rightmost_spanning_label(
                     cells,
                     leading_end=leading_end,
@@ -732,6 +792,39 @@ def iter_extracted_tables(
             "caption": caption,
             "table_notes": table_notes,
         }
+
+
+def select_extracted_table(
+    extracted_tables: Sequence[dict[str, Any]],
+    *,
+    table_id: str,
+    table_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick the extracted table for one NeuroQuery id.
+
+    The table id wins. The printed label is only a fallback when that
+    id is absent, because labels such as "(a)" are reused inside one article.
+
+    Args:
+        extracted_tables: Tables from one tables XML file.
+        table_id: NeuroQuery / pubget table id.
+        table_name: Printed label from NeuroQuery, if any.
+
+    Returns:
+        The matching extracted-table dict, or None.
+    """
+    tables = list(extracted_tables)
+    for extracted in tables:
+        if extracted.get("table_id") == table_id:
+            return extracted
+    name = (table_name or "").lower().replace(".", "")
+    if not name:
+        return None
+    for extracted in tables:
+        label = (extracted.get("table_label") or "").lower().replace(".", "")
+        if name in label:
+            return extracted
+    return None
 
 
 def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:

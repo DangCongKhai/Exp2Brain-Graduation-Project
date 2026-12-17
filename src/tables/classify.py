@@ -10,10 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.schemas import TableMode
 from src.tables.coords import (
     HeaderCellDict,
+    _COORD_HEAD_NAME,
+    _COORD_HEAD_XYZ,
     extract_xyz_candidates_from_header_cells,
     find_comparison_column,
     header_group_looks_like_label,
     header_looks_like_comparison,
+    is_coord_header,
     normalize_text,
     select_xyz_groups_from_candidates,
     split_xyz_triplet,
@@ -91,6 +94,78 @@ def expand_thead_headers(table_element: etree._Element) -> list[str]:
     return extract_thead_metadata(table_element).headers_text
 
 
+def _header_names_coordinates(text: str) -> bool:
+    """True when a header names a coordinate block.
+
+    Unlike ``is_coord_header``, a "Maximum Z" inside the name does not
+    reject the header. The Z there is the statistic printed beside the
+    coordinates, not a split axis leaf.
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return False
+    if _COORD_HEAD_XYZ.search(normalized):
+        return True
+    return re.search(_COORD_HEAD_NAME, normalized) is not None
+
+
+def _row_starts_with_xyz(cells: list[tuple[str, int, int]]) -> bool:
+    """True when the first three cells are the x, y, and z leaves."""
+    if len(cells) < 3:
+        return False
+    letters: list[str] = []
+    for text, colspan, _rowspan in cells[:3]:
+        if colspan != 1:
+            return False
+        match = re.match(
+            r"(?i)^([xyz])(?:\s*\([^)]*\))?$",
+            normalize_text(text),
+        )
+        if match is None:
+            return False
+        letters.append(match.group(1).lower())
+    return letters == ["x", "y", "z"]
+
+
+def _single_coordinate_parent_column(
+    header_cells: list[HeaderCell],
+    parent_row_index: int,
+    child_width: int,
+    max_cols: int,
+) -> int | None:
+    """Column where a short x/y/z header row should start.
+
+    Some tables omit the blank cells in front of x, y, and z, so that
+    row would otherwise start at column 0. Shift it only when exactly
+    one coordinate header on the row above can hold the whole short row.
+    Two such headers is ambiguous, and the row stays at column 0.
+
+    Args:
+        header_cells: Header cells already placed on earlier rows.
+        parent_row_index: The row directly above the short axis row.
+        child_width: Total colspan of the short row.
+        max_cols: Current table width.
+
+    Returns:
+        The parent column, or None when the row should stay put.
+    """
+    parents = [
+        cell
+        for cell in header_cells
+        if cell.row_index == parent_row_index
+        and cell.col_span >= 3
+        and _header_names_coordinates(cell.text)
+    ]
+    if len(parents) != 1:
+        return None
+    parent = parents[0]
+    if parent.col_index <= 0:
+        return None
+    if parent.col_index + child_width > max_cols:
+        return None
+    return parent.col_index
+
+
 def _expand_thead(
     table_element: etree._Element,
 ) -> tuple[
@@ -136,6 +211,22 @@ def _expand_thead(
         max_cols = width
 
     for row_index, cells in enumerate(parsed):
+        child_width = sum(colspan for _, colspan, _ in cells)
+        if (
+            row_index > 0
+            and child_width < max_cols
+            and not any(occupied[row_index])
+            and _row_starts_with_xyz(cells)
+        ):
+            start_column = _single_coordinate_parent_column(
+                header_cells,
+                row_index - 1,
+                child_width,
+                max_cols,
+            )
+            if start_column is not None:
+                for occupied_column in range(start_column):
+                    occupied[row_index][occupied_column] = True
         column_index = 0
         for text, colspan, rowspan in cells:
             while column_index < max_cols and occupied[row_index][column_index]:
@@ -208,8 +299,8 @@ _TRAILING_STARS = re.compile(r"\*+$")  # 4.70***
 
 
 _NUMBER_WITH_PARENS = re.compile(
-    r"^[-+]?\d+(\.\d+)?\s*\([^)]*\)$"
-)  # -41 (4), 8.2 (1.3)
+    r"^[-+]?\d+(\.\d+)?\**\s*\([^)]*\)$"
+)  # -41 (4), 8.2 (1.3), 13.9* (R>L)
 
 
 _CLUSTER_SIZE_COMPARE = re.compile(r"(?i)cluster\s*sizes?\s*[<>≤≥]")
@@ -343,6 +434,17 @@ def infer_n_cols(table_element: etree._Element, headers: list[str]) -> int:
     return max_cols or 1
 
 
+_DEGREES_OF_FREEDOM = re.compile(r"(?i)^[tfz]\s*\(\s*\d+(\s*,\s*\d+)?\s*\)$")  # t(21), F(1, 20)
+
+
+def _banner_filled_cells(tds: list[etree._Element]) -> list[etree._Element]:
+    """Non-empty cells, ignoring a degrees-of-freedom note like "t(21)"."""
+    filled = [td for td in tds if cell_text(td)]
+    if len(filled) <= 1:
+        return filled
+    return [td for td in filled if not _DEGREES_OF_FREEDOM.match(cell_text(td))]
+
+
 def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
     """True for a full-width banner row (label_spans_col signal).
 
@@ -352,7 +454,7 @@ def is_section_row(table_row: etree._Element, n_cols: int) -> bool:
     tds = table_row.findall("./td")
     if not tds:
         return False
-    filled = [td for td in tds if cell_text(td)]
+    filled = _banner_filled_cells(tds)
     if len(filled) != 1:
         return False
     text = cell_text(filled[0])
@@ -394,6 +496,8 @@ _NOTE_SECTION = re.compile(
     r"|no\s+activations?\s+found"
     r"|no\s+significant"
     r"|none\s+found"
+    r"|none\s+significant"
+    r"|no\s+activated\s+clusters?"
     r"|not\s+significant"
     r"|n\.?\s*s\.?"
     r"|no\s+clusters?\s+found"
@@ -561,6 +665,30 @@ def expand_tbody_grid(
     return grid
 
 
+_STATISTIC_HEADER = re.compile(
+    r"(?i)^\s*(?:"
+    r"(?:[ftzpr]|beta|vol(?:ume)?|cluster\s+size|voxels?)(?=\s*(?:\(|mm|$))|"
+    r"[ftzp][\s-]?(?:values?|scores?|stat(?:istics?)?|max)\b|"
+    r"(?:peak|max(?:imum)?)\s+[tz]\b|"
+    r"side\s+effect|state\s+by\s+side"
+    r")"
+)
+
+
+def _header_blocks_label_column(header: str) -> bool:
+    """True when a header names a statistic or a coordinate column.
+
+    A comparison sign inside such a header ("F value (best>worst)") is the
+    test direction, not a contrast label for the rows.
+    """
+    normalized = normalize_text(header)
+    if not normalized:
+        return False
+    if is_coord_header(normalized):
+        return True
+    return _STATISTIC_HEADER.search(normalized) is not None
+
+
 def find_rowspan_label_column(
     table_element: etree._Element,
     n_cols: int,
@@ -590,11 +718,14 @@ def find_rowspan_label_column(
     last_map_like: list[bool] = [False] * width
     map_like_count = [0] * width
     has_rowspan_map = [False] * width
-
+    blocked_columns: set[int] = set()
     # Count map labels in headers first
     if headers:
         for column_index, header in enumerate(headers):
             if column_index >= width:
+                continue
+            if _header_blocks_label_column(header):
+                blocked_columns.add(column_index)
                 continue
             if looks_like_map_label(header):
                 map_like_count[column_index] += 1
@@ -646,6 +777,8 @@ def find_rowspan_label_column(
     best_column: int | None = None
     best_score = 0.0
     for column_index, score in enumerate(scores):
+        if column_index in blocked_columns:
+            continue
         if score > best_score:
             best_score = score
             best_column = column_index
