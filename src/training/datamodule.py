@@ -158,6 +158,45 @@ def use_paper_titles(rows: list[dict], *, split: str) -> None:
         row["text"] = titles[pmid]
 
 
+def cross_paper_source_pairs(
+    rows: list[dict], *, seed: int, split: str
+) -> list[tuple[int, int]]:
+    """Pair each row with a source row from a different paper.
+
+    Paper groups are shuffled, then rotated by the largest group. That rotation
+    assigns every row text from another paper without replacement.
+
+    Args:
+        rows (list[dict]): Rows that include ``pmid``.
+        seed (int): Seed mixed with ``split`` so each split has its own permutation.
+        split (str): Split name used in the random seed.
+
+    Returns:
+        list[tuple[int, int]]: ``(target_index, source_index)`` pairs.
+
+    Raises:
+        ValueError: Fewer than two papers, or one paper has more than half the rows.
+    """
+    by_paper: dict[int, list[int]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        by_paper[row["pmid"]].append(index)
+    largest_group = max(map(len, by_paper.values()), default=0)
+    if len(by_paper) < 2 or 2 * largest_group > len(rows):
+        raise ValueError(
+            f"Cannot shuffle {split} across papers: need at least two papers and "
+            "no paper may have more than half the rows."
+        )
+
+    rng = random.Random(f"{seed}:{split}")
+    groups = list(by_paper.values())
+    rng.shuffle(groups)
+    for group in groups:
+        rng.shuffle(group)
+    order = [index for group in groups for index in group]
+    sources = order[largest_group:] + order[:largest_group]
+    return list(zip(order, sources))
+
+
 def prepare_evaluation_text(
     rows: list[dict], *, split: str, text_mode: str, shuffle_seed: int
 ) -> list[dict]:
@@ -173,31 +212,35 @@ def prepare_evaluation_text(
     if text_mode != "shuffled":
         raise ValueError(f"Unknown evaluation text mode: {text_mode}.")
 
-    by_paper: dict[int, list[int]] = defaultdict(list)
-    for index, row in enumerate(rows):
-        by_paper[row["pmid"]].append(index)
-    largest_group = max(map(len, by_paper.values()), default=0)
-    if len(by_paper) < 2 or 2 * largest_group > len(rows):
-        raise ValueError(
-            f"Cannot shuffle {split} across papers: need at least two papers and "
-            "no paper may have more than half the rows."
-        )
-
-    rng = random.Random(f"{shuffle_seed}:{split}")
-    groups = list(by_paper.values())
-    rng.shuffle(groups)
-    for group in groups:
-        rng.shuffle(group)
-    order = [index for group in groups for index in group]
-    # Rotating contiguous paper groups by the largest group size ensures
-    # that no target receives text from its own paper, with no replacements.
-    sources = order[largest_group:] + order[:largest_group]
-    for target_index, source_index in zip(order, sources):
+    for target_index, source_index in cross_paper_source_pairs(
+        rows, seed=shuffle_seed, split=split
+    ):
         source = rows[source_index]
         target = results[target_index]
         target["text"] = source["text"]
         for field in CONTRAST_FIELDS:
             target[f"source_{field}"] = source[field]
+    return results
+
+
+def swap_training_text_across_papers(rows: list[dict], *, seed: int) -> list[dict]:
+    """Give each training row text from another paper and leave its map in place.
+
+    Args:
+        rows (list[dict]): Joined training rows.
+        seed (int): Seed for the cross-paper permutation.
+
+    Returns:
+        list[dict]: Copies whose ``text`` and ``text_variants`` moved together.
+    """
+    results = [dict(row) for row in rows]
+    for target_index, source_index in cross_paper_source_pairs(
+        rows, seed=seed, split="train"
+    ):
+        source = rows[source_index]
+        target = results[target_index]
+        target["text"] = source["text"]
+        target["text_variants"] = list(source.get("text_variants") or [])
     return results
 
 
@@ -306,6 +349,10 @@ class Text2BrainDataModule(LightningDataModule):
             )
         if self.config.input_text_mode == "title-only" and "train" in rows:
             use_paper_titles(rows["train"], split="train")
+        if self.config.shuffle_train_text and "train" in rows:
+            rows["train"] = swap_training_text_across_papers(
+                rows["train"], seed=self.config.seed
+            )
         return rows
 
     def setup(self, stage: str | None = None) -> None:

@@ -1,0 +1,38 @@
+{
+  "v3_frozen_encoder_brain_masked_mse_paraphrase": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_mse",
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "shuffle_train_text": false,
+    "early_stopping_patience": 150,
+    "freeze_encoder": true
+  },
+  "v3_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse",
+    "peak_weight": 10.0,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "shuffle_train_text": false,
+    "early_stopping_patience": 150,
+    "freeze_encoder": true
+  },
+  "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "shuffle_train_text": false,
+    "early_stopping_patience": 150,
+    "freeze_encoder": true
+  }
+}

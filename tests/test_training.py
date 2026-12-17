@@ -22,6 +22,7 @@ from src.training.datamodule import (
     collate_token_volume,
     join_blocks_to_maps,
     select_train_subset,
+    swap_training_text_across_papers,
     train_subset_manifest_records,
 )
 from src.training.lightning_module import (
@@ -735,6 +736,86 @@ def test_datamodule_rejects_training_rows_without_variants(tmp_path):
         assert "more than one text variant" in str(error)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_shuffle_train_text_moves_variants_and_leaves_other_splits(tmp_path):
+    processed = tmp_path / "data" / "processed"
+    maps_root = processed / "activation_maps"
+    maps_root.mkdir(parents=True)
+    np.save(maps_root / "map.npy", np.ones((2, 2, 2), dtype=np.float32))
+    blocks = []
+    index_rows = []
+    for pmid, block_ids, split in (
+        (1, ("a", "b"), "train"),
+        (2, ("c",), "train"),
+        (3, ("d",), "train"),
+        (4, ("e",), "val"),
+        (5, ("f",), "test"),
+    ):
+        for block_id in block_ids:
+            sentence = f"paper {pmid} block {block_id}"
+            blocks.append(
+                {
+                    "pmid": pmid,
+                    "table_id": "t",
+                    "block_id": block_id,
+                    "split": split,
+                    "text": sentence,
+                    "text_variants": [sentence, f"paraphrase {sentence}"],
+                }
+            )
+            index_rows.append(
+                {
+                    "pmid": pmid,
+                    "table_id": "t",
+                    "block_id": block_id,
+                    "npy_path": "map.npy",
+                    "n_peaks_in_grid": 1,
+                }
+            )
+    (processed / "experiment_blocks.jsonl").write_text(
+        "".join(json.dumps(block) + "\n" for block in blocks),
+        encoding="utf-8",
+    )
+    (maps_root / "index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in index_rows),
+        encoding="utf-8",
+    )
+    config = TrainConfig(
+        seed=42,
+        shuffle_train_text=True,
+        experiment_blocks_path="data/processed/experiment_blocks.jsonl",
+        activation_index_path="data/processed/activation_maps/index.jsonl",
+        activation_maps_root="data/processed/activation_maps",
+    )
+    rows = Text2BrainDataModule(config, tmp_path).load_split_rows()
+    originals = {
+        (block["pmid"], block["block_id"]): block
+        for block in blocks
+    }
+    for row in rows["train"]:
+        identity = (row["pmid"], row["block_id"])
+        original = originals[identity]
+        assert row["npy_path"].endswith("map.npy")
+        assert row["text"] != original["text"]
+        assert row["text_variants"][0] == row["text"]
+        assert row["text_variants"][1] == f"paraphrase {row['text']}"
+        assert not row["text"].startswith(f"paper {row['pmid']} ")
+    assert rows["val"][0]["text"] == "paper 4 block e"
+    assert rows["val"][0]["text_variants"][1] == "paraphrase paper 4 block e"
+    assert rows["test"][0]["text"] == "paper 5 block f"
+    repeated = swap_training_text_across_papers(
+        [
+            {
+                "pmid": row["pmid"],
+                "text": originals[(row["pmid"], row["block_id"])]["text"],
+                "text_variants": originals[(row["pmid"], row["block_id"])]["text_variants"],
+            }
+            for row in rows["train"]
+        ],
+        seed=42,
+    )
+    assert [row["text"] for row in repeated] == [row["text"] for row in rows["train"]]
 
 
 def test_load_cropped_brain_mask_reads_npy_and_rejects_missing(tmp_path):

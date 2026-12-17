@@ -41,6 +41,7 @@ class TrainConfig(BaseModel):
     input_text_mode: Literal["original", "title-only"] = Field(
         default="original", description="Text used for the training split only."
     )
+    shuffle_train_text: bool = False
     experiment_blocks_path: str = "data/processed/experiment_blocks.jsonl"
     activation_index_path: str = "data/processed/activation_maps/index.jsonl"
     activation_maps_root: str = "data/processed/activation_maps"

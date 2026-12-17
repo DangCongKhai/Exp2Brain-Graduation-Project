@@ -33,6 +33,51 @@ def test_experiment_registry_has_eight_named_overlays():
         raise AssertionError("expected ValueError")
 
 
+def test_v3_frozen_encoder_runs_train_the_decoder_on_paraphrases():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    expected_losses = {
+        "v3_frozen_encoder_brain_masked_mse_paraphrase": "brain_masked_mse",
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase": (
+            "brain_masked_peak_weighted_mse"
+        ),
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase": (
+            "brain_masked_peak_weighted_mse_corr"
+        ),
+    }
+    assert list(registry) == list(expected_losses)
+    for experiment_name, loss_name in expected_losses.items():
+        config = build_experiment_config(base, registry, experiment_name)
+        assert config.experiment_name == experiment_name
+        assert config.loss_name == loss_name
+        assert config.freeze_encoder is True
+        assert config.unfreeze_encoder_last_n_layers is None
+        assert config.use_text_variants is True
+        assert config.shuffle_train_text is False
+        assert config.input_text_mode == "original"
+        assert config.output_activation == "none"
+        assert config.output_batchnorm is True
+        assert config.early_stopping_patience == 150
+        assert config.experiment_blocks_path == base.experiment_blocks_path
+        assert config.activation_maps_root == base.activation_maps_root
+    peak_weighted = build_experiment_config(
+        base,
+        registry,
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase",
+    )
+    hybrid = build_experiment_config(
+        base,
+        registry,
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    assert peak_weighted.peak_weight == 10.0
+    assert hybrid.peak_weight == 10.0
+    assert hybrid.corr_weight == 0.01
+
+
 def test_build_experiment_config_merges_base_and_overlay():
     repo_root = Path(__file__).resolve().parents[1]
     base = load_train_config(repo_root / "configs/train_text2brain.json")
