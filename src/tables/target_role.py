@@ -20,6 +20,29 @@ _PEAK = re.compile(
     r"(?i)\b(peak\s+(activat\w*|voxels?|coordinates?)|t-?values?|z[-\s]?scores?|"
     r"cluster\s+sizes?|greater\s+activation|covar\w+|regress\w+|correlat\w+)\b"
 )
+# A statistical outcome. "Clusters used as ROIs" is a catalog; "clusters
+# showing" an effect is the result map. Matching is enough even when the
+# same caption also names the seed, ROI, or atlas the analysis used.
+_RESULT = re.compile(
+    r"(?i)\b("
+    r"local\s+maxima|"
+    r"clusters?\s+showing|"
+    r"significantly\s+(?:reduced|stronger|lower|higher|greater|increased)|"
+    r"significant\s+(?:association|change|statistical\s+contrast)|"
+    r"statistically\s+significant|"
+    r"activation\s+coordinates|"
+    r"peak\s+activity|"
+    r"activity\s+peak|"
+    r"roi\s+peaks|"
+    r"peak\s+rois|"
+    r"peak\s+\w+\s+coordinates|"
+    r"z-?values?|"
+    r"vlsm|"
+    r"voxel-?wise|"
+    r"effects\s+of\s+interest|"
+    r"selected\s+from\s+the\s+activation"
+    r")\b"
+)
 
 ACTIVATION_PEAK = "activation_peak"
 ROI_CATALOG = "roi_catalog"
@@ -40,8 +63,12 @@ def classify_target_role(
 
     Returns:
         str: ``activation_peak``, ``roi_catalog``, or ``instrument_geometry``.
-        A contrast label or a peak statistic keeps the table as peaks.
-        A footnote that merely mentions regions of interest does not.
+        A contrast label, a peak statistic, or result wording keeps the table
+        as peaks. Result wording is the outcome of a statistical map, such as
+        local maxima or clusters showing an effect, even when the caption also
+        names a seed, an ROI, or an atlas. A caption that only locates those
+        regions stays a catalog. A footnote that merely mentions regions of
+        interest does not.
     """
     caption_text = caption or ""
     notes_text = table_notes or ""
@@ -49,8 +76,11 @@ def classify_target_role(
         return INSTRUMENT_GEOMETRY
     labels = block_labels or {}
     label_text = f"{labels.get('outer') or ''} {labels.get('inner') or ''}"
-    if CONTRAST_OPERATOR.search(label_text) or _PEAK.search(
-        f"{caption_text} {notes_text}"
+    described = f"{caption_text} {notes_text}"
+    if (
+        CONTRAST_OPERATOR.search(label_text)
+        or _PEAK.search(described)
+        or _RESULT.search(described)
     ):
         return ACTIVATION_PEAK
     if _ROI_CATALOG_CAPTION.search(caption_text):
@@ -73,7 +103,9 @@ def partition_by_target_role(
     peaks: list[dict] = []
     nonpeaks: list[dict] = []
     for record in records:
-        role = record.get("target_role") or classify_target_role(
+        # Recompute every time. A stored role is the previous decision and
+        # would keep a result table out after the wording rule changes.
+        role = classify_target_role(
             record.get("caption"),
             record.get("table_notes"),
             record.get("block_labels") or {},

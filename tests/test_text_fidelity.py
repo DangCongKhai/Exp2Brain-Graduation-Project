@@ -711,6 +711,64 @@ def test_roi_mention_in_notes_does_not_discard_activation_peaks():
     )
 
 
+def test_result_wording_keeps_peaks_that_also_name_a_seed_or_atlas():
+    assert (
+        classify_target_role(
+            "List of clusters showing a significant association between a "
+            "behavioural performance and functional connectivity at rest for "
+            "each seed for Group A.",
+            "",
+            {"inner": "HF - ∗"},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Local maxima of clusters of significant change in GM volume in "
+            "the patient group compared to controls. The center of mass of "
+            "each ROI is shown in bold.",
+            "",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Functional MRI activation coordinates in MNI space and AAL label.",
+            "",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "List of brain regions showing significantly reduced functional "
+            "connectivity with a given seed region.",
+            "",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Anatomical locations and MNI coordinates of the centers of mass "
+            "of clusters used as stimulus category functional ROIs.",
+            "",
+            {},
+        )
+        == "roi_catalog"
+    )
+    assert (
+        classify_target_role(
+            "List of seed regions used during the resting state connectivity "
+            "analysis.",
+            "",
+            {},
+        )
+        == "roi_catalog"
+    )
+
+
 def test_pvalue_does_not_replace_the_contrast_operator():
     assert _parse_contrast(
         "stop error > stop success (p < 0.001, uncorrected)"

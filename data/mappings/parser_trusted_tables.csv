@@ -15,3 +15,53 @@ pmid,table_id,reason
 22682434,T3,NQ stored y z and T instead of x y z
 27799910,T3,NQ misses the ragged-row peak
 23936212,pone-0070480-t001,NQ repeated y as z
+24824899,pone-0097296-t002,One peak missing
+23468832,pone-0051149-t002,One peak missing
+22731395,T4,One peak missing
+28567009,T5,One peak missing
+28424636,T4,One peak missing
+21047627,tbl3,One peak missing
+27378915,T2,One peak missing
+20176116,tbl5,One peak missing
+27114898,t0010,One peak missing
+19205678,Tab2,Standard deviation column is not a coordinate
+26656996,BHV303TB1,Standard deviation column is not a coordinate
+20858544,t0005,NeuroQuery missed printed x y z peaks
+27445733,T1,NeuroQuery missed printed x y z peaks
+27047353,T2,NeuroQuery missed printed x y z peaks
+27733896,table3-2041669516667628,NeuroQuery missed printed x y z peaks
+28424636,T3,NeuroQuery missed printed x y z peaks
+28424636,T5,NeuroQuery missed printed x y z peaks
+28424636,T7,NeuroQuery missed printed x y z peaks
+19300540,t1-ndt-3-87,Coordinate cell has more peaks than NeuroQuery kept
+18365029,pone-0001897-t002,Coordinate cell has more peaks than NeuroQuery kept
+18365029,pone-0001897-t003,Coordinate cell has more peaks than NeuroQuery kept
+18365029,pone-0001897-t004,Coordinate cell has more peaks than NeuroQuery kept
+18365029,pone-0001897-t005,Coordinate cell has more peaks than NeuroQuery kept
+20520767,pone-0010847-t001,Coordinate cell has more peaks than NeuroQuery kept
+20634975,pone-0011509-t005,Coordinate cell has more peaks than NeuroQuery kept
+21042440,T0001,Coordinate cell has more peaks than NeuroQuery kept
+21084453,tbl1,Coordinate cell has more peaks than NeuroQuery kept
+21084453,tbl2,Coordinate cell has more peaks than NeuroQuery kept
+21084453,tbl3,Coordinate cell has more peaks than NeuroQuery kept
+21243486,Tab2,Coordinate cell has more peaks than NeuroQuery kept
+22479551,pone-0034164-t001,Coordinate cell has more peaks than NeuroQuery kept
+22675513,pone-0038115-t003,Coordinate cell has more peaks than NeuroQuery kept
+22876974,T5,Coordinate cell has more peaks than NeuroQuery kept
+23319002,T1,Coordinate cell has more peaks than NeuroQuery kept
+23403800,T2,Coordinate cell has more peaks than NeuroQuery kept
+23403800,T3,Coordinate cell has more peaks than NeuroQuery kept
+23966903,T1,Coordinate cell has more peaks than NeuroQuery kept
+24086758,pone-0076649-t004,Coordinate cell has more peaks than NeuroQuery kept
+24098280,T1,Coordinate cell has more peaks than NeuroQuery kept
+26180795,tab2,Coordinate cell has more peaks than NeuroQuery kept
+26246914,tab4,Coordinate cell has more peaks than NeuroQuery kept
+26901052,pone.0148707.t004,Coordinate cell has more peaks than NeuroQuery kept
+27154626,tbl2,Coordinate cell has more peaks than NeuroQuery kept
+28293185,T2,Coordinate cell has more peaks than NeuroQuery kept
+28326037,T2,Coordinate cell has more peaks than NeuroQuery kept
+28542396,pone.0177794.t007,Coordinate cell has more peaks than NeuroQuery kept
+28542396,pone.0177794.t009,Coordinate cell has more peaks than NeuroQuery kept
+28542396,pone.0177794.t010,Coordinate cell has more peaks than NeuroQuery kept
+28553217,T1,Coordinate cell has more peaks than NeuroQuery kept
+28559571,Tab2,Coordinate cell has more peaks than NeuroQuery kept
