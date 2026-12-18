@@ -48,7 +48,7 @@ def test_v3_frozen_encoder_runs_train_the_decoder_on_paraphrases():
             "brain_masked_peak_weighted_mse_corr"
         ),
     }
-    assert list(registry) == list(expected_losses)
+    assert set(expected_losses) <= set(registry)
     for experiment_name, loss_name in expected_losses.items():
         config = build_experiment_config(base, registry, experiment_name)
         assert config.experiment_name == experiment_name
@@ -76,6 +76,44 @@ def test_v3_frozen_encoder_runs_train_the_decoder_on_paraphrases():
     assert peak_weighted.peak_weight == 10.0
     assert hybrid.peak_weight == 10.0
     assert hybrid.corr_weight == 0.01
+
+
+def test_v3_encoder_runs_change_only_what_the_encoder_trains():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    frozen = build_experiment_config(
+        base,
+        registry,
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    last_block = build_experiment_config(
+        base,
+        registry,
+        "v3_unfreeze_encoder_last1_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    full_encoder = build_experiment_config(
+        base,
+        registry,
+        "v3_full_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    assert last_block.freeze_encoder is False
+    assert last_block.unfreeze_encoder_last_n_layers == 1
+    assert last_block.encoder_pooling == "pooler"
+    assert full_encoder.freeze_encoder is False
+    assert full_encoder.unfreeze_encoder_last_n_layers is None
+    assert full_encoder.encoder_pooling == "pooler"
+    ignored = {
+        "experiment_name",
+        "freeze_encoder",
+        "unfreeze_encoder_last_n_layers",
+        "encoder_pooling",
+    }
+    frozen_settings = frozen.model_dump(exclude=ignored)
+    assert last_block.model_dump(exclude=ignored) == frozen_settings
+    assert full_encoder.model_dump(exclude=ignored) == frozen_settings
 
 
 def test_build_experiment_config_merges_base_and_overlay():
