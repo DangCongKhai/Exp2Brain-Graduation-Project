@@ -112,8 +112,27 @@ def test_v3_encoder_runs_change_only_what_the_encoder_trains():
         "encoder_pooling",
     }
     frozen_settings = frozen.model_dump(exclude=ignored)
-    assert last_block.model_dump(exclude=ignored) == frozen_settings
-    assert full_encoder.model_dump(exclude=ignored) == frozen_settings
+    assert frozen.weight_decay == 1e-6
+    assert last_block.weight_decay == 1e-3
+    assert full_encoder.weight_decay == 1e-3
+    assert last_block.model_dump(exclude=ignored | {"weight_decay"}) == (
+        frozen.model_dump(exclude=ignored | {"weight_decay"})
+    )
+    assert full_encoder.model_dump(exclude=ignored | {"weight_decay"}) == (
+        frozen.model_dump(exclude=ignored | {"weight_decay"})
+    )
+    slower_encoder = build_experiment_config(
+        base,
+        registry,
+        "v3_unfreeze_encoder_last1_brain_masked_peak_weighted_mse_corr_paraphrase"
+        "_encoder_lr_5e_6_patience_50",
+    )
+    assert slower_encoder.encoder_learning_rate == 5e-6
+    assert slower_encoder.early_stopping_patience == 50
+    tuned_fields = {"encoder_learning_rate", "early_stopping_patience"}
+    assert slower_encoder.model_dump(exclude={"experiment_name"} | tuned_fields) == (
+        last_block.model_dump(exclude={"experiment_name"} | tuned_fields)
+    )
 
 
 def test_build_experiment_config_merges_base_and_overlay():
