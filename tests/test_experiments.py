@@ -133,6 +133,23 @@ def test_v3_encoder_runs_change_only_what_the_encoder_trains():
     assert slower_encoder.model_dump(exclude={"experiment_name"} | tuned_fields) == (
         last_block.model_dump(exclude={"experiment_name"} | tuned_fields)
     )
+    masked_words = build_experiment_config(
+        base,
+        registry,
+        "v3_unfreeze_encoder_last1_brain_masked_peak_weighted_mse_corr_paraphrase"
+        "_encoder_lr_1e_5_patience_50_whole_word_mask_0_1",
+    )
+    assert masked_words.encoder_learning_rate == 1e-5
+    assert masked_words.early_stopping_patience == 50
+    assert masked_words.whole_word_mask_probability == 0.1
+    mask_fields = {
+        "experiment_name",
+        "early_stopping_patience",
+        "whole_word_mask_probability",
+    }
+    assert masked_words.model_dump(exclude=mask_fields) == last_block.model_dump(
+        exclude=mask_fields
+    )
 
 
 def test_build_experiment_config_merges_base_and_overlay():

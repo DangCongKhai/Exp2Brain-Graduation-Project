@@ -21,9 +21,11 @@ from src.training.datamodule import (
     Text2BrainDataModule,
     collate_token_volume,
     join_blocks_to_maps,
+    mask_whole_words,
     select_train_subset,
     swap_training_text_across_papers,
     train_subset_manifest_records,
+    whole_word_spans,
 )
 from src.training.lightning_module import (
     BrainMaskedPeakWeightedMSECorrLoss,
@@ -672,6 +674,83 @@ def test_dataset_samples_a_variant_only_when_asked(tmp_path, monkeypatch):
     original = ActivationMapDataset(rows, sample_variants=False)
     assert sampled[0][0].tolist() == [3, 4, 5]
     assert original[0][0].tolist() == [1, 2]
+
+
+def test_whole_word_spans_group_wordpiece_pieces():
+    assert whole_word_spans(
+        ["[CLS]", "amy", "##gda", "##la", "left", "[SEP]"]
+    ) == [(1, 4), (4, 5)]
+
+
+def test_mask_whole_words_replaces_a_chosen_word_and_keeps_special_tokens(monkeypatch):
+    token_ids = [101, 10, 11, 12, 20, 102]
+    word_spans = [(1, 4), (4, 5)]
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.rand",
+        lambda _size: torch.tensor([0.0, 0.9]),
+    )
+    masked = mask_whole_words(
+        token_ids,
+        word_spans,
+        mask_probability=0.1,
+        mask_token_id=103,
+    )
+    assert masked == [101, 103, 103, 103, 20, 102]
+    assert token_ids == [101, 10, 11, 12, 20, 102]
+
+    unchanged = mask_whole_words(
+        token_ids,
+        word_spans,
+        mask_probability=0.0,
+        mask_token_id=103,
+    )
+    assert unchanged == token_ids
+
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.rand",
+        lambda size: torch.zeros(size),
+    )
+    fully_chosen = mask_whole_words(
+        token_ids,
+        word_spans,
+        mask_probability=0.1,
+        mask_token_id=103,
+    )
+    assert fully_chosen == token_ids
+
+
+def test_dataset_masks_the_sampled_variant(tmp_path, monkeypatch):
+    map_path = tmp_path / "map.npy"
+    np.save(map_path, np.ones((40, 48, 40), dtype=np.float32))
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.randint",
+        lambda _high, _size: torch.tensor([1]),
+    )
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.rand",
+        lambda _size: torch.tensor([0.0, 0.9]),
+    )
+    original_ids = [101, 1, 102]
+    variant_ids = [101, 10, 11, 12, 20, 102]
+    rows = [
+        {
+            "input_ids": original_ids,
+            "word_spans": [(1, 2)],
+            "variant_input_ids": [original_ids, variant_ids],
+            "variant_word_spans": [[(1, 2)], [(1, 4), (4, 5)]],
+            "npy_path": str(map_path),
+        }
+    ]
+    masked = ActivationMapDataset(
+        rows,
+        sample_variants=True,
+        whole_word_mask_probability=0.1,
+        mask_token_id=103,
+    )
+    plain = ActivationMapDataset(rows, sample_variants=True)
+    assert masked[0][0].tolist() == [101, 103, 103, 103, 20, 102]
+    assert plain[0][0].tolist() == variant_ids
+    assert variant_ids == [101, 10, 11, 12, 20, 102]
 
 
 def test_datamodule_rejects_variants_with_title_only(tmp_path):

@@ -21,8 +21,73 @@ SPLITS = ("train", "val", "test")
 CONTRAST_FIELDS = ("pmid", "table_id", "block_id")
 
 
+def whole_word_spans(token_pieces: list[str]) -> list[tuple[int, int]]:
+    """Group WordPiece pieces into whole words, skipping the special tokens.
+
+    A new word starts at every piece that does not continue the previous word
+    with a ``##`` prefix. Index 0 and the final index are ``[CLS]`` and
+    ``[SEP]`` and are never included.
+
+    Args:
+        token_pieces (list[str]): Tokenizer pieces, including special tokens.
+
+    Returns:
+        list[tuple[int, int]]: Half-open ``(start, end)`` ranges of content words.
+    """
+    if len(token_pieces) < 3:
+        return []
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    last_content_index = len(token_pieces) - 1
+    for index in range(1, last_content_index):
+        continues_word = token_pieces[index].startswith("##") and start is not None
+        if continues_word:
+            continue
+        if start is not None:
+            spans.append((start, index))
+        start = index
+    if start is not None:
+        spans.append((start, last_content_index))
+    return spans
+
+
+def mask_whole_words(
+    token_ids: list[int],
+    word_spans: list[tuple[int, int]],
+    *,
+    mask_probability: float,
+    mask_token_id: int,
+) -> list[int]:
+    """Replace whole words with the mask token, keeping special tokens.
+
+    Args:
+        token_ids (list[int]): Unpadded token ids, including ``[CLS]`` and ``[SEP]``.
+        word_spans (list[tuple[int, int]]): Half-open content-word ranges.
+        mask_probability (float): Chance that each word is masked.
+        mask_token_id (int): Tokenizer id for ``[MASK]``.
+
+    Returns:
+        list[int]: A new id list. Unchanged when no word is masked, or when
+        every word would be masked.
+    """
+    if mask_probability <= 0 or not word_spans:
+        return list(token_ids)
+    draws = torch.rand(len(word_spans))
+    chosen = [
+        index for index, draw in enumerate(draws.tolist()) if draw < mask_probability
+    ]
+    if not chosen or len(chosen) == len(word_spans):
+        return list(token_ids)
+    masked_token_ids = list(token_ids)
+    for index in chosen:
+        start, end = word_spans[index]
+        for position in range(start, end):
+            masked_token_ids[position] = mask_token_id
+    return masked_token_ids
+
+
 def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None:
-    """Store unpadded SciBERT token ids on each row.
+    """Store unpadded SciBERT token ids and whole-word spans on each row.
 
     Args:
         rows (list[dict]): Joined experiment-block rows with a ``text`` field.
@@ -35,6 +100,9 @@ def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None
             truncation=True,
             max_length=TOKENIZE_MAX_LENGTH,
         )
+        row["word_spans"] = whole_word_spans(
+            tokenizer.convert_ids_to_tokens(row["input_ids"])
+        )
         variants = [
             str(variant).strip()
             for variant in (row.get("text_variants") or [])
@@ -43,6 +111,7 @@ def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None
         if not variants:
             continue
         tokenized_variants = [row["input_ids"]]
+        variant_word_spans = [row["word_spans"]]
         seen_token_ids = {tuple(row["input_ids"])}
         for variant in variants:
             if variant == row["text"]:
@@ -58,7 +127,11 @@ def tokenize_experiment_rows(rows: list[dict], tokenizer: BertTokenizer) -> None
                 continue
             seen_token_ids.add(token_key)
             tokenized_variants.append(token_ids)
+            variant_word_spans.append(
+                whole_word_spans(tokenizer.convert_ids_to_tokens(token_ids))
+            )
         row["variant_input_ids"] = tokenized_variants
+        row["variant_word_spans"] = variant_word_spans
 
 
 def collate_token_volume(
@@ -75,9 +148,18 @@ def collate_token_volume(
 
 
 class ActivationMapDataset(Dataset):
-    def __init__(self, rows: list[dict], *, sample_variants: bool = False) -> None:
+    def __init__(
+        self,
+        rows: list[dict],
+        *,
+        sample_variants: bool = False,
+        whole_word_mask_probability: float = 0.0,
+        mask_token_id: int | None = None,
+    ) -> None:
         self.rows = rows
         self.sample_variants = sample_variants
+        self.whole_word_mask_probability = whole_word_mask_probability
+        self.mask_token_id = mask_token_id
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -85,11 +167,25 @@ class ActivationMapDataset(Dataset):
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         row = self.rows[index]
         variants = row.get("variant_input_ids") or []
+        variant_spans = row.get("variant_word_spans") or []
         if self.sample_variants and len(variants) > 1:
             choice = int(torch.randint(len(variants), (1,)).item())
             token_ids = variants[choice]
+            word_spans = variant_spans[choice] if choice < len(variant_spans) else []
         else:
             token_ids = row["input_ids"]
+            word_spans = row.get("word_spans") or []
+        if self.whole_word_mask_probability > 0:
+            if self.mask_token_id is None:
+                raise ValueError(
+                    "whole_word_mask_probability is set but mask_token_id is missing."
+                )
+            token_ids = mask_whole_words(
+                token_ids,
+                word_spans,
+                mask_probability=self.whole_word_mask_probability,
+                mask_token_id=self.mask_token_id,
+            )
         input_ids = torch.tensor(token_ids, dtype=torch.long)
         attention_mask = torch.ones_like(input_ids)
         volume = np.load(row["npy_path"])
@@ -321,6 +417,7 @@ class Text2BrainDataModule(LightningDataModule):
         self.train_rows: list[dict] = []
         self.val_rows: list[dict] = []
         self.test_rows: list[dict] = []
+        self.mask_token_id: int | None = None
 
     def load_split_rows(self, splits: tuple[str, ...] = SPLITS) -> dict[str, list[dict]]:
         """Load ordered rows, applying the configured text mode only to training."""
@@ -371,16 +468,27 @@ class Text2BrainDataModule(LightningDataModule):
         self.val_rows = rows["val"]
         self.test_rows = rows["test"]
         tokenizer = BertTokenizer.from_pretrained(self.config.pretrained_bert_dir)
+        self.mask_token_id = tokenizer.mask_token_id
         tokenize_experiment_rows(self.train_rows, tokenizer)
         tokenize_experiment_rows(self.val_rows, tokenizer)
         tokenize_experiment_rows(self.test_rows, tokenizer)
 
     def _dataloader(
-        self, rows: list[dict], *, shuffle: bool, sample_variants: bool = False
+        self,
+        rows: list[dict],
+        *,
+        shuffle: bool,
+        sample_variants: bool = False,
+        whole_word_mask_probability: float = 0.0,
     ) -> DataLoader:
         num_workers = self.config.num_workers
         return DataLoader(
-            ActivationMapDataset(rows, sample_variants=sample_variants),
+            ActivationMapDataset(
+                rows,
+                sample_variants=sample_variants,
+                whole_word_mask_probability=whole_word_mask_probability,
+                mask_token_id=self.mask_token_id,
+            ),
             batch_size=self.config.batch_size,
             shuffle=shuffle,
             num_workers=num_workers,
@@ -393,6 +501,7 @@ class Text2BrainDataModule(LightningDataModule):
             self.train_rows,
             shuffle=True,
             sample_variants=self.config.use_text_variants,
+            whole_word_mask_probability=self.config.whole_word_mask_probability,
         )
 
     def val_dataloader(self) -> DataLoader:

@@ -10,6 +10,14 @@ import torch
 from src.maps.activation_volume import CROP_SHAPE
 
 
+def get_device() -> str:
+    """Get the device to use for predictions."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
 class MeanTrainingMapPredictor:
     """Predict the voxel-wise mean of the training activation maps for every query."""
 
@@ -89,7 +97,7 @@ class OurModelPredictor:
         self.module.eval()
         config = load_train_config(Path(run_dir) / "train_config.json")
         self.tokenizer = BertTokenizer.from_pretrained(config.pretrained_bert_dir)
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = get_device()
 
     def predict(self, queries: list[str]) -> list[np.ndarray]:
         """Predict one cropped map per query.
@@ -124,7 +132,7 @@ class OfficialText2BrainPredictor:
                 "Download best_loss.pth from https://github.com/ngohgia/text2brain "
                 "or the Hugging Face mirror neurovlm/text2brain-mirror."
             )
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = get_device()
         self.model = OfficialText2BrainModel(pretrained_bert_dir)
         state_dict = load_official_state_dict(checkpoint_path)
         incompatible = self.model.load_state_dict(state_dict, strict=False)
