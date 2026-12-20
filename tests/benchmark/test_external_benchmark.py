@@ -1,5 +1,6 @@
 """Unit tests for external HCP/IBC benchmark metrics and helpers."""
 
+import json
 from pathlib import Path
 
 import nibabel as nib
@@ -166,6 +167,59 @@ def test_overlap_label_volume_marks_target_prediction_and_intersection():
     assert labels[0, 0, 1] == 2
     assert labels[0, 1, 0] == 1
     assert labels.sum() == 6
+
+
+def test_training_style_query_splits_the_first_contrast_word():
+    from src.benchmark.query_style import to_training_style_query
+
+    assert to_training_style_query("Listening to story vs mental additions") == (
+        "Activation was greater for Listening to story than for mental additions."
+    )
+    assert to_training_style_query(
+        "Move left foot vs right foot, hands and tongue"
+    ) == (
+        "Activation was greater for Move left foot than for right foot, hands and tongue."
+    )
+    assert to_training_style_query("positive versus Negative gambling outcome") == (
+        "Activation was greater for positive than for Negative gambling outcome."
+    )
+    assert to_training_style_query("faces minus shapes") == (
+        "Activation was greater for faces than for shapes."
+    )
+    assert to_training_style_query("Move left foot") == "Activation during Move left foot."
+    assert to_training_style_query("Body image") == "Activation during Body image."
+    assert "fixation" not in to_training_style_query("Body image")
+
+
+def test_training_style_registry_changes_only_the_query():
+    from src.benchmark.query_style import to_training_style_query
+
+    repo_root = Path(__file__).resolve().parents[2]
+    registry_dir = repo_root / "data" / "external" / "benchmark"
+    original = json.loads(
+        (registry_dir / "hcp_ibc_contrast_registry.json").read_text()
+    )
+    rewritten = json.loads(
+        (registry_dir / "hcp_ibc_contrast_registry_training_style.json").read_text()
+    )
+    assert [row["contrast_id"] for row in rewritten] == [
+        row["contrast_id"] for row in original
+    ]
+    assert len(rewritten) == 47
+    for original_row, rewritten_row in zip(original, rewritten):
+        assert rewritten_row["query_text"] == to_training_style_query(
+            original_row["query_text"]
+        )
+        for field_name in (
+            "hcp_path",
+            "ibc_task",
+            "ibc_contrast_definition",
+            "paper_in_fig4",
+        ):
+            assert rewritten_row[field_name] == original_row[field_name]
+        original_words = set(original_row["query_text"].lower().split())
+        if "fixation" not in original_words:
+            assert "fixation" not in rewritten_row["query_text"].lower()
 
 
 def test_mean_map_predictor_ignores_text(tmp_path: Path):
