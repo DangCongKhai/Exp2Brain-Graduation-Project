@@ -53,8 +53,8 @@ def test_filter_paraphrase_variants_drops_duplicates_and_outliers():
             "",
             original.upper(),
             near_duplicate,
-            "too short",
-            " ".join(["word"] * 26),
+            "short",
+            " ".join(["word"] * 51),
             "the contrast compares condition one against condition two",
         ],
     )
@@ -298,9 +298,9 @@ def test_filter_drops_flipped_direction_and_length_outliers():
         "passive choice",
         "scanning",
     )
-    short = _variant("Active greater.", "active", "greater", "task")
+    short = _variant("Active.", "", "", "")
     long_text = " ".join(
-        ["Active", "choice", "greater", "than", "passive", "choice"] + ["pad"] * 20
+        ["Active", "choice", "greater", "than", "passive", "choice"] + ["pad"] * 45
     )
     long = _variant(long_text, "active choice", "passive choice")
     kept, counts = filter_paraphrase_variants(
@@ -449,3 +449,51 @@ def test_filter_drops_task_free_variants_for_generic_and_main_effect_blocks():
     )
     assert main_kept == ["Main effect of group in the stop signal task."]
     assert main_counts.n_dropped_phrase == 1
+
+
+def test_filter_keeps_two_word_and_long_variants():
+    unspecified = build_block_relation(
+        BlockLabels(outer="Self-generated thought"), ""
+    )
+    original = "Self-generated thought in the ALE meta-analysis."
+    kept, _counts = filter_paraphrase_variants(
+        original,
+        [
+            {
+                "text": "Self-generated thought.",
+                "left_phrase": "",
+                "right_phrase": "",
+                "task_phrase": "",
+            },
+            {
+                "text": "Face image",
+                "left_phrase": "",
+                "right_phrase": "",
+                "task_phrase": "",
+            },
+            {
+                "text": "Meta-analysis results",
+                "left_phrase": "",
+                "right_phrase": "",
+                "task_phrase": "meta-analysis",
+            },
+        ],
+        relation=unspecified,
+        task_name="ALE meta-analysis",
+    )
+    assert kept == [original, "Meta-analysis results"]
+
+    directional_original = (
+        "Active choice greater than passive choice in the balloon analog risk task."
+    )
+    long_text = (
+        "Active choice greater than passive choice in the balloon analog risk task "
+        + " ".join(f"detail{index}" for index in range(18))
+    )
+    long_kept, _long_counts = filter_paraphrase_variants(
+        directional_original,
+        [_variant(long_text, "active choice", "passive choice")],
+        relation=_choice_relation(),
+        task_name="balloon analog risk task",
+    )
+    assert long_kept[1] == " ".join(long_text.split())

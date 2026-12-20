@@ -1483,7 +1483,8 @@ def test_table_instructions_limit_length_and_expand_abbreviations():
     assert "# content integration rules" in lowered
     assert "# guardrails" in lowered
     assert "# examples" in lowered
-    assert "8 to 25" in lowered
+    assert "at least 5 words" in lowered
+    assert "25 words" not in lowered
     assert "activation was" in lowered
     assert "expand" in lowered
     assert "fluent" in lowered

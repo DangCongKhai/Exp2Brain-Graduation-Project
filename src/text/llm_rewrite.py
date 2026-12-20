@@ -102,7 +102,7 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 # Critical Constraints
 - Use ONLY block_id values listed in the payload. Do not invent ids.
 - Write exactly ONE fluent sentence per block that a user would type to retrieve this map.
-- Text length for each block: one sentence of 8 to 25 words.
+- Text length for each block: one short query-like sentence of at least 5 words.
 - Do not open with "Activation was". Lead with the conditions or the task. The word "activation" itself is allowed.
 - Structure: Do not fragment the sentence into labeled slots (e.g., Task:, Stimuli:), stacked fragments, or table chrome.
 
@@ -154,7 +154,7 @@ Do not copy included-study task lists. A meta-analysis needs one umbrella task, 
 
 _TABLE_TEXT_RETRY_REMINDER = """\
 # Retry note
-Every listed block_id must have a non-empty fluent query-like sentence of 8 to 25 words.
+Every listed block_id must have a non-empty short query-like sentence of at least 5 words.
 Include the experiment task and this block's contrast.
 Expand study-specific abbreviations when writing; keep the acronym if unknown.
 Do not mention anatomy, clusters, ALE values, or "locations of clusters".

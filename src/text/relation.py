@@ -60,15 +60,6 @@ _STOP_WORDS = {
     "across",
     "among",
 }
-_GREATER_WORDS = ("greater", "higher", "more", ">")
-_LESS_WORDS = ("less", "lower", "<")
-_VERSUS_WORDS = ("versus", "vs", "compared")
-_OPERATOR_WORDS = {
-    ">": _GREATER_WORDS,
-    "<": _LESS_WORDS,
-    "vs": _VERSUS_WORDS,
-    "minus": ("minus",),
-}
 _HEMISPHERE_TOKENS = {"rh", "lh", "left", "right"}
 _GLUED_CONDITION_ENDINGS = ("baseline", "control", "action", "rest", "task")
 _TASK_FRAMES = (
@@ -96,7 +87,7 @@ _SIDE_STOP_WORDS = {
     "than",
 }
 _GENERIC_SIDE_WORDS = {"task", "rest", "baseline", "control", "fixation", "null"}
-_PRESERVE_GREATER = (
+_GREATER_WORDS = (
     "greater",
     "higher",
     "more",
@@ -104,25 +95,12 @@ _PRESERVE_GREATER = (
     "increased",
     "exceeded",
 )
-_PRESERVE_LESS = ("lower", "less", "weaker", "decreased", "reduced")
-_PRESERVE_COMPARE = ("versus", "vs", "compared", "contrasted")
-_RELATION_WORD_PATTERNS = (
-    r"\bgreater\b",
-    r"\bhigher\b",
-    r"\bmore\b",
-    r"\bstronger\b",
-    r"\bincreased\b",
-    r"\bexceeded\b",
-    r"\blower\b",
-    r"\bless\b",
-    r"\bweaker\b",
-    r"\bdecreased\b",
-    r"\breduced\b",
-    r"\bversus\b",
-    r"\bvs\b",
-    r"\bcompared\b",
-    r"\bcontrasted\b",
-    r"\bminus\b",
+_LESS_WORDS = ("lower", "less", "weaker", "decreased", "reduced")
+_COMPARE_WORDS = ("versus", "vs", "compared", "contrasted")
+_RELATION_WORD_PATTERNS = tuple(
+    rf"\b{word}\b"
+    for word in _GREATER_WORDS + _LESS_WORDS + _COMPARE_WORDS + ("minus",)
+) + (
     r"\bmain effects?\b",
     r"\bcorrelat\w*\b",
     r"\bassociated\s+with\b",
@@ -559,7 +537,7 @@ def relation_preserved(
     if relation.relation_kind != RelationKind.UNSPECIFIED and not text:
         return False, "empty"
     if relation.map_kind == MapKind.CONNECTIVITY:
-        if not re.search(r"\b(connectivity|ppi|psychophysiological)\b", text, re.I):
+        if not _CONNECTIVITY.search(text):
             return False, "connectivity"
         seed_tokens = _content_tokens(relation.seed)
         if seed_tokens and not _any_token_present(text, seed_tokens):
@@ -579,25 +557,19 @@ def relation_preserved(
         return True, "ok"
     left_label = left_phrase or relation.left
     right_label = right_phrase or relation.right
-    use_record_abbreviations = not left_phrase and not right_phrase
-    left_tokens = _label_tokens(
-        left_label,
-        abbreviations if use_record_abbreviations else None,
-    )
-    right_tokens = _label_tokens(
-        right_label,
-        abbreviations if use_record_abbreviations else None,
-    )
+    side_abbreviations = None if (left_phrase or right_phrase) else abbreviations
+    left_tokens = _label_tokens(left_label, side_abbreviations)
+    right_tokens = _label_tokens(right_label, side_abbreviations)
     words = _word_list(text)
     left_index = _side_index(words, left_tokens, right_tokens)
     right_index = _side_index(words, right_tokens, left_tokens)
     if left_index is None or right_index is None:
         return False, _operator_reason(relation.operator)
     blanked = _blank_side_words(text, left_tokens, right_tokens)
-    greater = _has_word(blanked, _PRESERVE_GREATER)
-    lesser = _has_word(blanked, _PRESERVE_LESS)
+    greater = _has_word(blanked, _GREATER_WORDS)
+    lesser = _has_word(blanked, _LESS_WORDS)
     minus = _has_word(blanked, ("minus",))
-    compared = _has_word(blanked, _PRESERVE_COMPARE)
+    compared = _has_word(blanked, _COMPARE_WORDS)
     left_first = left_index < right_index
     right_first = right_index < left_index
     greater_form = (greater and left_first) or (lesser and right_first) or (
@@ -666,9 +638,7 @@ def paraphrase_keeps_relation(
             return False, "added_relation"
     if relation.relation_kind == RelationKind.ASSOCIATION:
         for word in _SIGN_WORDS:
-            in_variant = re.search(rf"\b{word}\b", variant, re.I)
-            in_original = re.search(rf"\b{word}\b", original_text, re.I)
-            if in_variant and not in_original:
+            if _has_word(variant, (word,)) and not _has_word(original_text, (word,)):
                 return False, "association_sign"
     return True, "ok"
 
@@ -689,7 +659,7 @@ def phrase_is_synonym(
         bool: True for a real renaming such as ``story`` to ``narrative``.
         An empty phrase is not a synonym.
     """
-    if not phrase.strip() or not original_label.strip():
+    if not original_label.strip():
         return False
     phrase_tokens = set(_content_tokens(phrase))
     original_tokens = set(_label_tokens(original_label, abbreviations))
@@ -714,8 +684,6 @@ def declares_hidden_swap(
         bool: True for ``left_phrase="passive choice"`` when the record is
         ``active choice > passive choice``.
     """
-    if not left_phrase and not right_phrase:
-        return False
     original_left = set(_content_tokens(relation.left))
     original_right = set(_content_tokens(relation.right))
     only_left = original_left - original_right
@@ -741,9 +709,8 @@ def generic_phrase_keeps_word(label: str, phrase: str) -> bool:
     """
     if not phrase.strip() or not side_is_generic(label):
         return True
-    return any(
-        token in set(_content_tokens(phrase)) for token in _content_tokens(label)
-    )
+    phrase_tokens = set(_content_tokens(phrase))
+    return any(token in phrase_tokens for token in _content_tokens(label))
 
 
 def side_is_generic(label: str) -> bool:
@@ -757,7 +724,7 @@ def side_is_generic(label: str) -> bool:
     """
     tokens = _content_tokens(label)
     if not tokens:
-        return label.strip().lower() in _GENERIC_SIDE_WORDS
+        return False
     return all(token in _GENERIC_SIDE_WORDS for token in tokens)
 
 
@@ -864,7 +831,7 @@ def _content_tokens(text: str) -> list[str]:
 
 def _label_tokens(label: str, abbreviations: dict[str, str] | None) -> list[str]:
     tokens = _content_tokens(label)
-    if not abbreviations or not label:
+    if not abbreviations:
         return tokens
     label_words = {word.lower() for word in re.findall(r"[A-Za-z0-9]+", label)}
     expanded: list[str] = []

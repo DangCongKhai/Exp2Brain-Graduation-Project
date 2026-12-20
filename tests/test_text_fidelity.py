@@ -833,7 +833,7 @@ def test_table_prompt_states_the_relation_record():
     lowered = _TABLE_INSTRUCTIONS.lower()
     assert "must_include" in lowered
     assert "versus" in lowered
-    assert "8 to 25" in lowered
+    assert "at least 5 words" in lowered
     assert "do not change the frame" in lowered
     assert "associated with" in lowered
     assert "contrast between active and passive" in lowered

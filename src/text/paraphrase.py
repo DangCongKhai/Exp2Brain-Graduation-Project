@@ -37,7 +37,7 @@ Return JSON only. No markdown fences or commentary.
 _PARAPHRASE_INSTRUCTIONS = """\
 # Task
 Paraphrase one contrast sentence from a neuroimaging table.
-Write up to 10 variants, each 3 to 25 words. Fewer is fine; skip near-copies.
+Write up to 10 variants, each 2 to 25 words. Fewer is fine; skip near-copies.
 
 # Input
 {"text": "...", "relation": {relation_kind, operator, left, right, factor,
@@ -91,8 +91,7 @@ Rejected: "Math greater than story..." (sign flipped), "Story vs math..."
 """
 _MAX_SYNONYM_VARIANTS = 4
 _MAX_TASK_FREE_VARIANTS = 2
-_MIN_VARIANT_WORDS = 3
-_MAX_VARIANT_WORDS = 25
+_MIN_VARIANT_WORDS = 2
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 _NEAR_DUPLICATE_JACCARD = 0.85
@@ -200,10 +199,12 @@ def filter_paraphrase_variants(
 
     Returns:
         tuple[list[str], ParaphraseFilterCounts]: Original sentence first, then
-        accepted paraphrases, plus drop and synonym counts. The list may be
-        shorter than ``max_variants + 1``.
+        accepted paraphrases, plus drop and synonym counts. A variant needs at
+        least 2 words and at most the larger of 50 words and twice the original
+        length. The list may be shorter than ``max_variants + 1``.
     """
     kept = [original_text]
+    word_limit = max(50, 2 * _word_count(original_text))
     kept_tokens = [_tokens(original_text)]
     kept_normalized = {_normalized(original_text)}
     counts = ParaphraseFilterCounts()
@@ -223,7 +224,7 @@ def filter_paraphrase_variants(
         if normalized in kept_normalized:
             continue
         words = _word_count(variant)
-        if words < _MIN_VARIANT_WORDS or words > _MAX_VARIANT_WORDS:
+        if words < _MIN_VARIANT_WORDS or words > word_limit:
             continue
         tokens = _tokens(variant)
         if any(
