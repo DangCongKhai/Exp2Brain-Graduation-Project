@@ -255,10 +255,24 @@ class TableRewriteLLMResponse(BaseModel):
     blocks: list[TableRewriteBlockLLMResponse] = Field(default_factory=list)
 
 
+class ParaphraseVariant(BaseModel):
+    """One paraphrase, plus the phrases it used for each relation part."""
+
+    text: str = ""
+    left_phrase: str = ""
+    right_phrase: str = ""
+    task_phrase: str = ""
+
+    @field_validator("text", "left_phrase", "right_phrase", "task_phrase", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return join_rewrite_text(value)
+
+
 class ParaphraseLLMResponse(BaseModel):
     """JSON shape from one block paraphrase LLM call."""
 
-    variants: list[str] = Field(default_factory=list)
+    variants: list[ParaphraseVariant] = Field(default_factory=list)
 
 
 class ExperimentBlockRecord(BaseModel):

@@ -1377,6 +1377,12 @@ def test_table_payload_rotates_task_frames_within_a_table():
     frames = [block["task_frame"] for block in captured["table"]["blocks"]]
     assert len(frames) == 3
     assert len(set(frames)) == 3
+    assert set(frames) <= {
+        "{clause} in the {task}.",
+        "{clause} during the {task}.",
+        "{clause} for the {task}.",
+        "In the {task}, {clause}.",
+    }
     assert "task_frame" in _TABLE_INSTRUCTIONS
     assert "must_include" in _TABLE_INSTRUCTIONS
     good_examples = _TABLE_INSTRUCTIONS.split("GOOD:", 1)[1]
@@ -1477,8 +1483,8 @@ def test_table_instructions_limit_length_and_expand_abbreviations():
     assert "# content integration rules" in lowered
     assert "# guardrails" in lowered
     assert "# examples" in lowered
-    assert "40 word" in lowered or "40 words" in lowered
-    assert "50 word" in lowered or "50 words" in lowered
+    assert "8 to 25" in lowered
+    assert "activation was" in lowered
     assert "expand" in lowered
     assert "fluent" in lowered
     assert "map identity" in lowered
@@ -2037,8 +2043,8 @@ def test_llm_keeps_table_text_when_it_names_a_region():
             ],
         )
     )
-    assert rewriter.n_table_name_retries == 0
-    assert client.table_calls == 1
+    assert rewriter.n_table_name_retries == 1
+    assert client.table_calls == 2
     assert "insula" in by_key["T1::default"].text.lower()
     assert "coordinates" not in by_key["T1::default"].text.lower()
 
@@ -2144,9 +2150,10 @@ def test_llm_keeps_caption_chrome_sentence_and_marks_llm_origin():
             ],
         )
     )
-    assert rewriter.n_table_name_retries == 0
-    assert client.table_calls == 1
+    assert rewriter.n_table_name_retries == 1
+    assert client.table_calls == 2
     assert by_key["T1::default"].text.startswith("The table displays")
+    assert rewriter.last_relation_mismatches[0]["block_id"] == "default"
     assert rewriter.last_text_origins["T1::default"] == TEXT_ORIGIN_LLM
     ok, reason = quality_ok(by_key["T1::default"], set(), require_task=True)
     assert ok is False
@@ -2188,6 +2195,62 @@ def test_llm_marks_heuristic_empty_when_call2_has_no_sentence():
     assert (
         rewriter.last_text_origins["T1::default"] == TEXT_ORIGIN_HEURISTIC_EMPTY
     )
+    assert by_key["T1::default"].fallback_text
+
+
+def test_direction_flip_is_kept_and_logged_after_one_retry():
+    class _FlippedClient:
+        def __init__(self) -> None:
+            self.table_calls = 0
+
+        def generate_json(self, *, user_prompt, **kwargs):
+            payload = json.loads(user_prompt)
+            if "paper_context" not in payload:
+                return {
+                    "experiments": [
+                        {"task": "creative cognition", "stimuli": ""}
+                    ]
+                }
+            self.table_calls += 1
+            return {
+                "blocks": [
+                    {
+                        "block_id": "combo",
+                        "text": (
+                            "Generation greater than combination in the "
+                            "creative cognition task."
+                        ),
+                    }
+                ]
+            }
+
+    client = _FlippedClient()
+    rewriter = LLMRewriter(client=client)
+    by_key = rewriter.rewrite_paper(
+        PaperTextBundle(
+            pmid=9,
+            pmcid=9,
+            title="Creative cognition",
+            methods_excerpt="Participants generated and combined ideas.",
+            blocks=[
+                BlockTextBundle(
+                    pmid=9,
+                    pmcid=9,
+                    table_id="T1",
+                    block_id="combo",
+                    block_labels=BlockLabels(outer="combination > generation"),
+                    caption="Combination greater than generation.",
+                )
+            ],
+        )
+    )
+    stored = by_key["T1::combo"]
+    assert client.table_calls == 2
+    assert stored.text.startswith("Generation greater than combination")
+    assert rewriter.last_text_origins["T1::combo"] == TEXT_ORIGIN_LLM
+    assert rewriter.last_fidelity_failures == []
+    assert rewriter.last_relation_mismatches[0]["block_id"] == "combo"
+    assert rewriter.last_relation_mismatches[0]["reason"] == "direction"
 
 
 def test_cached_rewrite_paper_stores_text_origins(tmp_path):

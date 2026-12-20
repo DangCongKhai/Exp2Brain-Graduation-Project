@@ -30,6 +30,7 @@ from src.text.relation import (
     fidelity_missing_fragment,
     literal_relation_sentence,
     relation_fidelity,
+    relation_preserved,
     relation_signature,
     relation_word_constraints,
 )
@@ -101,15 +102,16 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 # Critical Constraints
 - Use ONLY block_id values listed in the payload. Do not invent ids.
 - Write exactly ONE fluent sentence per block that a user would type to retrieve this map.
-- Text length for each block: Must be between 10 and 40 words without exceeding 50 words.
+- Text length for each block: one sentence of 8 to 25 words.
+- Do not open with "Activation was". Lead with the conditions or the task. The word "activation" itself is allowed.
 - Structure: Do not fragment the sentence into labeled slots (e.g., Task:, Stimuli:), stacked fragments, or table chrome.
 
 # Content Integration Rules
 - Include: The matching 'paper_context.experiments' task, known stimuli from that experiment, and this block's contrast from 'block_labels'.
 - Fallback: If 'block_labels' is empty, extract the contrast from the caption without copying the caption prose.
 - Abbreviations: Expand study-specific abbreviations from 'paper_context.abbreviations' and 'table_notes' (e.g., AD -> Alzheimer's disease). Keep the acronym if no expansion is provided. Do NOT expand generic imaging terms (fMRI, MRI, MNI). Do not invent an expansion. Ignore statistical footnotes in 'table_notes'.
-- Relation: Write a fluent sentence for this block's relation. Do not paste a template. must_include is an optional soft hint of useful phrases; prefer them when they fit, but do not force awkward wording. Condition names may contain words such as less, higher, or more. A versus block should prefer versus, vs, or compared. A greater-than or less-than block may say greater, higher, less, or lower. Different blocks follow their own relation records.
-- Task placement: Use this block's task_frame from the payload. Fill {task} with the experiment task and {clause} with a fluent contrast. Do not replace an assigned In, For, or While performing frame with During.
+- Relation: Write a fluent sentence for this block's relation. Do not paste a template. must_include is an optional soft hint of useful phrases; prefer them when they fit, but do not force awkward wording. Condition names may contain words such as less, higher, or more. A versus block should prefer versus, vs, or compared. A greater-than or less-than block may say greater, higher, less, or lower. An association may say associated with, correlated, or covaried. Different blocks follow their own relation records.
+- Task placement: Use this block's task_frame. Fill {clause} with the short relation clause and {task} with the experiment task. Do not change the frame.
 - Meta-Analysis (ALE/GingerALE): Keep the umbrella task from 'paper_context'. The map identity is this block's subset/contrast. Ensure different contrasts in the same table yield distinct sentences. Do not blend multiple experiments.
 - If paper_context.experiments has several items, pick the one that matches this table.
 - Do not invent stimuli.
@@ -121,20 +123,14 @@ Return valid JSON ONLY. Do not include markdown code blocks or explanations outs
 
 # Examples
 GOOD:
-- Greater-than: "For the balloon analog risk task, activation was greater for active choice than for passive choice."
-- Less-than: "In the go/no-go task, activation was lower for no-go trials than for go trials."
-- Association: "BOLD activity was associated with anxiety and catastrophizing scores in the picture imagination task."
-- Association, correlation: "Working-memory activation correlated with anxiety scores in the n-back task."
-- Association, covariate: "Symptom severity covaried with activation during the antisaccade task."
-- Main effect: "Group showed a main effect on inhibition-related activation in the stop signal task."
-- Main effect: "Emotion had a main effect on activation for the picture viewing task."
-- Connectivity, greater-than: "Connectivity with the thalamus was higher for stop errors than for stop successes while performing the stop signal task."
-- Connectivity, versus: "Connectivity with the amygdala was compared between threat and neutral trials in the emotion task."
-- Connectivity, main effect: "PPI with the amygdala showed a main effect of group in the emotion task."
-- Versus: "Activation was compared between condition A and condition B in the n-back task."
-- Versus: "The flanker task contrasted congruent versus incongruent trials."
-- Minus: "For the localizer, the contrast was faces minus houses."
-- Greater-than, meta-analysis: "Combination was greater than generation in a creative cognition ALE meta-analysis."
+- Greater-than: "Active choice greater than passive choice in the balloon analog risk task."
+- Less-than: "No-go trials lower than go trials in the go/no-go task."
+- Versus: "Congruent versus incongruent trials in the flanker task."
+- Minus: "Faces minus houses in the localizer task."
+- Main effect: "Main effect of group on inhibition in the stop signal task."
+- Association: "Activation correlated with anxiety scores in the n-back task."
+- Connectivity, greater-than: "Amygdala connectivity higher for threat than neutral trials in the emotion task."
+- Greater-than, meta-analysis: "Combination greater than generation in the creative cognition ALE meta-analysis."
 
 BAD:
 - Template, not a sentence: "Balloon Analog Risk Task with the contrast between active and passive choice conditions."
@@ -158,7 +154,7 @@ Do not copy included-study task lists. A meta-analysis needs one umbrella task, 
 
 _TABLE_TEXT_RETRY_REMINDER = """\
 # Retry note
-Every listed block_id must have a non-empty fluent query-like sentence of 10–40 words, never more than 50 words.
+Every listed block_id must have a non-empty fluent query-like sentence of 8 to 25 words.
 Include the experiment task and this block's contrast.
 Expand study-specific abbreviations when writing; keep the acronym if unknown.
 Do not mention anatomy, clusters, ALE values, or "locations of clusters".
@@ -613,12 +609,20 @@ def _fidelity_failures(
         label_text = (
             f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
         )
+        sentence = assigned.get(block.block_id, "")
         ok, reason = relation_fidelity(
-            assigned.get(block.block_id, ""),
+            sentence,
             relation,
             abbreviations=abbreviations,
             label_text=label_text,
         )
+        if ok:
+            preserved, reason = relation_preserved(
+                sentence,
+                relation,
+                abbreviations=abbreviations,
+            )
+            ok = preserved
         if not ok:
             failures.append((block, relation, reason))
     return failures
@@ -753,6 +757,7 @@ class LLMRewriter:
         self.last_call2_by_table: dict[str, dict] = {}
         self.last_text_origins: dict[str, str] = {}
         self.last_fidelity_failures: list[dict] = []
+        self.last_relation_mismatches: list[dict] = []
 
     def rewrite(
         self,
@@ -788,6 +793,7 @@ class LLMRewriter:
         self.last_call2_by_table = {}
         self.last_text_origins = {}
         self.last_fidelity_failures = []
+        self.last_relation_mismatches = []
         paper_payload = {
             "article_title": paper.title,
             "abstract_excerpt": paper.abstract_excerpt,
@@ -1005,13 +1011,14 @@ class LLMRewriter:
             label_text = (
                 f"{block.block_labels.outer or ''} {block.block_labels.inner or ''}"
             )
+            empty_model_sentence = not model_sentence.strip()
             faithful, reason = relation_fidelity(
                 text,
                 relation,
                 abbreviations=abbreviations,
                 label_text=label_text,
             )
-            if not text.strip():
+            if empty_model_sentence:
                 text = heuristic_block_sentence(
                     task_name,
                     sole.get("stimuli", "") if sole else "",
@@ -1024,6 +1031,23 @@ class LLMRewriter:
                     abbreviations=abbreviations,
                     label_text=label_text,
                 )
+            if faithful and origin == TEXT_ORIGIN_LLM:
+                preserved, relation_reason = relation_preserved(
+                    text,
+                    relation,
+                    abbreviations=abbreviations,
+                )
+                if not preserved:
+                    self.last_relation_mismatches.append(
+                        {
+                            "pmid": block.pmid,
+                            "pmcid": block.pmcid,
+                            "table_id": block.table_id,
+                            "block_id": block.block_id,
+                            "reason": relation_reason,
+                            "text": text,
+                        }
+                    )
             if not faithful:
                 fallback_task = task_name or _task_named_in_sentence(
                     model_sentence, experiments
@@ -1066,6 +1090,14 @@ class LLMRewriter:
                         "fallback_text": fallback,
                         "task": structured.task or task_update,
                         "stimuli": stimuli_update,
+                    }
+                )
+            elif empty_model_sentence:
+                structured = structured.model_copy(
+                    update={
+                        "fallback_text": literal_relation_sentence(
+                            task_name, relation
+                        )
                     }
                 )
             if reject_title_as_task(structured, paper.title):
@@ -1181,6 +1213,30 @@ def load_fidelity_failures(path: Path | str) -> list[dict]:
     return [item for item in raw_failures if isinstance(item, dict)]
 
 
+def load_relation_mismatches(path: Path | str) -> list[dict]:
+    """Read logged relation mismatches from a rewrite cache file.
+
+    Args:
+        path (Path | str): Per-PMID rewrite cache path.
+
+    Returns:
+        list[dict]: Mismatch rows. Missing or invalid files yield ``[]``.
+    """
+    cache_path = Path(path)
+    if not cache_path.exists():
+        return []
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_mismatches = (
+        payload.get("relation_mismatches") if isinstance(payload, dict) else None
+    )
+    if not isinstance(raw_mismatches, list):
+        return []
+    return [item for item in raw_mismatches if isinstance(item, dict)]
+
+
 def load_rewrite_text_origins(path: Path | str) -> dict[str, str]:
     """Read optional per-block rewrite origins from a cache file.
 
@@ -1223,6 +1279,7 @@ def save_rewrite_cache(
     call2: dict[str, dict] | None = None,
     text_origins: dict[str, str] | None = None,
     fidelity_failures: list[dict] | None = None,
+    relation_mismatches: list[dict] | None = None,
 ) -> Path:
     """Atomically write one paper's rewritten blocks and LLM traces."""
     cache_path = Path(path)
@@ -1235,6 +1292,7 @@ def save_rewrite_cache(
         "call2": call2 or {},
         "text_origins": text_origins or {},
         "fidelity_failures": fidelity_failures or [],
+        "relation_mismatches": relation_mismatches or [],
         "blocks": {
             key: structured.model_dump(mode="json")
             for key, structured in blocks.items()
@@ -1281,6 +1339,10 @@ def cached_rewrite_paper(
                 rewriter.last_text_origins = load_rewrite_text_origins(cache_path)
             if hasattr(rewriter, "last_fidelity_failures"):
                 rewriter.last_fidelity_failures = load_fidelity_failures(cache_path)
+            if hasattr(rewriter, "last_relation_mismatches"):
+                rewriter.last_relation_mismatches = load_relation_mismatches(
+                    cache_path
+                )
             return cached, True
     rewritten = rewriter.rewrite_paper(paper)
     if not isinstance(rewriter, LLMRewriter):
@@ -1295,6 +1357,7 @@ def cached_rewrite_paper(
         call2=getattr(rewriter, "last_call2_by_table", None),
         text_origins=getattr(rewriter, "last_text_origins", None),
         fidelity_failures=getattr(rewriter, "last_fidelity_failures", None),
+        relation_mismatches=getattr(rewriter, "last_relation_mismatches", None),
     )
     return rewritten, False
 
@@ -1305,6 +1368,7 @@ class CachedPaperRewrite(BaseModel):
     cache_hit: bool
     text_origins: dict[str, str] = Field(default_factory=dict)
     fidelity_failures: list[dict] = Field(default_factory=list)
+    relation_mismatches: list[dict] = Field(default_factory=list)
     n_task_title_rejected: int = 0
     n_task_retries: int = 0
     n_table_rewrites: int = 0
@@ -1383,6 +1447,9 @@ def _rewrite_one_cached_paper(
         cache_hit=cache_hit,
         text_origins=dict(getattr(rewriter, "last_text_origins", {}) or {}),
         fidelity_failures=list(getattr(rewriter, "last_fidelity_failures", []) or []),
+        relation_mismatches=list(
+            getattr(rewriter, "last_relation_mismatches", []) or []
+        ),
         n_task_title_rejected=int(delta.get("n_task_title_rejected", 0)),
         n_task_retries=int(delta.get("n_task_retries", 0)),
         n_table_rewrites=int(delta.get("n_table_rewrites", 0)),

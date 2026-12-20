@@ -15,10 +15,13 @@ from src.text.llm_rewrite import (
     _abbreviations_found_in_source,
 )
 from src.text.relation import (
+    _TASK_FRAMES,
     _parse_contrast,
+    assigned_task_frame,
     build_block_relation,
     literal_relation_sentence,
     relation_fidelity,
+    relation_preserved,
     relation_word_constraints,
     required_relation_clause,
 )
@@ -176,7 +179,9 @@ def test_versus_with_greater_wording_is_kept_without_literal_fallback():
     assert stored.text.startswith("During the balloon analog risk task")
     assert stored.fallback_text == ""
     assert rewriter.last_fidelity_failures == []
-    assert client.table_calls == 1
+    assert client.table_calls == 2
+    assert rewriter.last_relation_mismatches[0]["reason"] == "operator_kind"
+    assert rewriter.last_relation_mismatches[0]["block_id"] == "active_passive"
     assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LLM
 
 
@@ -465,6 +470,7 @@ def test_fallback_sentence_keeps_the_relation_and_can_end_with_the_task():
     assert "During The experiment" not in placeholder
     colliding = literal_relation_sentence("passive choice task", greater)
     assert colliding.lower().endswith("passive choice task.")
+    assert not colliding.startswith("In the")
 
 
 def test_relation_word_constraints_are_cues_not_canned_clauses():
@@ -827,10 +833,64 @@ def test_table_prompt_states_the_relation_record():
     lowered = _TABLE_INSTRUCTIONS.lower()
     assert "must_include" in lowered
     assert "versus" in lowered
-    assert "compared between" in lowered
-    assert "while performing" in lowered
+    assert "8 to 25" in lowered
+    assert "do not change the frame" in lowered
     assert "associated with" in lowered
     assert "contrast between active and passive" in lowered
+
+
+def test_relation_preserved_keeps_direction_and_relation_kind():
+    greater = build_block_relation(
+        BlockLabels(outer="combination > generation"), ""
+    )
+    assert relation_preserved(
+        "Generation lower than combination in the creative cognition task.",
+        greater,
+    ) == (True, "ok")
+    assert relation_preserved(
+        "Generation greater than combination in the creative cognition task.",
+        greater,
+    ) == (False, "direction")
+    versus = build_block_relation(BlockLabels(outer="faces versus houses"), "")
+    assert relation_preserved(
+        "Faces greater than houses in the localizer task.",
+        versus,
+    ) == (False, "operator_kind")
+    named = build_block_relation(
+        BlockLabels(outer="less well-learned > well-learned"), ""
+    )
+    assert relation_preserved(
+        "Less well-learned greater than well-learned in the memory task.",
+        named,
+    ) == (True, "ok")
+    main_effect = build_block_relation(
+        BlockLabels(outer="Main effect of group"), ""
+    )
+    assert relation_preserved(
+        "Patients greater than controls during inhibition.",
+        main_effect,
+    ) == (False, "main_effect")
+    connectivity = build_block_relation(
+        BlockLabels(outer="threat > neutral"),
+        "Psychophysiological interaction with the amygdala cluster.",
+    )
+    assert relation_preserved(
+        "Higher activation for threat than neutral trials in the emotion task.",
+        connectivity,
+    )[0] is False
+    failed, reason = relation_preserved(
+        "Connectivity higher for threat than neutral trials in the emotion task.",
+        connectivity,
+    )
+    assert failed is False
+    assert reason == "seed"
+
+
+def test_assigned_task_frames_are_clause_first_or_one_task_first_shape():
+    frames = [assigned_task_frame("table-7", index) for index in range(3)]
+    assert len(set(frames)) == 3
+    assert set(frames) <= set(_TASK_FRAMES)
+    assert all(frame in _TASK_FRAMES for frame in frames)
 
 
 def test_export_sends_nonpeak_tables_to_the_audit_file(tmp_path, monkeypatch):

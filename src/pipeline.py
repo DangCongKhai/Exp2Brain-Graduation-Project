@@ -836,6 +836,7 @@ def step_text(args: argparse.Namespace) -> None:
     structured_by_key: dict[tuple[int, str, str], object] = {}
     origin_by_key: dict[tuple[int, str, str], str] = {}
     fidelity_failures: list[dict] = []
+    relation_mismatches: list[dict] = []
     n_rewrite_cache_hits = 0
     n_task_title_rejected = 0
     n_task_retries = 0
@@ -849,6 +850,7 @@ def step_text(args: argparse.Namespace) -> None:
         n_table_rewrites += result.n_table_rewrites
         n_table_name_retries += result.n_table_name_retries
         fidelity_failures.extend(result.fidelity_failures)
+        relation_mismatches.extend(result.relation_mismatches)
         if result.usage_paper and int(result.usage_paper.get("n_calls") or 0) > 0:
             rewrite_usage_meter.add(
                 TokenUsage(
@@ -923,6 +925,9 @@ def step_text(args: argparse.Namespace) -> None:
     write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
     write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
     write_jsonl(fidelity_failures, repo / "data/processed/fidelity_failures.jsonl")
+    write_jsonl(
+        relation_mismatches, repo / "data/processed/relation_mismatches.jsonl"
+    )
     t2 = time.time()
     logger.info("Text step completed in %s seconds", t2 - t1)
     text_metrics = {
@@ -935,6 +940,7 @@ def step_text(args: argparse.Namespace) -> None:
         "n_table_rewrites": n_table_rewrites,
         "n_table_name_retries": n_table_name_retries,
         "n_rewrite_cache_hits": n_rewrite_cache_hits,
+        "n_relation_mismatches": len(relation_mismatches),
         "llm_rewrite_paper": rewrite_usage_meter.job("rewrite_paper"),
         "llm_rewrite_table": rewrite_usage_meter.job("rewrite_table"),
         "text_step_time": f"{t2 - t1:.2f} seconds",
@@ -1323,6 +1329,9 @@ def step_paraphrase(args: argparse.Namespace) -> None:
         "n_cache_hits": stats.n_cache_hits,
         "n_generated": stats.n_generated,
         "variant_count_histogram": stats.variant_counts,
+        "n_variants_dropped_relation": stats.n_variants_dropped_relation,
+        "n_variants_dropped_phrase": stats.n_variants_dropped_phrase,
+        "n_synonym_variants": stats.n_synonym_variants,
         "llm_paraphrase_block": usage_meter.job("llm_paraphrase_block"),
         "elapsed_seconds": round(time.time() - started, 2),
         "fingerprint": fingerprint,

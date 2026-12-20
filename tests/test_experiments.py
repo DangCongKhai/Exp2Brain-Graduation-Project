@@ -152,6 +152,35 @@ def test_v3_encoder_runs_change_only_what_the_encoder_trains():
     )
 
 
+def test_v4_short_query_run_copies_the_v3_full_encoder_with_patience_50():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    v3_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    v4_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v4_text2brain.json"
+    )
+    assert not any(name.startswith("v4_") for name in v3_registry)
+    full_encoder = build_experiment_config(
+        base,
+        v3_registry,
+        "v3_full_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    short_query = build_experiment_config(
+        base,
+        v4_registry,
+        "v4_full_encoder_brain_masked_peak_weighted_mse_corr_short_query_paraphrase",
+    )
+    assert short_query.early_stopping_patience == 50
+    assert short_query.use_text_variants is True
+    assert short_query.encoder_learning_rate == 1e-5
+    patience_fields = {"experiment_name", "early_stopping_patience"}
+    assert short_query.model_dump(exclude=patience_fields) == full_encoder.model_dump(
+        exclude=patience_fields
+    )
+
+
 def test_build_experiment_config_merges_base_and_overlay():
     repo_root = Path(__file__).resolve().parents[1]
     base = load_train_config(repo_root / "configs/train_text2brain.json")
