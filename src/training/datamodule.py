@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import random
 from collections import defaultdict
 from pathlib import Path
@@ -20,6 +22,7 @@ from src.training.config import TrainConfig
 TOKENIZE_MAX_LENGTH = 512
 SPLITS = ("train", "val", "test")
 CONTRAST_FIELDS = ("pmid", "table_id", "block_id")
+logger = logging.getLogger(__name__)
 
 
 def whole_word_spans(token_pieces: list[str]) -> list[tuple[int, int]]:
@@ -440,6 +443,61 @@ def join_blocks_to_maps(
     return joined
 
 
+def _sentence_pool_size(row: dict) -> int:
+    variants = row.get("variant_input_ids") or []
+    return len(variants) if variants else 1
+
+
+def training_text_pool_summary(
+    train_rows: list[dict],
+    val_rows: list[dict],
+    test_rows: list[dict],
+) -> dict:
+    """Count the sentences training can sample for each activation map.
+
+    Args:
+        train_rows (list[dict]): Tokenized training rows.
+        val_rows (list[dict]): Tokenized validation rows.
+        test_rows (list[dict]): Tokenized test rows.
+
+    Returns:
+        dict: Map counts, the training sentence pool, and maps whose pool is
+        only the original sentence.
+    """
+    pool_sizes = [_sentence_pool_size(row) for row in train_rows]
+    total_sentences = sum(pool_sizes)
+    return {
+        "n_train_maps": len(train_rows),
+        "n_val_maps": len(val_rows),
+        "n_test_maps": len(test_rows),
+        "n_distinct_training_sentences": total_sentences,
+        "mean_pool_size": (
+            total_sentences / len(train_rows) if train_rows else None
+        ),
+        "n_maps_with_only_original": sum(size == 1 for size in pool_sizes),
+    }
+
+
+def write_training_text_pool(datamodule: Text2BrainDataModule, run_dir: Path) -> Path:
+    """Write the training sentence-pool counts next to the run config.
+
+    Args:
+        datamodule (Text2BrainDataModule): Module whose ``setup`` already ran.
+        run_dir (Path): Experiment directory that receives ``train_text_pool.json``.
+
+    Returns:
+        Path: Written ``train_text_pool.json``.
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "train_text_pool.json"
+    path.write_text(
+        json.dumps(datamodule.text_pool_summary, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    logger.info("Wrote %s", path)
+    return path
+
+
 class Text2BrainDataModule(LightningDataModule):
     def __init__(self, config: TrainConfig, repo_root: Path | str) -> None:
         super().__init__()
@@ -449,6 +507,8 @@ class Text2BrainDataModule(LightningDataModule):
         self.val_rows: list[dict] = []
         self.test_rows: list[dict] = []
         self.mask_token_id: int | None = None
+        self.text_pool_summary: dict = {}
+        self._rows_ready = False
 
     def load_split_rows(self, splits: tuple[str, ...] = SPLITS) -> dict[str, list[dict]]:
         """Load ordered rows, applying the configured text mode only to training."""
@@ -489,6 +549,8 @@ class Text2BrainDataModule(LightningDataModule):
         return rows
 
     def setup(self, stage: str | None = None) -> None:
+        if self._rows_ready:
+            return
         if self.config.use_text_variants and self.config.input_text_mode == "title-only":
             raise ValueError(
                 "use_text_variants cannot be combined with input_text_mode='title-only'."
@@ -508,6 +570,20 @@ class Text2BrainDataModule(LightningDataModule):
         tokenize_experiment_rows(self.train_rows, tokenizer)
         tokenize_experiment_rows(self.val_rows, tokenizer)
         tokenize_experiment_rows(self.test_rows, tokenizer)
+        self.text_pool_summary = training_text_pool_summary(
+            self.train_rows, self.val_rows, self.test_rows
+        )
+        self._rows_ready = True
+        logger.info(
+            "Training text pool: train=%s val=%s test=%s sentences=%s "
+            "mean_pool=%.2f only_original=%s",
+            self.text_pool_summary["n_train_maps"],
+            self.text_pool_summary["n_val_maps"],
+            self.text_pool_summary["n_test_maps"],
+            self.text_pool_summary["n_distinct_training_sentences"],
+            self.text_pool_summary["mean_pool_size"] or 0.0,
+            self.text_pool_summary["n_maps_with_only_original"],
+        )
 
     def _dataloader(
         self,

@@ -25,7 +25,11 @@ from src.training.config import (
     load_train_config,
     resolve_resume_checkpoint,
 )
-from src.training.datamodule import Text2BrainDataModule, train_subset_manifest_records
+from src.training.datamodule import (
+    Text2BrainDataModule,
+    train_subset_manifest_records,
+    write_training_text_pool,
+)
 from src.training.lightning_module import Text2BrainLightningModule
 from src.training.utilities import (
     assert_saved_epoch_matches_log,
@@ -188,8 +192,9 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     datamodule = Text2BrainDataModule(config, repo_root)
+    datamodule.setup()
+    write_training_text_pool(datamodule, run_dir)
     if config.train_subset_size is not None:
-        datamodule.setup()
         write_train_subset_manifest(datamodule, run_dir)
     module = Text2BrainLightningModule(config, repo_root)
     checkpoint_dir = run_dir / "checkpoints"
