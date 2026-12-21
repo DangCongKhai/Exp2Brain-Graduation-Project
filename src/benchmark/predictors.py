@@ -66,7 +66,7 @@ def training_map_paths(pattern: str, repo_root: Path) -> list[Path]:
     """Expand a glob of training maps relative to the repository root.
 
     Args:
-        pattern (str): Glob such as ``data/processed/activation_maps/**/*.npy``.
+        pattern (str): Glob such as ``data/<dataset>/processed/activation_maps/**/*.npy``.
         repo_root (Path): Repository root.
 
     Returns:

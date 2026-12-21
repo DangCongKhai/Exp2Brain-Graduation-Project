@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.dataset_paths import DEFAULT_DATASET_NAME, resolve_dataset_paths
 from src.ids import (
     DEFAULT_ARTICLES_ROOT,
     build_mapping_from_articles,
@@ -87,17 +88,12 @@ def build_inventory(
         if articles_root.is_absolute()
         else repo_root / articles_root
     )
+    dataset_paths = resolve_dataset_paths(repo_root, DEFAULT_DATASET_NAME)
     mapping_path = mapping_path or (repo_root / "data/mappings/pmid_pmcid.tsv")
     paths_path = paths_path or (repo_root / "data/mappings/pmcid_paths.json")
-    coords_out = coords_out or (
-        repo_root / "data/processed/neuroquery_coords_clean.jsonl"
-    )
-    work_queue_out = work_queue_out or (
-        repo_root / "data/processed/work_queue.jsonl"
-    )
-    keywords_out = keywords_out or (
-        repo_root / "data/processed/paper_keywords.jsonl"
-    )
+    coords_out = coords_out or (dataset_paths.processed / "neuroquery_coords_clean.jsonl")
+    work_queue_out = work_queue_out or (dataset_paths.processed / "work_queue.jsonl")
+    keywords_out = keywords_out or (dataset_paths.processed / "paper_keywords.jsonl")
     logger.info("Loading NeuroQuery coordinates...")
     coords_df = load_neuroquery_coords(neuroquery_tsv)
     write_jsonl(

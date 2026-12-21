@@ -23,10 +23,10 @@ HF_REPO=your-user/text2brains-runs
 
 Training and analysis need these files already built:
 
-- `data/processed/experiment_blocks.jsonl`
-- `data/processed/activation_maps/index.jsonl`
-- `data/processed/activation_maps/**/*.npy`
-- `data/processed/activation_maps/brain_mask.npy`
+- `data/v4_short_query/processed/experiment_blocks.jsonl`
+- `data/v4_short_query/processed/activation_maps/index.jsonl`
+- `data/v4_short_query/processed/activation_maps/**/*.npy`
+- `data/v4_short_query/processed/activation_maps/brain_mask.npy`
 
 ## Layout
 
@@ -36,7 +36,7 @@ Training and analysis need these files already built:
 | `src/benchmark/` | HCP/IBC evaluation |
 | `scripts/` | Pipeline, training, analysis, and benchmark CLIs |
 | `configs/` | Base training config and experiment registries |
-| `data/processed/` | Exported blocks and activation maps |
+| `data/<dataset>/processed/` | Exported blocks, caches, and activation maps for one dataset version |
 | `data/external/` | Local HCP, IBC, and Neurosynth files (not committed) |
 | `docs/benchmark/` | Figures embedded below |
 | `outputs/text2brain/` | Checkpoints, logs, and correlation reports |

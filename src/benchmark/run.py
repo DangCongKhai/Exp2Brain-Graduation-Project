@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from src.benchmark.io import load_contrast_registry, load_hcp_maps, load_ibc_group_maps
+from src.dataset_paths import resolve_processed_path
 from src.benchmark.metrics import dice_auc, masked_pearson
 from src.benchmark.predictors import (
     MeanTrainingMapPredictor,
@@ -105,9 +106,37 @@ def output_dir_for_run(run: str | Path, repo_root: Path) -> Path:
         repo_root (Path): Repository root.
 
     Returns:
-        Path: ``outputs/external_benchmark/<experiment name>``.
+        Path: ``outputs/external_benchmark/<experiment>/<seed>``.
     """
-    return repo_root / "outputs" / "external_benchmark" / experiment_name(run)
+    path = Path(run)
+    seed_name = path.name if path.name.startswith("seed") else "seed42"
+    return repo_root / "outputs" / "external_benchmark" / experiment_name(run) / seed_name
+
+
+def dataset_files_for_run(run: str | Path, repo_root: Path) -> tuple[str, str]:
+    """Read the brain mask and training-map glob recorded for a checkpoint.
+
+    Args:
+        run (str | Path): Run directory that may contain ``train_config.json``.
+        repo_root (Path): Repository root.
+
+    Returns:
+        tuple[str, str]: Brain-mask path and training-map glob, relative to the repo.
+    """
+    from src.training.config import load_train_config
+
+    run_dir = Path(run)
+    if not run_dir.is_absolute():
+        run_dir = repo_root / run_dir
+    config_path = run_dir / "train_config.json"
+    if not config_path.is_file():
+        return (
+            "data/v4_short_query/processed/activation_maps/brain_mask.npy",
+            "data/v4_short_query/processed/activation_maps/**/*.npy",
+        )
+    config = load_train_config(config_path)
+    maps_root = Path(config.activation_maps_root)
+    return config.brain_mask_path, str(maps_root / "**/*.npy")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -124,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--train-maps-glob",
-        default="data/processed/activation_maps/**/*.npy",
+        default=None,
     )
     parser.add_argument(
         "--official-checkpoint",
@@ -153,12 +182,16 @@ def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
         raise SystemExit("Pass exactly one --our-run. Each checkpoint gets its own output folder.")
     repo_root = Path(args.repo_root).resolve()
     baselines = [name.strip() for name in args.baselines.split(",") if name.strip()]
+    brain_mask_path, train_maps_glob = dataset_files_for_run(our_runs[0], repo_root)
+    if args.train_maps_glob:
+        train_maps_glob = args.train_maps_glob
     return BenchmarkConfig(
         registry_path=args.registry,
         our_runs=our_runs,
         our_checkpoint=args.our_checkpoint,
         baselines=baselines,
-        train_maps_glob=args.train_maps_glob,
+        train_maps_glob=train_maps_glob,
+        brain_mask_path=brain_mask_path,
         output_dir=str(output_dir_for_run(our_runs[0], repo_root)),
         official_checkpoint=args.official_checkpoint,
         official_bert_dir=args.official_bert_dir,
@@ -340,7 +373,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
     if not registry_path.is_absolute():
         registry_path = repo_root / registry_path
     entries = load_contrast_registry(registry_path)
-    brain_mask = load_brain_mask(repo_root / "data/processed/activation_maps/brain_mask.npy")
+    brain_mask = load_brain_mask(resolve_processed_path(repo_root, config.brain_mask_path))
     reference_image = cropped_reference_image()
     logger.info("Resampling %s HCP maps", len(entries))
     targets = load_hcp_maps(entries, repo_root, reference_image)
@@ -582,7 +615,7 @@ def regenerate_qualitative_figures(config: BenchmarkConfig) -> None:
     """
     repo_root, output_dir, registry_path = _benchmark_paths(config)
     entries = load_contrast_registry(registry_path)
-    brain_mask = load_brain_mask(repo_root / "data/processed/activation_maps/brain_mask.npy")
+    brain_mask = load_brain_mask(resolve_processed_path(repo_root, config.brain_mask_path))
     reference_image = cropped_reference_image()
     targets = load_hcp_maps(entries, repo_root, reference_image)
     ibc_maps = load_ibc_group_maps(
@@ -683,7 +716,7 @@ def refresh_neurosynth_scores(config: BenchmarkConfig) -> None:
     if not score_table.is_file():
         raise FileNotFoundError(f"No existing scores at {score_table}")
     entries = load_contrast_registry(registry_path)
-    brain_mask = load_brain_mask(repo_root / "data/processed/activation_maps/brain_mask.npy")
+    brain_mask = load_brain_mask(resolve_processed_path(repo_root, config.brain_mask_path))
     reference_image = cropped_reference_image()
     targets = load_hcp_maps(entries, repo_root, reference_image)
     ibc_maps = load_ibc_group_maps(

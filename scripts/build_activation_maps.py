@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.dataset_paths import DEFAULT_DATASET_NAME, resolve_dataset_paths
 from src.inventory import read_jsonl
 from src.maps.activation_volume import write_activation_maps
 
@@ -29,16 +30,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repository root (default: parent of scripts/).",
     )
     parser.add_argument(
+        "--dataset",
+        default=DEFAULT_DATASET_NAME,
+        help="Dataset folder under data/ whose processed outputs are rasterized.",
+    )
+    parser.add_argument(
         "--experiment-blocks",
         type=Path,
         default=None,
-        help="JSONL of experiment blocks (default: data/processed/experiment_blocks.jsonl).",
+        help="JSONL of experiment blocks (default: the dataset's experiment_blocks.jsonl).",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
-        help="Directory for maps and index.jsonl (default: data/processed/activation_maps).",
+        help="Directory for maps and index.jsonl (default: the dataset's activation_maps/).",
     )
     return parser
 
@@ -47,12 +53,13 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     args = build_parser().parse_args(argv)
     repo_root = args.repo_root.resolve()
+    dataset_paths = resolve_dataset_paths(repo_root, args.dataset)
     experiment_blocks_path = args.experiment_blocks or (
-        repo_root / "data/processed/experiment_blocks.jsonl"
+        dataset_paths.processed / "experiment_blocks.jsonl"
     )
     if not experiment_blocks_path.is_absolute():
         experiment_blocks_path = repo_root / experiment_blocks_path
-    output_dir = args.output_dir or (repo_root / "data/processed/activation_maps")
+    output_dir = args.output_dir or (dataset_paths.processed / "activation_maps")
     if not output_dir.is_absolute():
         output_dir = repo_root / output_dir
 

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.dataset_paths import DEFAULT_DATASET_NAME, resolve_dataset_paths
 from src.inventory import read_jsonl, write_jsonl
 from src.schemas import construct_abbreviations
 from src.text.llm_rewrite import (
@@ -80,13 +81,14 @@ def _task_for_fallback(row: dict, cache: dict | None) -> str:
     return _task_named_in_sentence(str(row.get("text") or ""), experiments)
 
 
-def recheck_fidelity(repo: Path) -> None:
+def recheck_fidelity(repo: Path, dataset_name: str = DEFAULT_DATASET_NAME) -> None:
     """Clear false fallbacks and rewrite the failure log from stored sentences.
 
     Args:
-        repo (Path): Repository root that contains ``data/processed``.
+        repo (Path): Repository root.
+        dataset_name (str): Dataset folder under ``data/``.
     """
-    processed = repo / "data/processed"
+    processed = resolve_dataset_paths(repo, dataset_name).processed
     blocks_path = processed / "blocks_with_text.jsonl"
     rows = read_jsonl(blocks_path)
     cache_dir = processed / "rewrite_cache"
@@ -202,7 +204,13 @@ def recheck_fidelity(repo: Path) -> None:
 
 
 def main() -> None:
-    recheck_fidelity(ROOT)
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", default=DEFAULT_DATASET_NAME)
+    parser.add_argument("--repo-root", type=Path, default=ROOT)
+    args = parser.parse_args()
+    recheck_fidelity(args.repo_root, args.dataset)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.dataset_paths import DEFAULT_DATASET_NAME, resolve_dataset_paths
 from src.tables.regression import compare_parse_inventories, write_parse_diff
 
 
@@ -47,21 +48,27 @@ def main() -> None:
         required=True,
         help="table_inventory.jsonl from the older parse run",
     )
+    p.add_argument("--dataset", default=DEFAULT_DATASET_NAME)
     p.add_argument(
         "--current",
         type=Path,
-        default=ROOT / "data/processed/table_inventory.jsonl",
+        default=None,
         help="table_inventory.jsonl from the newer parse run",
     )
     p.add_argument(
         "--out",
         type=Path,
-        default=ROOT / "data/processed/parse_diff.json",
+        default=None,
         help="Where to write the before/after report",
     )
     p.add_argument("--baseline-label", default="before")
     p.add_argument("--current-label", default="after")
     args = p.parse_args()
+    processed = resolve_dataset_paths(ROOT, args.dataset).processed
+    if args.current is None:
+        args.current = processed / "table_inventory.jsonl"
+    if args.out is None:
+        args.out = processed / "parse_diff.json"
 
     if not args.baseline.exists():
         raise SystemExit(f"Baseline not found: {args.baseline}")

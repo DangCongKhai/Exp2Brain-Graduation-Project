@@ -88,6 +88,39 @@ def _mean(values: list[float]) -> float | None:
     return float(np.mean(finite))
 
 
+def mean_between_query_correlation(
+    predictions: dict[str, np.ndarray],
+    brain_mask: np.ndarray,
+) -> float | None:
+    """Average correlation between a model's maps for different queries.
+
+    Args:
+        predictions (dict[str, np.ndarray]): Successful maps keyed by contrast id.
+        brain_mask (np.ndarray): Shared brain mask.
+
+    Returns:
+        float | None: Mean off-diagonal correlation. ``1`` means every query
+        produced the same map. ``None`` when fewer than two maps can be compared.
+    """
+    mask = np.asarray(brain_mask, dtype=bool)
+    vectors: list[np.ndarray] = []
+    for volume in predictions.values():
+        array = np.asarray(volume, dtype=np.float64)
+        if array.shape != mask.shape:
+            continue
+        flat = array[mask]
+        centered = flat - flat.mean()
+        norm = float(np.linalg.norm(centered))
+        if not np.isfinite(norm) or norm == 0:
+            continue
+        vectors.append(centered / norm)
+    if len(vectors) < 2:
+        return None
+    correlations = np.stack(vectors) @ np.stack(vectors).T
+    off_diagonal = correlations[~np.eye(len(correlations), dtype=bool)]
+    return float(np.mean(off_diagonal))
+
+
 def summarize_model(
     model_name: str,
     scores: list[PerContrastScore],
@@ -133,6 +166,10 @@ def summarize_model(
             [score.pearson_r for score in reliable_scores if score.pearson_r is not None]
         ),
         "pairwise_accuracy": pairwise,
+        "mean_between_query_corr": mean_between_query_correlation(
+            {contrast_id: predictions[contrast_id] for contrast_id in paired_ids},
+            brain_mask,
+        ),
         "n_failed": sum(score.failed for score in model_scores),
         "n_contrasts": len(model_scores),
         "n_reliable": len(reliable_scores),

@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from src.ai import get_json_client
+from src.dataset_paths import dataset_paths_from_args, write_dataset_manifest
 from src.ai.base import TokenUsage, UsageMeter
 from src.ids import load_pmcid_paths, resolve_article_paths
 from src.inventory import (
@@ -216,14 +217,59 @@ DEFAULT_NQ = (
 )
 
 
+def _bind_dataset(args: argparse.Namespace):
+    """Resolve the dataset folders for a pipeline step.
+
+    Args:
+        args (argparse.Namespace): CLI arguments. ``dataset_paths`` is set.
+
+    Returns:
+        tuple[DatasetPaths, Path]: Dataset locations and the processed folder.
+    """
+    paths = getattr(args, "dataset_paths", None)
+    if paths is None:
+        paths = dataset_paths_from_args(args)
+        args.dataset_paths = paths
+    return paths, paths.processed
+
+
+def _record_step(
+    args: argparse.Namespace,
+    step: str,
+    fingerprints: dict[str, str] | None = None,
+) -> None:
+    """Append this step to the dataset manifest."""
+    cli_args: dict[str, Any] = {}
+    for key, value in vars(args).items():
+        if key == "dataset_paths":
+            continue
+        if isinstance(value, Path):
+            cli_args[key] = str(value)
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            cli_args[key] = value
+    write_dataset_manifest(
+        args.dataset_paths,
+        repo_root=args.repo_root,
+        step=step,
+        cli_args=cli_args,
+        parent_dataset=getattr(args, "from_dataset", None),
+        fingerprints=fingerprints,
+    )
+
+
 def step_inventory(args: argparse.Namespace) -> None:
+    paths, _processed = _bind_dataset(args)
     summary = build_inventory(
         repo_root=Path(args.repo_root),
         neuroquery_tsv=Path(args.neuroquery_tsv),
         articles_root=Path(args.articles_root),
+        coords_out=paths.processed / "neuroquery_coords_clean.jsonl",
+        work_queue_out=paths.processed / "work_queue.jsonl",
+        keywords_out=paths.processed / "paper_keywords.jsonl",
         force_refresh_mapping=args.force_refresh_mapping,
         skip_api=args.skip_api,
     )
+    _record_step(args, "inventory")
     logger.info("Inventory complete: %s", summary)
     print(json.dumps(summary, indent=2))
 
@@ -232,19 +278,20 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     logger.info("Starting parse and validate step")
     t1 = time.time()
     repo = Path(args.repo_root)
-    work_queue = read_jsonl(repo / "data/processed/work_queue.jsonl")
+    paths, processed = _bind_dataset(args)
+    work_queue = read_jsonl(processed / "work_queue.jsonl")
     coords_df = load_neuroquery_coords(args.neuroquery_tsv)
     expected_index = coords_index_from_df(coords_df)
     path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
     parser_trusted_tables = load_parser_trusted_tables(
         repo / PARSER_TRUSTED_TABLES_RELATIVE
     )
-    quarantine_dir = repo / "data/quarantine"
+    quarantine_dir = paths.quarantine
     quarantine_dir.mkdir(parents=True, exist_ok=True)
 
     inventory = []
     quarantine_summary = []
-    parsed_blocks_path = repo / "data/processed/parsed_blocks.jsonl"
+    parsed_blocks_path = processed / "parsed_blocks.jsonl"
     parsed_records = []
 
     ready = [item for item in work_queue if item.get("status") == "ready"]
@@ -262,7 +309,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         enabled=getattr(args, "llm_structure", False),
         provider=_resolve_provider(args, "llm_provider"),
         repo=repo,
-        default_cache=repo / "data/processed/llm_structure_cache.json",
+        default_cache=processed / "llm_structure_cache.json",
         cache_arg=getattr(args, "llm_structure_cache", None),
         fingerprint_fn=structure_cache_fingerprint,
         load_fn=load_structure_cache,
@@ -282,7 +329,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         enabled=getattr(args, "llm_coord_space", False),
         provider=_resolve_provider(args, "coord_space_provider"),
         repo=repo,
-        default_cache=repo / "data/processed/llm_coord_space_cache.json",
+        default_cache=processed / "llm_coord_space_cache.json",
         cache_arg=getattr(args, "llm_coord_space_cache", None),
         fingerprint_fn=coord_space_cache_fingerprint,
         load_fn=load_coord_space_cache,
@@ -293,7 +340,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     coord_space_cache_path = coord_job.cache_path
     coord_space_fingerprint = coord_job.fingerprint
     coord_space_cache_dirty = False
-    methods_cache_dir = repo / "data/processed/methods_cache"
+    methods_cache_dir = processed / "methods_cache"
     methods_by_pmid: dict[int, dict] = {}
 
     csv_path = _construct_coordinate_space_path(repo, args)
@@ -605,10 +652,10 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     )
                 )
 
-    inventory_path = repo / "data/processed/table_inventory.jsonl"
+    inventory_path = processed / "table_inventory.jsonl"
     write_jsonl(inventory, inventory_path)
     write_jsonl(
-        quarantine_summary, repo / "data/processed/quarantine_summary.jsonl"
+        quarantine_summary, processed / "quarantine_summary.jsonl"
     )
     write_jsonl(parsed_records, parsed_blocks_path)
 
@@ -660,7 +707,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             baseline = repo / baseline
         if baseline.exists():
             diff_out = getattr(args, "parse_diff_out", None) or (
-                repo / "data/processed/parse_diff.json"
+                processed / "parse_diff.json"
             )
             diff_out = Path(diff_out)
             if not diff_out.is_absolute():
@@ -705,10 +752,11 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "llm_coord_space": coord_space_usage_meter.job("coord_space"),
         "parse_time": f"{t2 - t1:.2f} seconds",
     }
-    (repo / "data/processed/parse_metrics.json").write_text(
+    (processed / "parse_metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
     print(json.dumps(metrics, indent=2))
+    _record_step(args, "parse")
 
 
 
@@ -716,12 +764,13 @@ def step_text(args: argparse.Namespace) -> None:
     logger.info("Starting constructing text for experiment blocks")
     t1 = time.time()
     repo = Path(args.repo_root)
+    _paths, processed = _bind_dataset(args)
     path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
-    parsed_blocks = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
+    parsed_blocks = read_jsonl(processed / "parsed_blocks.jsonl")
     if args.limit:
         parsed_blocks = parsed_blocks[: args.limit]
 
-    cache_dir = repo / "data/processed/methods_cache"
+    cache_dir = processed / "methods_cache"
     lexicon_path = (
         repo
         / "neuroquery_data/data/data-neuroquery_version-1_termcategories.csv"
@@ -729,7 +778,7 @@ def step_text(args: argparse.Namespace) -> None:
     lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
     if args.rewriter == "heuristic":
         logger.warning(
-            "Heuristic rewriter will not write data/processed/rewrite_cache."
+            "Heuristic rewriter will not write the dataset rewrite_cache."
         )
     rewriter = get_rewriter(args.rewriter)
     rewrite_usage_meter = UsageMeter()
@@ -778,7 +827,7 @@ def step_text(args: argparse.Namespace) -> None:
                 len(unique_pmids),
             )
 
-    rewrite_cache_dir = repo / "data/processed/rewrite_cache"
+    rewrite_cache_dir = processed / "rewrite_cache"
     rewrite_model = str(
         getattr(getattr(rewriter, "client", None), "model", "") or ""
     )
@@ -922,11 +971,11 @@ def step_text(args: argparse.Namespace) -> None:
         else:
             rejected.append({**record, "reject_reason": reason})
 
-    write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
-    write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
-    write_jsonl(fidelity_failures, repo / "data/processed/fidelity_failures.jsonl")
+    write_jsonl(out_records, processed / "blocks_with_text.jsonl")
+    write_jsonl(rejected, processed / "text_rejected.jsonl")
+    write_jsonl(fidelity_failures, processed / "fidelity_failures.jsonl")
     write_jsonl(
-        relation_mismatches, repo / "data/processed/relation_mismatches.jsonl"
+        relation_mismatches, processed / "relation_mismatches.jsonl"
     )
     t2 = time.time()
     logger.info("Text step completed in %s seconds", t2 - t1)
@@ -945,10 +994,15 @@ def step_text(args: argparse.Namespace) -> None:
         "llm_rewrite_table": rewrite_usage_meter.job("rewrite_table"),
         "text_step_time": f"{t2 - t1:.2f} seconds",
     }
-    (repo / "data/processed/text_metrics.json").write_text(
+    (processed / "text_metrics.json").write_text(
         json.dumps(text_metrics, indent=2), encoding="utf-8"
     )
     print(json.dumps(text_metrics, indent=2))
+    _record_step(
+        args,
+        "text",
+        {"rewrite": rewrite_cache_fingerprint(rewriter_kind=args.rewriter)},
+    )
 
 
 def _take_papers_until_blocks(
@@ -1156,10 +1210,11 @@ def assign_splits(
 
 def step_export(args: argparse.Namespace) -> None:
     repo = Path(args.repo_root)
-    records = read_jsonl(repo / "data/processed/blocks_with_text.jsonl")
+    _paths, processed = _bind_dataset(args)
+    records = read_jsonl(processed / "blocks_with_text.jsonl")
     if not records:
         # Allow export from parsed blocks without text during early runs
-        records = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
+        records = read_jsonl(processed / "parsed_blocks.jsonl")
         for record in records:
             record.setdefault("text", "")
             record.setdefault("text_structured", {})
@@ -1167,7 +1222,7 @@ def step_export(args: argparse.Namespace) -> None:
             record.setdefault("granularity", "effect")
 
     keywords_by_pmid = load_paper_keywords(
-        repo / "data/processed/paper_keywords.jsonl"
+        processed / "paper_keywords.jsonl"
     )
     kept_keywords_by_pmid = {
         pmid: list(row.get("kept_keywords") or [])
@@ -1181,7 +1236,7 @@ def step_export(args: argparse.Namespace) -> None:
     peak_records, nonpeak_records = partition_by_target_role(records)
     write_jsonl(
         nonpeak_records,
-        repo / "data/processed/nonpeak_coordinate_tables.jsonl",
+        processed / "nonpeak_coordinate_tables.jsonl",
     )
     records = peak_records
     records, split_stats = assign_splits(
@@ -1220,6 +1275,9 @@ def step_export(args: argparse.Namespace) -> None:
                 coordinate_space=record.get("coordinate_space") or "unknown",
                 text=record.get("text") or "",
                 text_variants=list(record.get("text_variants") or []),
+                text_variant_candidates=list(
+                    record.get("text_variant_candidates") or []
+                ),
                 fallback_text=fallback_text,
                 text_structured=record.get("text_structured") or {},
                 text_sources=record.get("text_sources") or {},
@@ -1232,7 +1290,7 @@ def step_export(args: argparse.Namespace) -> None:
             ).model_dump()
         )
 
-    jsonl_path = repo / "data/processed/experiment_blocks.jsonl"
+    jsonl_path = processed / "experiment_blocks.jsonl"
     write_jsonl(final, jsonl_path)
 
     # Derive Parquet from JSONL
@@ -1243,23 +1301,24 @@ def step_export(args: argparse.Namespace) -> None:
         "text_structured",
         "text_sources",
         "text_variants",
+        "text_variant_candidates",
         "keywords",
     ):
         if col in df.columns:
             df[col] = df[col].apply(lambda x: json.dumps(x, ensure_ascii=False))
-    parquet_path = repo / "data/processed/experiment_blocks.parquet"
+    parquet_path = processed / "experiment_blocks.parquet"
     df.to_parquet(parquet_path, index=False)
 
     parse_metrics = {}
-    parse_metrics_path = repo / "data/processed/parse_metrics.json"
+    parse_metrics_path = processed / "parse_metrics.json"
     if parse_metrics_path.exists():
         parse_metrics = json.loads(parse_metrics_path.read_text(encoding="utf-8"))
     text_metrics = {}
-    text_metrics_path = repo / "data/processed/text_metrics.json"
+    text_metrics_path = processed / "text_metrics.json"
     if text_metrics_path.exists():
         text_metrics = json.loads(text_metrics_path.read_text(encoding="utf-8"))
     paraphrase_metrics = {}
-    paraphrase_metrics_path = repo / "data/processed/paraphrase_metrics.json"
+    paraphrase_metrics_path = processed / "paraphrase_metrics.json"
     if paraphrase_metrics_path.exists():
         paraphrase_metrics = json.loads(
             paraphrase_metrics_path.read_text(encoding="utf-8")
@@ -1281,10 +1340,11 @@ def step_export(args: argparse.Namespace) -> None:
         "jsonl": str(jsonl_path),
         "parquet": str(parquet_path),
     }
-    (repo / "data/processed/dataset_summary.json").write_text(
+    (processed / "dataset_summary.json").write_text(
         json.dumps(summary, indent=2, default=str), encoding="utf-8"
     )
     print(json.dumps(summary, indent=2, default=str))
+    _record_step(args, "export")
 
 
 def step_paraphrase(args: argparse.Namespace) -> None:
@@ -1295,7 +1355,8 @@ def step_paraphrase(args: argparse.Namespace) -> None:
     """
     started = time.time()
     repo = Path(args.repo_root)
-    source_path = repo / "data/processed/blocks_with_text.jsonl"
+    _paths, processed = _bind_dataset(args)
+    source_path = processed / "blocks_with_text.jsonl"
     rows = read_jsonl(source_path)
     limit = getattr(args, "limit", None)
     if limit is None:
@@ -1312,7 +1373,7 @@ def step_paraphrase(args: argparse.Namespace) -> None:
     usage_meter = UsageMeter()
     updated, stats = paraphrase_blocks_cached(
         selected,
-        cache_dir=repo / "data/processed/paraphrase_cache",
+        cache_dir=processed / "paraphrase_cache",
         provider=provider,
         fingerprint=fingerprint,
         usage_meter=usage_meter,
@@ -1332,13 +1393,14 @@ def step_paraphrase(args: argparse.Namespace) -> None:
         "n_variants_dropped_relation": stats.n_variants_dropped_relation,
         "n_variants_dropped_phrase": stats.n_variants_dropped_phrase,
         "n_synonym_variants": stats.n_synonym_variants,
+        "check_counts": getattr(stats, "check_counts", {}),
         "llm_paraphrase_block": usage_meter.job("llm_paraphrase_block"),
         "elapsed_seconds": round(time.time() - started, 2),
         "fingerprint": fingerprint,
         "provider": provider,
         "model": str(getattr(client, "model", "") or ""),
     }
-    (repo / "data/processed/paraphrase_metrics.json").write_text(
+    (processed / "paraphrase_metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
     logger.info(
@@ -1347,11 +1409,22 @@ def step_paraphrase(args: argparse.Namespace) -> None:
         stats.n_cache_hits,
         stats.n_generated,
     )
+    _record_step(args, "paraphrase", {"paraphrase": fingerprint})
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Experiment-block dataset pipeline")
     p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
+    p.add_argument(
+        "--dataset",
+        default="v4_short_query",
+        help="Dataset folder under data/. Writes go to data/<name>/{processed,quarantine}.",
+    )
+    p.add_argument(
+        "--from-dataset",
+        default=None,
+        help="Copy this dataset into --dataset when the destination does not exist yet.",
+    )
     p.add_argument("--neuroquery-tsv", type=Path, default=DEFAULT_NQ)
     p.add_argument("--articles-root", type=Path, default=DEFAULT_ARTICLES)
     p.add_argument(
@@ -1403,7 +1476,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "JSON cache for successful LLM structure hints and miss ids "
-            "(default: data/processed/llm_structure_cache.json). "
+            "(default: data/<dataset>/processed/llm_structure_cache.json). "
             "Delete this file after changing llm_structure prompts."
         ),
     )
@@ -1440,7 +1513,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "JSON cache for LLM coordinate-space results keyed by PMID "
-            "(default: data/processed/llm_coord_space_cache.json). "
+            "(default: data/<dataset>/processed/llm_coord_space_cache.json). "
             "Delete this file after changing coord-space prompts."
         ),
     )
@@ -1509,7 +1582,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "After parse, copy table_inventory.jsonl to this path "
-            "(e.g. data/processed/baselines/table_inventory_before.jsonl)"
+            "(e.g. data/<dataset>/processed/baselines/table_inventory_before.jsonl)"
         ),
     )
     p.add_argument(
@@ -1525,7 +1598,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--parse-diff-out",
         type=Path,
         default=None,
-        help="Output path for --compare-baseline (default: data/processed/parse_diff.json)",
+        help="Output path for --compare-baseline (default: the dataset processed/parse_diff.json)",
     )
     p.add_argument("-v", "--verbose", action="store_true")
     return p
