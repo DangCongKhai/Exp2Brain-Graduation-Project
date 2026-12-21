@@ -9,7 +9,7 @@ from src.dataset_paths import (
     resolve_dataset_paths,
     resolve_processed_path,
 )
-from src.training.config import TrainConfig
+from src.training.config import TrainConfig, merge_train_config
 
 
 def test_create_dataset_from_parent_skips_activation_maps(tmp_path: Path):
@@ -49,5 +49,35 @@ def test_text_variant_checks_reject_a_flipped_direction():
 def test_dataset_name_rewrites_default_processed_paths():
     config = TrainConfig(dataset="v5_short_query_tags")
     assert config.experiment_blocks_path == (
+        "data/v5_short_query_tags/processed/experiment_blocks.jsonl"
+    )
+
+
+def test_overlay_dataset_replaces_paths_derived_from_the_base_dataset():
+    base = TrainConfig(dataset="v4_short_query")
+    merged = merge_train_config(base, {"dataset": "v5_short_query_tags"}, "v5_run")
+    assert merged.experiment_blocks_path == (
+        "data/v5_short_query_tags/processed/experiment_blocks.jsonl"
+    )
+    assert merged.activation_index_path == (
+        "data/v5_short_query_tags/processed/activation_maps/index.jsonl"
+    )
+    assert merged.activation_maps_root == (
+        "data/v5_short_query_tags/processed/activation_maps"
+    )
+    assert merged.brain_mask_path == (
+        "data/v5_short_query_tags/processed/activation_maps/brain_mask.npy"
+    )
+
+
+def test_overlay_keeps_an_explicit_path_when_it_changes_dataset():
+    base = TrainConfig(dataset="v4_short_query")
+    merged = merge_train_config(
+        base,
+        {"dataset": "v5_short_query_tags", "brain_mask_path": "custom/mask.npy"},
+        "v5_run",
+    )
+    assert merged.brain_mask_path == "custom/mask.npy"
+    assert merged.experiment_blocks_path == (
         "data/v5_short_query_tags/processed/experiment_blocks.jsonl"
     )

@@ -132,6 +132,12 @@ def merge_train_config(
     base: TrainConfig, overlay: dict[str, Any], experiment_name: str
 ) -> TrainConfig:
     payload = base.model_dump()
+    new_dataset = overlay.get("dataset")
+    if new_dataset and new_dataset != base.dataset:
+        for field_name, suffix in _DATASET_PATH_SUFFIXES.items():
+            derived_from_base = f"data/{base.dataset}/processed/{suffix}"
+            if field_name not in overlay and payload.get(field_name) == derived_from_base:
+                payload.pop(field_name)
     payload.update(overlay)
     payload["experiment_name"] = experiment_name
     return TrainConfig.model_validate(payload)
