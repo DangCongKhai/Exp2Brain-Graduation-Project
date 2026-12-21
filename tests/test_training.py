@@ -72,7 +72,11 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert shipped.peak_weight == 10.0
     assert shipped.output_activation == "none"
     assert shipped.experiment_name == "default"
-    assert shipped.brain_mask_path == "data/processed/activation_maps/brain_mask.npy"
+    assert shipped.dataset == "v4_short_query"
+    assert (
+        shipped.brain_mask_path
+        == "data/v4_short_query/processed/activation_maps/brain_mask.npy"
+    )
 
     path = tmp_path / "train.json"
     path.write_text(config.model_dump_json(indent=2), encoding="utf-8")

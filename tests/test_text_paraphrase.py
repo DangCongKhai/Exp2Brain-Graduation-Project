@@ -9,12 +9,15 @@ from src.ai.base import TokenUsage
 from src.inventory import write_jsonl
 from src.pipeline import build_parser, step_export, step_paraphrase
 from src.schemas import BlockLabels
+from src.schemas import ParaphraseCheck
 from src.text.paraphrase import (
     filter_paraphrase_variants,
     paraphrase_blocks_cached,
     paraphrase_cache_fingerprint,
+    tag_paraphrase_candidates,
+    task_word_required,
 )
-from src.text.relation import build_block_relation
+from src.text.relation import build_block_relation, relation_preserved, share_label_tail
 
 
 class FakeParaphraseClient:
@@ -170,7 +173,7 @@ def test_step_paraphrase_limit_preserves_untouched_rows(tmp_path, monkeypatch):
     client = FakeParaphraseClient(variants)
     monkeypatch.setattr("src.pipeline.get_json_client", lambda _provider: client)
     monkeypatch.setattr("src.text.paraphrase.get_json_client", lambda _provider: client)
-    processed = tmp_path / "data" / "processed"
+    processed = tmp_path / "data" / "v4_short_query" / "processed"
     processed.mkdir(parents=True)
     first = {
         "pmid": 1,
@@ -212,7 +215,7 @@ def test_step_export_keeps_text_variants(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.pipeline.random.Random.shuffle", lambda self, sequence: None
     )
-    processed = tmp_path / "data" / "processed"
+    processed = tmp_path / "data" / "v4_short_query" / "processed"
     processed.mkdir(parents=True)
     original = "faces were greater than houses during the one back task"
     variants = [
@@ -339,8 +342,8 @@ def test_filter_keeps_six_survivors_and_two_task_free_variants():
         relation=_choice_relation(),
         task_name="balloon analog risk task",
     )
-    assert len(kept) == 7
-    assert sum(1 for item in kept if "balloon" not in item.lower()) == 2
+    assert len(kept) == 8
+    assert sum(1 for item in kept if "balloon" not in item.lower()) == 3
 
 
 def test_filter_accepts_a_synonym_that_keeps_the_operator():
@@ -497,3 +500,112 @@ def test_filter_keeps_two_word_and_long_variants():
         task_name="balloon analog risk task",
     )
     assert long_kept[1] == " ".join(long_text.split())
+
+
+def test_lopsided_labels_keep_a_shared_tail_paraphrase():
+    relation = build_block_relation(
+        BlockLabels(outer="High > low pain anticipation"), ""
+    )
+    adjusted = share_label_tail(relation)
+    assert adjusted.left == "High pain anticipation"
+    original = (
+        "Greater activation during high versus low pain anticipation "
+        "in the cued pain-anticipation task."
+    )
+    kept, counts = filter_paraphrase_variants(
+        original,
+        [
+            _variant(
+                "High pain anticipation exceeded low pain anticipation.",
+                "high pain anticipation",
+                "low pain anticipation",
+                "",
+            )
+        ],
+        relation=relation,
+        task_name="",
+    )
+    assert len(kept) == 2
+    assert counts.n_dropped_phrase == 0
+
+
+def test_plural_codes_and_higher_are_not_direction_failures():
+    relation = build_block_relation(BlockLabels(outer="TP1 > TP2"), "")
+    assert relation_preserved(
+        "TP1s exceeded TP2s.",
+        relation,
+        left_phrase="TP1",
+        right_phrase="TP2",
+    ) == (True, "ok")
+    pain = build_block_relation(
+        BlockLabels(outer="High > low pain anticipation"), ""
+    )
+    assert relation_preserved(
+        "Higher activity for High compared with low pain anticipation.",
+        pain,
+        left_phrase="High",
+        right_phrase="low pain anticipation",
+    ) == (True, "ok")
+
+
+def test_passive_exceeded_by_reverses_the_direction():
+    relation = build_block_relation(
+        BlockLabels(outer="Fixation > successful reading aloud"), ""
+    )
+    assert relation_preserved(
+        "Fixation exceeded by successful reading aloud.",
+        relation,
+        left_phrase="Fixation",
+        right_phrase="successful reading aloud",
+    ) == (False, "direction_flipped")
+    assert relation_preserved(
+        "Successful reading aloud exceeded by fixation.",
+        relation,
+        left_phrase="Fixation",
+        right_phrase="successful reading aloud",
+    ) == (True, "ok")
+
+
+def test_direction_without_a_direction_word_is_tagged_not_deleted_from_cache():
+    relation = build_block_relation(BlockLabels(outer="story > math"), "")
+    tagged = tag_paraphrase_candidates(
+        "Story greater than math in the language task.",
+        [
+            _variant("Story versus math.", "story", "math", ""),
+            _variant("Math greater than story.", "story", "math", ""),
+        ],
+        relation=relation,
+        task_name="language",
+    )
+    assert tagged[0].check == ParaphraseCheck.DIRECTION_DROPPED
+    assert tagged[1].check == ParaphraseCheck.DIRECTION_FLIPPED
+    assert tagged[0].left_phrase == "story"
+
+
+def test_task_word_is_required_only_for_ambiguous_sides():
+    story = build_block_relation(BlockLabels(outer="story > math"), "")
+    high = build_block_relation(BlockLabels(outer="high > low"), "")
+    code = build_block_relation(BlockLabels(outer="TP1 > TP2"), "")
+    faces = build_block_relation(BlockLabels(outer="faces versus shapes"), "")
+    assert task_word_required(story) is False
+    assert task_word_required(high) is True
+    assert task_word_required(code) is True
+    assert task_word_required(faces) is False
+
+
+def test_declared_phrase_matches_plurals_and_hyphens():
+    relation = build_block_relation(BlockLabels(outer="faces > houses"), "")
+    kept, _counts = filter_paraphrase_variants(
+        "Faces greater than houses in the localizer.",
+        [
+            _variant(
+                "Face images exceeded houses in the localizer.",
+                "face",
+                "houses",
+                "localizer",
+            )
+        ],
+        relation=relation,
+        task_name="localizer",
+    )
+    assert len(kept) == 2

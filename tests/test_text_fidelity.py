@@ -180,7 +180,7 @@ def test_versus_with_greater_wording_is_kept_without_literal_fallback():
     assert stored.fallback_text == ""
     assert rewriter.last_fidelity_failures == []
     assert client.table_calls == 2
-    assert rewriter.last_relation_mismatches[0]["reason"] == "operator_kind"
+    assert rewriter.last_relation_mismatches[0]["reason"] == "vs_gained_direction"
     assert rewriter.last_relation_mismatches[0]["block_id"] == "active_passive"
     assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LLM
 
@@ -850,12 +850,12 @@ def test_relation_preserved_keeps_direction_and_relation_kind():
     assert relation_preserved(
         "Generation greater than combination in the creative cognition task.",
         greater,
-    ) == (False, "direction")
+    ) == (False, "direction_flipped")
     versus = build_block_relation(BlockLabels(outer="faces versus houses"), "")
     assert relation_preserved(
         "Faces greater than houses in the localizer task.",
         versus,
-    ) == (False, "operator_kind")
+    ) == (False, "vs_gained_direction")
     named = build_block_relation(
         BlockLabels(outer="less well-learned > well-learned"), ""
     )
@@ -897,7 +897,7 @@ def test_export_sends_nonpeak_tables_to_the_audit_file(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.pipeline.random.Random.shuffle", lambda self, sequence: None
     )
-    processed = tmp_path / "data" / "processed"
+    processed = tmp_path / "data" / "v4_short_query" / "processed"
     processed.mkdir(parents=True)
     records = [
         {

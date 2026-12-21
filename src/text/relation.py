@@ -94,9 +94,38 @@ _GREATER_WORDS = (
     "stronger",
     "increased",
     "exceeded",
+    "exceeds",
+    "exceed",
+    "larger",
+    "enhanced",
+    "elevated",
+    "above",
 )
-_LESS_WORDS = ("lower", "less", "weaker", "decreased", "reduced")
-_COMPARE_WORDS = ("versus", "vs", "compared", "contrasted")
+_LESS_WORDS = (
+    "lower",
+    "less",
+    "weaker",
+    "decreased",
+    "reduced",
+    "smaller",
+    "diminished",
+    "lesser",
+    "below",
+)
+_COMPARE_WORDS = (
+    "versus",
+    "vs",
+    "compared",
+    "contrasted",
+    "relative to",
+    "against",
+    "difference between",
+)
+_DIRECTION_WORDS = set(_GREATER_WORDS + _LESS_WORDS)
+# "A exceeded by B" puts the greater side second.
+_PASSIVE_GREATER = re.compile(
+    r"\b(?:exceeded|surpassed|outperformed|outweighed)\s+by\b", re.I
+)
 _RELATION_WORD_PATTERNS = tuple(
     rf"\b{word}\b"
     for word in _GREATER_WORDS + _LESS_WORDS + _COMPARE_WORDS + ("minus",)
@@ -564,10 +593,12 @@ def relation_preserved(
     left_index = _side_index(words, left_tokens, right_tokens)
     right_index = _side_index(words, right_tokens, left_tokens)
     if left_index is None or right_index is None:
-        return False, _operator_reason(relation.operator)
+        return False, "side_not_found"
     blanked = _blank_side_words(text, left_tokens, right_tokens)
     greater = _has_word(blanked, _GREATER_WORDS)
     lesser = _has_word(blanked, _LESS_WORDS)
+    if _PASSIVE_GREATER.search(blanked):
+        greater, lesser = False, True
     minus = _has_word(blanked, ("minus",))
     compared = _has_word(blanked, _COMPARE_WORDS)
     left_first = left_index < right_index
@@ -581,19 +612,27 @@ def relation_preserved(
     if relation.operator == ">":
         if greater_form:
             return True, "ok"
-        return False, "direction"
+        if lesser_form:
+            return False, "direction_flipped"
+        return False, "direction_dropped"
     if relation.operator == "<":
         if lesser_form:
             return True, "ok"
-        return False, "direction"
+        if greater_form:
+            return False, "direction_flipped"
+        return False, "direction_dropped"
     if relation.operator == "vs":
-        if greater or lesser or not compared:
-            return False, "operator_kind"
+        if greater or lesser:
+            return False, "vs_gained_direction"
+        if not compared:
+            return False, "compare_word_missing"
         return True, "ok"
     if relation.operator == "minus":
         if (minus and left_first) or (greater and left_first):
             return True, "ok"
-        return False, "operator_kind"
+        if lesser_form or (minus and right_first):
+            return False, "direction_flipped"
+        return False, "compare_word_missing"
     return True, "ok"
 
 
@@ -711,6 +750,38 @@ def generic_phrase_keeps_word(label: str, phrase: str) -> bool:
         return True
     phrase_tokens = set(_content_tokens(phrase))
     return any(token in phrase_tokens for token in _content_tokens(label))
+
+
+def share_label_tail(relation: BlockRelation) -> BlockRelation:
+    """Copy a shared condition tail onto a one-word contrast side.
+
+    Args:
+        relation (BlockRelation): Contrast built from raw table labels.
+
+    Returns:
+        BlockRelation: The same relation, or one whose short side includes the
+        longer side's trailing words. ``High`` versus ``low pain anticipation``
+        becomes ``High pain anticipation``.
+    """
+    left_tokens = _content_tokens(relation.left)
+    right_tokens = _content_tokens(relation.right)
+    if (
+        len(left_tokens) == 1
+        and len(right_tokens) >= 2
+        and not (set(left_tokens) & set(right_tokens))
+        and not side_is_generic(relation.left)
+    ):
+        tail = " ".join(right_tokens[1:])
+        return relation.model_copy(update={"left": f"{relation.left} {tail}".strip()})
+    if (
+        len(right_tokens) == 1
+        and len(left_tokens) >= 2
+        and not (set(left_tokens) & set(right_tokens))
+        and not side_is_generic(relation.right)
+    ):
+        tail = " ".join(left_tokens[1:])
+        return relation.model_copy(update={"right": f"{relation.right} {tail}".strip()})
+    return relation
 
 
 def side_is_generic(label: str) -> bool:
@@ -845,9 +916,19 @@ def _word_list(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
+def _plural_stem(token: str) -> str:
+    if token.endswith("s") and len(token) > 3:
+        return token[:-1]
+    return token
+
+
 def _tokens_match(left: str, right: str) -> bool:
     if left == right:
         return True
+    if _plural_stem(left) == right or _plural_stem(right) == left:
+        return min(len(left), len(right)) >= 2
+    if left in _DIRECTION_WORDS or right in _DIRECTION_WORDS:
+        return False
     if len(left) >= 4 and len(right) >= 4 and (
         left.startswith(right) or right.startswith(left)
     ):

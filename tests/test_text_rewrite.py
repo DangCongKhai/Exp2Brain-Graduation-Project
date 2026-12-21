@@ -2251,7 +2251,7 @@ def test_direction_flip_is_kept_and_logged_after_one_retry():
     assert rewriter.last_text_origins["T1::combo"] == TEXT_ORIGIN_LLM
     assert rewriter.last_fidelity_failures == []
     assert rewriter.last_relation_mismatches[0]["block_id"] == "combo"
-    assert rewriter.last_relation_mismatches[0]["reason"] == "direction"
+    assert rewriter.last_relation_mismatches[0]["reason"] == "direction_flipped"
 
 
 def test_cached_rewrite_paper_stores_text_origins(tmp_path):

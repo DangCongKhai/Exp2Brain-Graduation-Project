@@ -255,6 +255,47 @@ class TableRewriteLLMResponse(BaseModel):
     blocks: list[TableRewriteBlockLLMResponse] = Field(default_factory=list)
 
 
+class ParaphraseCheck(str, Enum):
+    """Why a paraphrase candidate was kept or set aside."""
+
+    OK = "ok"
+    PHRASE_NOT_COPIED = "phrase_not_copied"
+    HIDDEN_SWAP = "hidden_swap"
+    GENERIC_RENAMED = "generic_renamed"
+    SIDE_NOT_FOUND = "side_not_found"
+    DIRECTION_DROPPED = "direction_dropped"
+    DIRECTION_FLIPPED = "direction_flipped"
+    VS_GAINED_DIRECTION = "vs_gained_direction"
+    COMPARE_WORD_MISSING = "compare_word_missing"
+    ADDED_RELATION = "added_relation"
+    ASSOCIATION_SIGN = "association_sign"
+    MAIN_EFFECT = "main_effect"
+    ASSOCIATION = "association"
+    CONNECTIVITY = "connectivity"
+    SEED = "seed"
+    SYNONYM_CAP = "synonym_cap"
+    TASK_REQUIRED = "task_required"
+    TOO_SHORT = "too_short"
+    TOO_LONG = "too_long"
+    DUPLICATE = "duplicate"
+    NEAR_DUPLICATE = "near_duplicate"
+
+
+class ParaphraseCandidate(BaseModel):
+    """One model paraphrase, the phrases it declared, and the check it failed."""
+
+    text: str = ""
+    left_phrase: str = ""
+    right_phrase: str = ""
+    task_phrase: str = ""
+    check: ParaphraseCheck = ParaphraseCheck.OK
+
+    @field_validator("text", "left_phrase", "right_phrase", "task_phrase", mode="before")
+    @classmethod
+    def _coerce_candidate_text(cls, value: Any) -> str:
+        return join_rewrite_text(value)
+
+
 class ParaphraseVariant(BaseModel):
     """One paraphrase, plus the phrases it used for each relation part."""
 
@@ -288,6 +329,7 @@ class ExperimentBlockRecord(BaseModel):
     coordinate_space: str = "unknown"
     text: str = ""
     text_variants: list[str] = Field(default_factory=list)
+    text_variant_candidates: list[dict[str, Any]] = Field(default_factory=list)
     fallback_text: str = ""
     text_structured: dict[str, Any] = Field(default_factory=dict)
     text_sources: dict[str, Any] = Field(default_factory=dict)

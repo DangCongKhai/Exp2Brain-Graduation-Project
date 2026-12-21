@@ -14,7 +14,8 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import BertTokenizer
 
 from src.inventory import read_jsonl
-from src.training.config import TrainConfig, resolve_repo_path
+from src.dataset_paths import resolve_processed_path
+from src.training.config import TrainConfig
 
 TOKENIZE_MAX_LENGTH = 512
 SPLITS = ("train", "val", "test")
@@ -340,12 +341,46 @@ def swap_training_text_across_papers(rows: list[dict], *, seed: int) -> list[dic
     return results
 
 
+def text_variants_for_training(
+    block: dict,
+    accepted_checks: set[str] | None = None,
+) -> list[str]:
+    """Choose the paraphrase strings training may sample for one block.
+
+    Args:
+        block (dict): Exported experiment block.
+        accepted_checks (set[str] | None): Check tags to keep. ``None`` uses
+            the stored ``text_variants`` list.
+
+    Returns:
+        list[str]: Variant sentences. Candidates are used only when present.
+    """
+    candidates = block.get("text_variant_candidates") or []
+    if accepted_checks is not None and candidates:
+        selected: list[str] = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            if str(candidate.get("check") or "") not in accepted_checks:
+                continue
+            text = str(candidate.get("text") or "").strip()
+            if text:
+                selected.append(text)
+        return selected
+    return [
+        str(variant).strip()
+        for variant in (block.get("text_variants") or [])
+        if str(variant).strip()
+    ]
+
+
 def join_blocks_to_maps(
     experiment_blocks: list[dict],
     index_rows: list[dict],
     maps_root: Path | str,
     *,
     split: str,
+    accepted_checks: set[str] | None = None,
 ) -> list[dict]:
     """Keep rows that have a training sentence, a matching map, and the split.
 
@@ -388,11 +423,7 @@ def join_blocks_to_maps(
         npy_path = maps_dir / index_row["npy_path"]
         if not npy_path.exists():
             continue
-        text_variants = [
-            str(variant).strip()
-            for variant in (block.get("text_variants") or [])
-            if str(variant).strip()
-        ]
+        text_variants = text_variants_for_training(block, accepted_checks)
         joined.append(
             {
                 "pmid": key[0],
@@ -421,20 +452,25 @@ class Text2BrainDataModule(LightningDataModule):
 
     def load_split_rows(self, splits: tuple[str, ...] = SPLITS) -> dict[str, list[dict]]:
         """Load ordered rows, applying the configured text mode only to training."""
-        blocks_path = resolve_repo_path(
+        blocks_path = resolve_processed_path(
             self.repo_root, self.config.experiment_blocks_path
         )
-        index_path = resolve_repo_path(
+        index_path = resolve_processed_path(
             self.repo_root, self.config.activation_index_path
         )
-        maps_root = resolve_repo_path(
+        maps_root = resolve_processed_path(
             self.repo_root, self.config.activation_maps_root
         )
         experiment_blocks = read_jsonl(blocks_path)
         index_rows = read_jsonl(index_path)
+        accepted_checks = set(self.config.text_variant_checks)
         rows = {
             split: join_blocks_to_maps(
-                experiment_blocks, index_rows, maps_root, split=split
+                experiment_blocks,
+                index_rows,
+                maps_root,
+                split=split,
+                accepted_checks=accepted_checks,
             )
             for split in splits
         }
