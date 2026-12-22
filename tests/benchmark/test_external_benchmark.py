@@ -236,3 +236,88 @@ def test_mean_map_predictor_ignores_text(tmp_path: Path):
     assert len(maps) == 2
     assert np.allclose(maps[0], maps[1])
     assert np.allclose(maps[0], 2.0)
+
+
+class _CountingMapPredictor:
+    name = "neuroquery"
+
+    def __init__(self) -> None:
+        self.predicted_queries: list[list[str]] = []
+
+    def predict(self, queries: list[str]) -> list[np.ndarray]:
+        self.predicted_queries.append(list(queries))
+        fill_value = float(len(self.predicted_queries))
+        return [
+            np.full(CROP_SHAPE, fill_value, dtype=np.float32) for _ in queries
+        ]
+
+
+class _MissingTermPredictor:
+    name = "neurosynth"
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    def predict_one(self, query: str) -> np.ndarray:
+        self.call_count += 1
+        raise KeyError(query)
+
+
+def test_baseline_cache_skips_prediction_for_the_same_query(tmp_path: Path):
+    from src.benchmark.run import predict_cached_baseline
+
+    predictor = _CountingMapPredictor()
+    query_rows = [("FACE", "Face image")]
+    first_volumes, first_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    second_volumes, second_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    assert predictor.predicted_queries == [["Face image"]]
+    assert first_failures == [""]
+    assert second_failures == [""]
+    assert np.allclose(first_volumes[0], second_volumes[0])
+
+    changed_rows = [("FACE", "Face picture")]
+    changed_volumes, _changed_failures = predict_cached_baseline(
+        predictor, changed_rows, tmp_path
+    )
+    assert predictor.predicted_queries == [["Face image"], ["Face picture"]]
+    assert not np.allclose(first_volumes[0], changed_volumes[0])
+
+    restored_volumes, _restored_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    assert predictor.predicted_queries == [["Face image"], ["Face picture"]]
+    assert np.allclose(first_volumes[0], restored_volumes[0])
+
+
+def test_baseline_cache_keeps_a_vocabulary_miss(tmp_path: Path):
+    from src.benchmark.run import predict_cached_baseline
+
+    predictor = _MissingTermPredictor()
+    query_rows = [("TONGUE", "Move tongue")]
+    volumes, failures = predict_cached_baseline(predictor, query_rows, tmp_path)
+    cached_volumes, cached_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    assert predictor.call_count == 1
+    assert volumes == [None]
+    assert cached_volumes == [None]
+    assert failures == cached_failures
+    assert failures[0]
+
+
+def test_baseline_cache_version_change_predicts_again(tmp_path: Path):
+    from src.benchmark import run as benchmark_run
+
+    predictor = _CountingMapPredictor()
+    query_rows = [("FACE", "Face image")]
+    benchmark_run.predict_cached_baseline(predictor, query_rows, tmp_path)
+    manifest_path = tmp_path / "neuroquery" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["cache_version"] = 0
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    benchmark_run.predict_cached_baseline(predictor, query_rows, tmp_path)
+    assert predictor.predicted_queries == [["Face image"], ["Face image"]]

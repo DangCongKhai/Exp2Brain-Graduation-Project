@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import logging
 import random
@@ -44,6 +46,8 @@ DEFAULT_OUR_RUN = (
     "outputs/text2brain/"
     "full_none_unfreeze2_pooler_brain_masked_peak_weighted_mse_corr_paraphrase_v1/seed42"
 )
+_CACHED_BASELINE_MODELS = frozenset({"text2brain", "neuroquery", "neurosynth"})
+_BASELINE_CACHE_VERSION = 2
 _KNOWN_MODEL_NAMES = {
     "exp2brain",
     "text2brain",
@@ -209,6 +213,7 @@ def _score_volumes(
     targets: dict[str, np.ndarray],
     brain_mask: np.ndarray,
     prediction_dir: Path,
+    save_maps: bool = True,
 ) -> tuple[list[PerContrastScore], dict[str, np.ndarray]]:
     scores: list[PerContrastScore] = []
     kept: dict[str, np.ndarray] = {}
@@ -238,7 +243,10 @@ def _score_volumes(
             )
         )
         kept[contrast_id] = volume
-        save_cropped_nifti(volume, prediction_dir / model_name / f"{contrast_id}.nii.gz")
+        if save_maps:
+            save_cropped_nifti(
+                volume, prediction_dir / model_name / f"{contrast_id}.nii.gz"
+            )
     return scores, kept
 
 
@@ -256,6 +264,377 @@ def _predict_batch(predictor, queries: list[str]) -> tuple[list[np.ndarray | Non
         return volumes, failures
     predicted = predictor.predict(queries)
     return list(predicted), [""] * len(queries)
+
+
+def baseline_prediction_cache_dir(repo_root: Path) -> Path:
+    """Return the shared directory for fixed baseline maps.
+
+    Args:
+        repo_root (Path): Repository root.
+
+    Returns:
+        Path: ``outputs/external_benchmark/_cache/baseline_predictions``.
+    """
+    return (
+        repo_root
+        / "outputs"
+        / "external_benchmark"
+        / "_cache"
+        / "baseline_predictions"
+    )
+
+
+def ibc_group_cache_dir(repo_root: Path) -> Path:
+    """Return the shared IBC group-map cache.
+
+    Args:
+        repo_root (Path): Repository root.
+
+    Returns:
+        Path: ``outputs/external_benchmark/_cache/ibc_group``.
+    """
+    return repo_root / "outputs" / "external_benchmark" / "_cache" / "ibc_group"
+
+
+def baseline_query_digest(query_text: str) -> str:
+    """Return a short stable key for one query sentence.
+
+    Args:
+        query_text (str): Exact query text scored by the benchmark.
+
+    Returns:
+        str: First 16 hex characters of the SHA-256 digest.
+    """
+    return hashlib.sha256(query_text.encode("utf-8")).hexdigest()[:16]
+
+
+def baseline_map_path(
+    cache_dir: Path, model_name: str, contrast_id: str, query_text: str
+) -> Path:
+    """Return the cached NIfTI path for one baseline query.
+
+    Args:
+        cache_dir (Path): Shared baseline prediction cache root.
+        model_name (str): Canonical baseline name.
+        contrast_id (str): Contrast identifier.
+        query_text (str): Exact query text.
+
+    Returns:
+        Path: Cached ``.nii.gz`` path.
+    """
+    return (
+        cache_dir
+        / model_name
+        / baseline_query_digest(query_text)
+        / f"{contrast_id}.nii.gz"
+    )
+
+
+def _baseline_manifest_path(cache_dir: Path, model_name: str) -> Path:
+    return cache_dir / model_name / "manifest.json"
+
+
+def _load_baseline_manifest(manifest_path: Path) -> dict:
+    empty_manifest = {"cache_version": _BASELINE_CACHE_VERSION, "entries": {}}
+    if not manifest_path.is_file():
+        return empty_manifest
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if payload.get("cache_version") != _BASELINE_CACHE_VERSION:
+        return empty_manifest
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return empty_manifest
+    return {"cache_version": _BASELINE_CACHE_VERSION, "entries": entries}
+
+
+def _write_baseline_manifest(manifest_path: Path, manifest: dict) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _load_cached_baseline_volume(image_path: Path) -> np.ndarray:
+    import nibabel as nib
+
+    return np.asarray(nib.load(image_path).dataobj, dtype=np.float32)
+
+
+def store_baseline_predictions(
+    model_name: str,
+    query_rows: list[tuple[str, str]],
+    volumes: list[np.ndarray | None],
+    failures: list[str],
+    cache_dir: Path,
+) -> None:
+    """Write predicted baseline maps and vocabulary misses into the shared cache.
+
+    Args:
+        model_name (str): ``text2brain``, ``neuroquery``, or ``neurosynth``.
+        query_rows (list[tuple[str, str]]): Contrast id and query text pairs.
+        volumes (list[np.ndarray | None]): Predicted maps, or ``None`` on failure.
+        failures (list[str]): Failure reason for each query.
+        cache_dir (Path): Shared baseline prediction cache root.
+    """
+    manifest_path = _baseline_manifest_path(cache_dir, model_name)
+    manifest = _load_baseline_manifest(manifest_path)
+    entries = manifest["entries"]
+    for (contrast_id, query_text), volume, failure in zip(
+        query_rows, volumes, failures, strict=True
+    ):
+        contrast_entries = entries.setdefault(contrast_id, {})
+        if not isinstance(contrast_entries, dict) or "query_text" in contrast_entries:
+            contrast_entries = {}
+            entries[contrast_id] = contrast_entries
+        contrast_entries[baseline_query_digest(query_text)] = {
+            "query_text": query_text,
+            "failed": volume is None,
+            "failure_reason": failure if volume is None else "",
+        }
+        if volume is not None:
+            save_cropped_nifti(
+                volume,
+                baseline_map_path(cache_dir, model_name, contrast_id, query_text),
+            )
+    _write_baseline_manifest(manifest_path, manifest)
+
+
+def predict_cached_baseline(
+    predictor,
+    query_rows: list[tuple[str, str]],
+    cache_dir: Path,
+) -> tuple[list[np.ndarray | None], list[str]]:
+    """Predict baseline maps, reusing a cache hit for the same query text.
+
+    A cache entry matches only when the model, contrast id, query text, and
+    cache version all agree. A vocabulary miss is stored as a failure so the
+    same query is not predicted again.
+
+    Args:
+        predictor: Baseline with ``name`` and ``predict`` or ``predict_one``.
+        query_rows (list[tuple[str, str]]): Contrast id and query text pairs.
+        cache_dir (Path): Shared baseline prediction cache root.
+
+    Returns:
+        tuple: Volumes aligned with ``query_rows``, and failure strings.
+    """
+    model_name = predictor.name
+    manifest = _load_baseline_manifest(_baseline_manifest_path(cache_dir, model_name))
+    entries = manifest["entries"]
+    volumes: list[np.ndarray | None] = [None] * len(query_rows)
+    failures = [""] * len(query_rows)
+    miss_indexes: list[int] = []
+    for index, (contrast_id, query_text) in enumerate(query_rows):
+        contrast_entries = entries.get(contrast_id)
+        entry = None
+        if isinstance(contrast_entries, dict):
+            entry = contrast_entries.get(baseline_query_digest(query_text))
+        if not isinstance(entry, dict) or entry.get("query_text") != query_text:
+            miss_indexes.append(index)
+            continue
+        if entry.get("failed"):
+            failures[index] = str(entry.get("failure_reason") or "cached failure")
+            continue
+        image_path = baseline_map_path(
+            cache_dir, model_name, contrast_id, query_text
+        )
+        if not image_path.is_file():
+            miss_indexes.append(index)
+            continue
+        volumes[index] = _load_cached_baseline_volume(image_path)
+    if not miss_indexes:
+        return volumes, failures
+    missed_rows = [query_rows[index] for index in miss_indexes]
+    missed_queries = [query_text for _, query_text in missed_rows]
+    predicted_volumes, predicted_failures = _predict_batch(predictor, missed_queries)
+    for index, volume, failure in zip(
+        miss_indexes, predicted_volumes, predicted_failures, strict=True
+    ):
+        volumes[index] = volume
+        failures[index] = failure
+    store_baseline_predictions(
+        model_name,
+        missed_rows,
+        predicted_volumes,
+        predicted_failures,
+        cache_dir,
+    )
+    return volumes, failures
+
+
+def _cached_baseline_entry(
+    cache_dir: Path, model_name: str, contrast_id: str, query_text: str
+) -> dict | None:
+    manifest = _load_baseline_manifest(_baseline_manifest_path(cache_dir, model_name))
+    contrast_entries = manifest["entries"].get(contrast_id)
+    if not isinstance(contrast_entries, dict):
+        return None
+    entry = contrast_entries.get(baseline_query_digest(query_text))
+    if not isinstance(entry, dict) or entry.get("query_text") != query_text:
+        return None
+    return entry
+
+
+def _baseline_prediction_file(predictions_root: Path, model_name: str, contrast_id: str) -> Path | None:
+    folder_names = [model_name]
+    if model_name == "text2brain":
+        folder_names.extend(["official_text2brain", "ngohgia_text2brain"])
+    for folder_name in folder_names:
+        image_path = predictions_root / folder_name / f"{contrast_id}.nii.gz"
+        if image_path.is_file():
+            return image_path
+    return None
+
+
+def import_saved_baseline_predictions(repo_root: Path) -> int:
+    """Copy previously saved baseline maps into the shared cache.
+
+    Newer benchmark folders are read first. A query already in the cache is
+    left unchanged, so an older Text2Brain map does not replace a newer one.
+
+    Args:
+        repo_root (Path): Repository root.
+
+    Returns:
+        int: Number of contrast rows written into the cache.
+    """
+    benchmark_root = repo_root / "outputs" / "external_benchmark"
+    cache_dir = baseline_prediction_cache_dir(repo_root)
+    score_tables = sorted(
+        benchmark_root.glob("**/per_contrast_scores.csv"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    imported = 0
+    for score_table in score_tables:
+        predictions_root = score_table.parent / "predictions"
+        with score_table.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        pending: dict[str, list[tuple[tuple[str, str], np.ndarray | None, str]]] = {}
+        for row in rows:
+            model_name = canonical_model_name(row["model"])
+            if model_name not in _CACHED_BASELINE_MODELS:
+                continue
+            contrast_id = row["contrast_id"]
+            query_text = row["query_text"]
+            if _cached_baseline_entry(cache_dir, model_name, contrast_id, query_text):
+                continue
+            failed = str(row.get("failed", "")).lower() == "true"
+            image_path = _baseline_prediction_file(
+                predictions_root, model_name, contrast_id
+            )
+            if failed:
+                volume = None
+                failure = row.get("failure_reason") or "cached failure"
+            elif image_path is None:
+                continue
+            else:
+                volume = _load_cached_baseline_volume(image_path)
+                failure = ""
+            pending.setdefault(model_name, []).append(
+                ((contrast_id, query_text), volume, failure)
+            )
+        for model_name, items in pending.items():
+            store_baseline_predictions(
+                model_name,
+                [query_row for query_row, _, _ in items],
+                [volume for _, volume, _ in items],
+                [failure for _, _, failure in items],
+                cache_dir,
+            )
+            imported += len(items)
+    return imported
+
+
+def remove_duplicate_baseline_predictions(repo_root: Path) -> int:
+    """Delete per-run baseline folders whose maps already live in the shared cache.
+
+    A folder is kept when any saved map differs from the cached map for the
+    same query. Those older Text2Brain maps stay with their original report.
+
+    Args:
+        repo_root (Path): Repository root.
+
+    Returns:
+        int: Number of duplicate model folders removed.
+    """
+    benchmark_root = repo_root / "outputs" / "external_benchmark"
+    cache_dir = baseline_prediction_cache_dir(repo_root)
+    removed = 0
+    for score_table in benchmark_root.glob("**/per_contrast_scores.csv"):
+        predictions_root = score_table.parent / "predictions"
+        if not predictions_root.is_dir():
+            continue
+        with score_table.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        for model_dir in list(predictions_root.iterdir()):
+            if not model_dir.is_dir():
+                continue
+            model_name = canonical_model_name(model_dir.name)
+            if model_name not in _CACHED_BASELINE_MODELS:
+                continue
+            model_rows = [
+                row
+                for row in rows
+                if canonical_model_name(row["model"]) == model_name
+            ]
+            if not model_rows or not _baseline_folder_matches_cache(
+                model_dir, model_name, model_rows, cache_dir
+            ):
+                continue
+            shutil.rmtree(model_dir)
+            removed += 1
+    nested_ibc = (
+        benchmark_root / "v5_relaxed_short_query_tags" / "_cache" / "ibc_group"
+    )
+    shared_ibc = ibc_group_cache_dir(repo_root)
+    if nested_ibc.is_dir() and _directories_match(nested_ibc, shared_ibc):
+        shutil.rmtree(nested_ibc.parent)
+    return removed
+
+
+def _baseline_folder_matches_cache(
+    model_dir: Path,
+    model_name: str,
+    model_rows: list[dict],
+    cache_dir: Path,
+) -> bool:
+    for row in model_rows:
+        contrast_id = row["contrast_id"]
+        query_text = row["query_text"]
+        entry = _cached_baseline_entry(cache_dir, model_name, contrast_id, query_text)
+        if entry is None:
+            return False
+        image_path = model_dir / f"{contrast_id}.nii.gz"
+        failed = str(row.get("failed", "")).lower() == "true"
+        if failed or entry.get("failed"):
+            if image_path.is_file() or not (failed and entry.get("failed")):
+                return False
+            continue
+        if not image_path.is_file():
+            continue
+        cached_path = baseline_map_path(
+            cache_dir, model_name, contrast_id, query_text
+        )
+        if not cached_path.is_file():
+            return False
+        if image_path.read_bytes() != cached_path.read_bytes():
+            return False
+    return True
+
+
+def _directories_match(left: Path, right: Path) -> bool:
+    if not right.is_dir():
+        return False
+    left_files = sorted(path.name for path in left.iterdir() if path.is_file())
+    right_files = sorted(path.name for path in right.iterdir() if path.is_file())
+    if left_files != right_files:
+        return False
+    return all(
+        (left / name).read_bytes() == (right / name).read_bytes()
+        for name in left_files
+    )
 
 
 def ensure_official_checkpoint(checkpoint_path: Path) -> None:
@@ -381,15 +760,17 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
     ibc_maps = load_ibc_group_maps(
         entries,
         repo_root,
-        output_dir.parent / "_cache" / "ibc_group",
+        ibc_group_cache_dir(repo_root),
         reference_image,
     )
     reliability = reliability_rows(entries, ibc_maps, targets, brain_mask)
+    import_saved_baseline_predictions(repo_root)
     predictors = build_predictors(config, repo_root, reference_image)
     if not predictors:
         raise RuntimeError("No predictors were loaded")
     query_rows = [(entry.contrast_id, entry.query_text) for entry in entries]
     queries = [query_text for _, query_text in query_rows]
+    baseline_cache_dir = baseline_prediction_cache_dir(repo_root)
     scores: list[PerContrastScore] = []
     predictions_by_model: dict[str, dict[str, np.ndarray]] = {}
     for predictor in predictors:
@@ -399,7 +780,12 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
             failures = [predictor.failure_reason() for _ in queries]
         else:
             try:
-                volumes, failures = _predict_batch(predictor, queries)
+                if predictor.name in _CACHED_BASELINE_MODELS:
+                    volumes, failures = predict_cached_baseline(
+                        predictor, query_rows, baseline_cache_dir
+                    )
+                else:
+                    volumes, failures = _predict_batch(predictor, queries)
             except Exception:
                 logger.exception("Prediction failed for %s", predictor.name)
                 reason = traceback.format_exc().splitlines()[-1]
@@ -413,6 +799,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
             targets,
             brain_mask,
             output_dir / "predictions",
+            save_maps=predictor.name not in _CACHED_BASELINE_MODELS,
         )
         scores.extend(model_scores)
         predictions_by_model[predictor.name] = kept
@@ -542,9 +929,56 @@ def load_saved_predictions(
             model_maps[contrast_id] = np.asarray(nib.load(image_path).dataobj, dtype=np.float32)
         if model_maps:
             predictions_by_model[model_name] = model_maps
+    _load_cached_baselines_for_report(output_dir, contrast_ids, predictions_by_model)
     if not predictions_by_model:
         raise FileNotFoundError(f"No prediction NIfTIs found under {predictions_root}")
     return predictions_by_model
+
+
+def _load_cached_baselines_for_report(
+    output_dir: Path,
+    contrast_ids: set[str],
+    predictions_by_model: dict[str, dict[str, np.ndarray]],
+) -> None:
+    """Fill missing baseline maps from the shared cache.
+
+    Args:
+        output_dir (Path): Benchmark directory that contains the score table.
+        contrast_ids (set[str]): Contrast ids to load.
+        predictions_by_model (dict): Maps already loaded from the run folder.
+    """
+    score_table = output_dir / "per_contrast_scores.csv"
+    if not score_table.is_file():
+        return
+    benchmark_root = output_dir.parent
+    if output_dir.name.startswith("seed"):
+        benchmark_root = output_dir.parent.parent
+    cache_dir = benchmark_root / "_cache" / "baseline_predictions"
+    with score_table.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    for model_name in _CACHED_BASELINE_MODELS:
+        if model_name in predictions_by_model:
+            continue
+        model_maps: dict[str, np.ndarray] = {}
+        for row in rows:
+            if canonical_model_name(row["model"]) != model_name:
+                continue
+            contrast_id = row["contrast_id"]
+            if contrast_id not in contrast_ids:
+                continue
+            query_text = row["query_text"]
+            entry = _cached_baseline_entry(
+                cache_dir, model_name, contrast_id, query_text
+            )
+            if entry is None or entry.get("failed"):
+                continue
+            image_path = baseline_map_path(
+                cache_dir, model_name, contrast_id, query_text
+            )
+            if image_path.is_file():
+                model_maps[contrast_id] = _load_cached_baseline_volume(image_path)
+        if model_maps:
+            predictions_by_model[model_name] = model_maps
 
 
 def _benchmark_paths(config: BenchmarkConfig) -> tuple[Path, Path, Path]:
@@ -621,7 +1055,7 @@ def regenerate_qualitative_figures(config: BenchmarkConfig) -> None:
     ibc_maps = load_ibc_group_maps(
         entries,
         repo_root,
-        output_dir.parent / "_cache" / "ibc_group",
+        ibc_group_cache_dir(repo_root),
         reference_image,
     )
     scores = _scores_from_table(output_dir / "per_contrast_scores.csv")
@@ -722,7 +1156,7 @@ def refresh_neurosynth_scores(config: BenchmarkConfig) -> None:
     ibc_maps = load_ibc_group_maps(
         entries,
         repo_root,
-        output_dir.parent / "_cache" / "ibc_group",
+        ibc_group_cache_dir(repo_root),
         reference_image,
     )
     reliability = reliability_rows(entries, ibc_maps, targets, brain_mask)
@@ -734,6 +1168,13 @@ def refresh_neurosynth_scores(config: BenchmarkConfig) -> None:
     queries = [query_text for _, query_text in query_rows]
     logger.info("Recomputing Neurosynth maps for %s contrasts", len(queries))
     volumes, failures = _predict_batch(predictor, queries)
+    store_baseline_predictions(
+        predictor.name,
+        query_rows,
+        volumes,
+        failures,
+        baseline_prediction_cache_dir(repo_root),
+    )
     neurosynth_scores, neurosynth_maps = _score_volumes(
         predictor.name,
         query_rows,
@@ -742,6 +1183,7 @@ def refresh_neurosynth_scores(config: BenchmarkConfig) -> None:
         targets,
         brain_mask,
         output_dir / "predictions",
+        save_maps=False,
     )
     kept_scores = [
         score for score in _scores_from_table(score_table) if score.model != "neurosynth"
