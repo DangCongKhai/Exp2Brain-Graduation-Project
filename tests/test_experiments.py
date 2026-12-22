@@ -181,6 +181,27 @@ def test_v4_short_query_run_copies_the_v3_full_encoder_with_patience_50():
     )
 
 
+def test_v5_corr_weight_runs_copy_the_relaxed_baseline():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v5_text2brain.json"
+    )
+    relaxed = build_experiment_config(base, registry, "v5_relaxed_short_query_tags")
+    expected_weights = {
+        "v5_relaxed_short_query_tags_corr_0_05": 0.05,
+        "v5_relaxed_short_query_tags_corr_0_1": 0.1,
+    }
+    ignored = {"experiment_name", "corr_weight"}
+    for experiment_name, corr_weight in expected_weights.items():
+        config = build_experiment_config(base, registry, experiment_name)
+        assert config.corr_weight == corr_weight
+        assert config.peak_weight == 10.0
+        assert config.freeze_encoder is False
+        assert config.unfreeze_encoder_last_n_layers is None
+        assert config.model_dump(exclude=ignored) == relaxed.model_dump(exclude=ignored)
+
+
 def test_build_experiment_config_merges_base_and_overlay():
     repo_root = Path(__file__).resolve().parents[1]
     base = load_train_config(repo_root / "configs/train_text2brain.json")
