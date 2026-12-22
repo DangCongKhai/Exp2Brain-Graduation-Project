@@ -170,3 +170,57 @@ python scripts/run_experiments.py \
   --experiments configs/experiments_v3_text2brain.json \
   --only v3_frozen_encoder_brain_masked_mse_paraphrase,v3_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase,v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase
 ```
+
+## v5_short_query_tags
+
+Current training dataset, recorded before the PMC full-text copy and download. The files live under `data/v5_short_query_tags/`. This snapshot is the old corpus. Later recovered papers are added in a new dataset folder, and these counts stay as the comparison point.
+
+**What changed**
+
+- Dataset files are versioned under `data/v5_short_query_tags/{processed,quarantine}`
+- Short contrast sentences, with paraphrase candidates kept and tagged by the first failed check
+- Relaxed training samples the original sentence plus candidates tagged `ok`, `hidden_swap`, `phrase_not_copied`, `side_not_found`, `direction_dropped`, `compare_word_missing`, `synonym_cap`, or `task_required`
+- Strict training samples only candidates tagged `ok`
+- Local articles still come from the Pubget tree. `pmcids.txt` lists 7692 PMCIDs, and 3708 of those articles are already indexed
+
+**Code context:** working tree `1ed0de9e1a9d2a138ebc0904a7fb044efec9b732` on `fix/dataset_v3_evaluation`. The dataset manifest records `4b96269754e0558a0fd65a32e166b4462c7b6f3c`.
+
+**Snapshot** (from `data/v5_short_query_tags/processed/dataset_summary.json` and the local work queue)
+
+- Parsed blocks: 10840. Export holds 10776 blocks (3671 PMIDs)
+- Splits: train 8241, val 1455, test 1080
+- Random PMID split. Keyword hold-out was off
+- Tables: 6939. Coordinate-set agreement with NeuroQuery: 6882 `exact_match` (0.9918). Remaining: mismatch 36, subset 14, superset 6, no coordinates parsed 1
+- Rewrite model: `qwen/qwen3.5-9b`. Papers with text: 3708
+- Paraphrase cache hits: 10840. Generated on this export: 0. Check counts include `ok` 22310 and `phrase_not_copied` 30386
+- Of the 10776 exported blocks, 6440 have more than the original sentence and 4336 have the original only
+- Activation-map index: 10774 rows. One train block has no map
+- Work queue: 27592 rows. Ready: 6939 rows from 3708 PMIDs. `no_fulltext`: 20653 rows from 9751 PMIDs
+- Corpus coverage: 7692 requested PMCIDs, 3708 indexed articles, 3984 missing. Some of the 9751 `no_fulltext` PMIDs were never in `pmcids.txt`
+
+The processed JSONL and parquet are local files. This milestone does not commit those dumps.
+
+**Milestone commit:** not pinned
+
+**Experiments on this data**
+
+Names live in `configs/experiments_v5_text2brain.json`. Both runs use the unfrozen encoder, `brain_masked_peak_weighted_mse_corr`, `peak_weight` 10, and `corr_weight` 0.01.
+
+- `v5_strict_short_query_tags` — `text_variant_checks` is `ok` only
+- `v5_relaxed_short_query_tags` — relaxed check list above. Five-seed HCP/IBC scores are under `outputs/external_benchmark/v5_relaxed_short_query_tags/`
+
+**How to build**
+
+```bash
+python scripts/run_pipeline.py --dataset v5_short_query_tags --step export --skip-api
+```
+
+The export already exists. Rebuilding maps uses `scripts/build_activation_maps.py` against this dataset folder.
+
+**How to run**
+
+```bash
+python scripts/run_experiments.py \
+  --experiments configs/experiments_v5_text2brain.json \
+  --only v5_relaxed_short_query_tags
+```

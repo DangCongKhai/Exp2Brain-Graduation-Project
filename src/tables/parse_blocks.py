@@ -754,6 +754,18 @@ def extract_table_wrap_notes(extracted: etree._Element) -> str:
             break
     if wrap is None:
         return ""
+    return notes_from_table_wrap(wrap)
+
+
+def notes_from_table_wrap(wrap: etree._Element) -> str:
+    """Return truncated ``table-wrap-foot`` text from one ``table-wrap``.
+
+    Args:
+        wrap (etree._Element): One JATS ``table-wrap`` element.
+
+    Returns:
+        str: Normalized footnote text, or an empty string.
+    """
     foot = None
     for element in wrap.iter():
         if _local_tag_name(element.tag) == "table-wrap-foot":
@@ -767,15 +779,22 @@ def extract_table_wrap_notes(extracted: etree._Element) -> str:
     return text
 
 
-def iter_extracted_tables(
-    tables_xml_path: Path | str,
-) -> Generator[dict[str, Any], None, None]:
-    """Yield one dict per extractable ``<table>`` in tables.xml.
+def _child_text(element: etree._Element, local_name: str) -> str | None:
+    for child in element:
+        if _local_tag_name(child.tag) == local_name:
+            text = " ".join("".join(child.itertext()).split())
+            return text or None
+    return None
 
-    Each item has keys ``table_element``, ``table_id``, ``table_label``,
-    ``caption``, ``table_notes``.
-    """
-    for extracted in load_extracted_tables(tables_xml_path):
+
+def _iter_local_elements(root: etree._Element, local_name: str):
+    for element in root.iter():
+        if _local_tag_name(element.tag) == local_name:
+            yield element
+
+
+def _iter_pubget_tables(root: etree._Element) -> Generator[dict[str, Any], None, None]:
+    for extracted in _iter_local_elements(root, "extracted-table"):
         table_id = extracted.findtext("table-id") or ""
         table_label = extracted.findtext("table-label")
         caption = extracted.findtext("table-caption")
@@ -792,6 +811,47 @@ def iter_extracted_tables(
             "caption": caption,
             "table_notes": table_notes,
         }
+
+
+def _iter_jats_tables(root: etree._Element) -> Generator[dict[str, Any], None, None]:
+    for wrap in root:
+        if _local_tag_name(wrap.tag) != "table-wrap":
+            continue
+        table_element = None
+        for element in wrap.iter():
+            if element is wrap:
+                continue
+            if _local_tag_name(element.tag) == "table":
+                table_element = element
+                break
+        if table_element is None:
+            continue
+        yield {
+            "table_element": table_element,
+            "table_id": wrap.get("id") or "",
+            "table_label": _child_text(wrap, "label"),
+            "caption": _child_text(wrap, "caption"),
+            "table_notes": notes_from_table_wrap(wrap),
+        }
+
+
+def iter_extracted_tables(
+    tables_xml_path: Path | str,
+) -> Generator[dict[str, Any], None, None]:
+    """Yield one dict per extractable ``<table>`` in tables.xml.
+
+    Each item has keys ``table_element``, ``table_id``, ``table_label``,
+    ``caption``, ``table_notes``. Pubget files use ``extracted-table``.
+    The papers_data files use JATS ``table-wrap`` elements.
+    """
+    tree = etree.parse(str(tables_xml_path))
+    root = tree.getroot()
+    if _local_tag_name(root.tag) == "extracted-tables-set" or any(
+        _local_tag_name(element.tag) == "extracted-table" for element in root.iter()
+    ):
+        yield from _iter_pubget_tables(root)
+        return
+    yield from _iter_jats_tables(root)
 
 
 def select_extracted_table(

@@ -78,6 +78,42 @@ def extract_pmid_from_article(article_xml: Path | str) -> int | None:
     return None
 
 
+def pmcid_from_article_dir(article_dir: Path) -> str | None:
+    """Return the numeric PMCID for a Pubget folder or a papers_data folder.
+
+    Args:
+        article_dir (Path): Directory that contains ``article.xml``.
+
+    Returns:
+        str | None: Numeric PMCID, or None when the folder name is not an id.
+    """
+    pubget_match = re.match(r"pmcid_(\d+)$", article_dir.name)
+    if pubget_match:
+        return pubget_match.group(1)
+    if article_dir.name.isdigit():
+        return article_dir.name
+    return None
+
+
+def tables_xml_for_article_dir(article_dir: Path) -> Path:
+    """Return the tables file for a Pubget folder or a papers_data folder.
+
+    Args:
+        article_dir (Path): Directory that contains ``article.xml``.
+
+    Returns:
+        Path: ``tables/tables.xml`` when that Pubget file exists, otherwise
+        the sibling ``tables.xml`` used by ``papers_data``.
+    """
+    pubget_tables = article_dir / "tables" / "tables.xml"
+    if pubget_tables.exists():
+        return pubget_tables
+    papers_tables = article_dir / "tables.xml"
+    if papers_tables.exists():
+        return papers_tables
+    return pubget_tables
+
+
 def build_mapping_from_articles(
     articles_root: Path | str,
     mapping_path: Path,
@@ -86,10 +122,10 @@ def build_mapping_from_articles(
     root = Path(articles_root)
     rows = []
     for article_xml in root.rglob("article.xml"):
-        m = re.match(r"pmcid_(\d+)$", article_xml.parent.name)
-        if not m:
+        pmcid_text = pmcid_from_article_dir(article_xml.parent)
+        if pmcid_text is None:
             continue
-        pmcid = int(m.group(1))
+        pmcid = int(pmcid_text)
         pmid = extract_pmid_from_article(article_xml)
         rows.append(
             {
@@ -161,11 +197,10 @@ def build_pmcid_path_index(
     index: dict[str, dict[str, str]] = {}
     for article_xml in root.rglob("article.xml"):
         article_dir = article_xml.parent
-        m = re.match(r"pmcid_(\d+)$", article_dir.name)
-        if not m:
+        pmcid = pmcid_from_article_dir(article_dir)
+        if pmcid is None:
             continue
-        pmcid = m.group(1)
-        tables_xml = article_dir / "tables" / "tables.xml"
+        tables_xml = tables_xml_for_article_dir(article_dir)
         try:
             article_rel = str(article_xml.relative_to(base))
         except ValueError:

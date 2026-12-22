@@ -923,6 +923,34 @@ def test_iter_extracted_tables_reads_table_wrap_foot(tmp_path):
     assert by_id["t0015"]["table_notes"] == ""
 
 
+_JATS_TABLES_XML = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<tables>
+  <table-wrap id="T1">
+    <label>Table 1</label>
+    <caption><p>Regions of significant activation in the SPCH &gt; SIL contrast</p></caption>
+    <table><tr><td>-59, -33, 9</td></tr></table>
+    <table-wrap-foot><p>SPCH &gt; SIL = speech relative to silence.</p></table-wrap-foot>
+  </table-wrap>
+  <table-wrap id="T2">
+    <label>Table 2</label>
+    <caption><p>Attachment only</p></caption>
+  </table-wrap>
+</tables>
+"""
+
+
+def test_iter_extracted_tables_reads_jats_table_wrap(tmp_path):
+    path = tmp_path / "tables.xml"
+    path.write_text(_JATS_TABLES_XML, encoding="utf-8")
+    tables = list(iter_extracted_tables(path))
+    assert [item["table_id"] for item in tables] == ["T1"]
+    assert tables[0]["table_label"] == "Table 1"
+    assert "SPCH > SIL" in (tables[0]["caption"] or "")
+    assert "speech relative to silence" in tables[0]["table_notes"]
+    assert tables[0]["table_element"] is not None
+
+
 def test_extract_table_wrap_notes_truncates():
     from lxml import etree as xml_etree
 

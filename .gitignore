@@ -13,6 +13,7 @@ wheels/
 # Raw corpora (not shipped with this repo)
 neuroquery_data/
 pubget_data/
+papers_data/
 nilearn_cache/
 
 
