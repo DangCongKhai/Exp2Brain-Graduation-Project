@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.ai.base import UsageMeter
+from src.dataset_paths import DEFAULT_DATASET_NAME, resolve_dataset_paths
 from src.ai.local import LocalJSONClient
 from src.schemas import BlockTextBundle, PaperTextBundle
 from src.text.llm_rewrite import (
@@ -40,6 +41,11 @@ def write_json(path: Path, data: dict) -> None:
 
 
 def prepare_fixture(args: argparse.Namespace) -> int:
+    processed = resolve_dataset_paths(ROOT, args.dataset).processed
+    if args.parsed_blocks is None:
+        args.parsed_blocks = processed / "parsed_blocks.jsonl"
+    if args.methods_cache is None:
+        args.methods_cache = processed / "methods_cache"
     if args.samples < 1:
         raise ValueError("--samples must be at least 1.")
     if args.output.resolve() == args.parsed_blocks.resolve():
@@ -283,8 +289,9 @@ def build_parser() -> argparse.ArgumentParser:
     prepare = commands.add_parser("prepare", help="Export an input fixture on the machine with the paper data.")
     prepare.add_argument("--samples", type=int, default=20, help="Number of papers to measure (default: 20).")
     prepare.add_argument("--seed", type=int, default=42)
-    prepare.add_argument("--parsed-blocks", type=Path, default=ROOT / "data/processed/parsed_blocks.jsonl")
-    prepare.add_argument("--methods-cache", type=Path, default=ROOT / "data/processed/methods_cache")
+    prepare.add_argument("--dataset", default=DEFAULT_DATASET_NAME)
+    prepare.add_argument("--parsed-blocks", type=Path, default=None)
+    prepare.add_argument("--methods-cache", type=Path, default=None)
     prepare.add_argument("--output", type=Path, required=True)
     prepare.set_defaults(handler=prepare_fixture)
 

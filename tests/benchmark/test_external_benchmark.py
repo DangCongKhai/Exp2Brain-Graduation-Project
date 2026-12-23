@@ -1,5 +1,6 @@
 """Unit tests for external HCP/IBC benchmark metrics and helpers."""
 
+import json
 from pathlib import Path
 
 import nibabel as nib
@@ -168,6 +169,59 @@ def test_overlap_label_volume_marks_target_prediction_and_intersection():
     assert labels.sum() == 6
 
 
+def test_training_style_query_splits_the_first_contrast_word():
+    from src.benchmark.query_style import to_training_style_query
+
+    assert to_training_style_query("Listening to story vs mental additions") == (
+        "Activation was greater for Listening to story than for mental additions."
+    )
+    assert to_training_style_query(
+        "Move left foot vs right foot, hands and tongue"
+    ) == (
+        "Activation was greater for Move left foot than for right foot, hands and tongue."
+    )
+    assert to_training_style_query("positive versus Negative gambling outcome") == (
+        "Activation was greater for positive than for Negative gambling outcome."
+    )
+    assert to_training_style_query("faces minus shapes") == (
+        "Activation was greater for faces than for shapes."
+    )
+    assert to_training_style_query("Move left foot") == "Activation during Move left foot."
+    assert to_training_style_query("Body image") == "Activation during Body image."
+    assert "fixation" not in to_training_style_query("Body image")
+
+
+def test_training_style_registry_changes_only_the_query():
+    from src.benchmark.query_style import to_training_style_query
+
+    repo_root = Path(__file__).resolve().parents[2]
+    registry_dir = repo_root / "data" / "external" / "benchmark"
+    original = json.loads(
+        (registry_dir / "hcp_ibc_contrast_registry.json").read_text()
+    )
+    rewritten = json.loads(
+        (registry_dir / "hcp_ibc_contrast_registry_training_style.json").read_text()
+    )
+    assert [row["contrast_id"] for row in rewritten] == [
+        row["contrast_id"] for row in original
+    ]
+    assert len(rewritten) == 47
+    for original_row, rewritten_row in zip(original, rewritten):
+        assert rewritten_row["query_text"] == to_training_style_query(
+            original_row["query_text"]
+        )
+        for field_name in (
+            "hcp_path",
+            "ibc_task",
+            "ibc_contrast_definition",
+            "paper_in_fig4",
+        ):
+            assert rewritten_row[field_name] == original_row[field_name]
+        original_words = set(original_row["query_text"].lower().split())
+        if "fixation" not in original_words:
+            assert "fixation" not in rewritten_row["query_text"].lower()
+
+
 def test_mean_map_predictor_ignores_text(tmp_path: Path):
     first = np.ones(CROP_SHAPE, dtype=np.float32)
     second = np.full(CROP_SHAPE, 3.0, dtype=np.float32)
@@ -182,3 +236,88 @@ def test_mean_map_predictor_ignores_text(tmp_path: Path):
     assert len(maps) == 2
     assert np.allclose(maps[0], maps[1])
     assert np.allclose(maps[0], 2.0)
+
+
+class _CountingMapPredictor:
+    name = "neuroquery"
+
+    def __init__(self) -> None:
+        self.predicted_queries: list[list[str]] = []
+
+    def predict(self, queries: list[str]) -> list[np.ndarray]:
+        self.predicted_queries.append(list(queries))
+        fill_value = float(len(self.predicted_queries))
+        return [
+            np.full(CROP_SHAPE, fill_value, dtype=np.float32) for _ in queries
+        ]
+
+
+class _MissingTermPredictor:
+    name = "neurosynth"
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    def predict_one(self, query: str) -> np.ndarray:
+        self.call_count += 1
+        raise KeyError(query)
+
+
+def test_baseline_cache_skips_prediction_for_the_same_query(tmp_path: Path):
+    from src.benchmark.run import predict_cached_baseline
+
+    predictor = _CountingMapPredictor()
+    query_rows = [("FACE", "Face image")]
+    first_volumes, first_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    second_volumes, second_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    assert predictor.predicted_queries == [["Face image"]]
+    assert first_failures == [""]
+    assert second_failures == [""]
+    assert np.allclose(first_volumes[0], second_volumes[0])
+
+    changed_rows = [("FACE", "Face picture")]
+    changed_volumes, _changed_failures = predict_cached_baseline(
+        predictor, changed_rows, tmp_path
+    )
+    assert predictor.predicted_queries == [["Face image"], ["Face picture"]]
+    assert not np.allclose(first_volumes[0], changed_volumes[0])
+
+    restored_volumes, _restored_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    assert predictor.predicted_queries == [["Face image"], ["Face picture"]]
+    assert np.allclose(first_volumes[0], restored_volumes[0])
+
+
+def test_baseline_cache_keeps_a_vocabulary_miss(tmp_path: Path):
+    from src.benchmark.run import predict_cached_baseline
+
+    predictor = _MissingTermPredictor()
+    query_rows = [("TONGUE", "Move tongue")]
+    volumes, failures = predict_cached_baseline(predictor, query_rows, tmp_path)
+    cached_volumes, cached_failures = predict_cached_baseline(
+        predictor, query_rows, tmp_path
+    )
+    assert predictor.call_count == 1
+    assert volumes == [None]
+    assert cached_volumes == [None]
+    assert failures == cached_failures
+    assert failures[0]
+
+
+def test_baseline_cache_version_change_predicts_again(tmp_path: Path):
+    from src.benchmark import run as benchmark_run
+
+    predictor = _CountingMapPredictor()
+    query_rows = [("FACE", "Face image")]
+    benchmark_run.predict_cached_baseline(predictor, query_rows, tmp_path)
+    manifest_path = tmp_path / "neuroquery" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["cache_version"] = 0
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    benchmark_run.predict_cached_baseline(predictor, query_rows, tmp_path)
+    assert predictor.predicted_queries == [["Face image"], ["Face image"]]

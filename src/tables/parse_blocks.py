@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, Generator, Sequence
 
 from lxml import etree
 
@@ -24,6 +25,7 @@ from src.tables.chrome import (
 from src.tables.classify import (
     _looks_numeric_or_ns,
     analyze_table_layout,
+    banner_text_role,
     cell_text,
     expand_tbody_grid,
     is_note_banner_row,
@@ -36,7 +38,7 @@ from src.tables.classify import (
 from src.tables.coords import (
     detect_coordinate_space,
     extract_all_xyz_from_cells,
-    extract_xyz_from_cells,
+    extract_xyz_list_from_cells,
     normalize_text,
     slugify,
     split_header_leaf_label,
@@ -138,6 +140,34 @@ def _rightmost_spanning_label(
         if label:
             return label
     return None
+
+
+# "K Hit > R Hit (nothing)", "SAD > HC - none", "... N/A": a contrast with no peaks.
+_EMPTY_RESULT_BANNER = re.compile(
+    r"(?i)\bnone\b|\bnothing\b|n/a\s*$|no\s+(?:suprathreshold|significant)"
+)
+
+
+def _full_width_heading(
+    table_row: etree._Element, n_cols: int, caption: str | None
+) -> str | None:
+    """Text of a one-cell row spanning the table, e.g. "EXPERTS".
+
+    Group names like "EXPERTS" or "At-risk" do not look like contrasts, so
+    only notes and anatomy/network chrome are rejected here.
+    """
+    tds = table_row.findall("./td")
+    if len(tds) != 1:
+        return None
+    colspan = int(tds[0].get("colspan") or 1)
+    if colspan < max(n_cols - 1, 1):
+        return None
+    text = cell_text(tds[0])
+    if not text or split_xyz_triplet(text) is not None:
+        return None
+    if banner_text_role(text) in {"note", "chrome"}:
+        return None
+    return resolve_leaf_label(text, caption) or normalize_text(text) or None
 
 
 def prefer_neuroquery_coords_for_single_map(
@@ -395,7 +425,7 @@ def parse_table_element(
         else:
             set_key((outer_label, inner_label))
 
-    def handle_section(label: str) -> None:
+    def handle_section(label: str, *, followed_by_banner: bool = False) -> None:
         nonlocal outer_label, inner_label, last_was_section
         # Alias banner: merge into current outer, do not start a new leaf level
         if looks_like_abbreviation_section(label) and outer_label is not None:
@@ -425,6 +455,10 @@ def parse_table_element(
         if nested_banner_mode:
             if last_was_section:
                 inner_label = resolved
+            elif followed_by_banner and not _EMPTY_RESULT_BANNER.search(resolved):
+                # A banner stacked on another banner opens a new group.
+                outer_label = resolved
+                inner_label = None
             elif outer_label is not None and looks_like_inner_section(resolved):
                 inner_label = resolved
             else:
@@ -450,20 +484,26 @@ def parse_table_element(
         nonlocal current_coords, current_key
         found: list[tuple[float, float, float]] = []
         for group, stem in zip(xyz_groups, group_labels):
-            peak = extract_xyz_from_cells(cells, group)
-            if peak is None:
+            group_peaks = extract_xyz_list_from_cells(cells, group)
+            if not group_peaks:
                 continue
-            found.append(peak)
+            found.extend(group_peaks)
             field, contrast = split_header_leaf_label(stem)
             set_key((field, contrast))
             if current_key is not None:
-                current_coords.append(peak)
+                current_coords.extend(group_peaks)
         return found
 
     # Use expanded grid so rowspan contrast labels appear on every covered row
     grid = expand_tbody_grid(table_element, n_cols)
     tbody = table_element.find(".//tbody")
     body_rows = tbody.findall("./tr") if tbody is not None else []
+    banner_row_indices = {
+        row_index
+        for row_index, table_row in enumerate(body_rows)
+        if is_section_row(table_row, n_cols)
+        or _full_width_heading(table_row, n_cols, caption) is not None
+    }
 
     for row_index, table_row in enumerate(body_rows):
         hinted = section_by_row.get(row_index)
@@ -543,7 +583,9 @@ def parse_table_element(
 
         if is_section_row(table_row, n_cols):
             label = strip_lettered_peer_prefix(cell_text(table_row.find("./td")))
-            handle_section(label)
+            handle_section(
+                label, followed_by_banner=(row_index + 1) in banner_row_indices
+            )
             row_trace.append(
                 {
                     "row": row_index,
@@ -562,6 +604,23 @@ def parse_table_element(
         if not any(cells):
             continue
 
+        if nested_banner_mode:
+            heading = _full_width_heading(table_row, n_cols, caption)
+            if heading is not None:
+                flush()
+                outer_label = heading
+                inner_label = None
+                last_was_section = True
+                row_trace.append(
+                    {
+                        "row": row_index,
+                        "type": "section",
+                        "outer": outer_label,
+                        "inner": inner_label,
+                    }
+                )
+                continue
+
         last_was_section = False
 
         if mode in (TableMode.LABEL_SPANS_ROW, TableMode.TWO_LEVEL):
@@ -574,7 +633,8 @@ def parse_table_element(
                 map_label = _join_comparison_cells(cells, label_cols) or None
             if map_label:
                 map_label = resolve_comparison_cell_label(map_label, caption)
-            if not comparison_label_by_row:
+            # Under nested banners, text beside a peak is anatomy, not a map.
+            if not comparison_label_by_row and not nested_banner_mode:
                 spanning_label = _rightmost_spanning_label(
                     cells,
                     leading_end=leading_end,
@@ -598,15 +658,15 @@ def parse_table_element(
             # Row label × header group (e.g. 1.5 T / 3 T)
             peaks = []
             for group, stem in zip(xyz_groups, group_labels):
-                peak = extract_xyz_from_cells(cells, group)
-                if peak is None:
+                group_peaks = extract_xyz_list_from_cells(cells, group)
+                if not group_peaks:
                     continue
-                peaks.append(peak)
+                peaks.extend(group_peaks)
                 field, rest = split_header_leaf_label(stem)
                 outer = field or stem
                 set_key((outer, inner_label))
                 if current_key is not None:
-                    current_coords.append(peak)
+                    current_coords.extend(group_peaks)
         else:
             peaks = extract_all_xyz_from_cells(cells, xyz_groups, n_cols=len(cells))
             if peaks:
@@ -694,6 +754,18 @@ def extract_table_wrap_notes(extracted: etree._Element) -> str:
             break
     if wrap is None:
         return ""
+    return notes_from_table_wrap(wrap)
+
+
+def notes_from_table_wrap(wrap: etree._Element) -> str:
+    """Return truncated ``table-wrap-foot`` text from one ``table-wrap``.
+
+    Args:
+        wrap (etree._Element): One JATS ``table-wrap`` element.
+
+    Returns:
+        str: Normalized footnote text, or an empty string.
+    """
     foot = None
     for element in wrap.iter():
         if _local_tag_name(element.tag) == "table-wrap-foot":
@@ -707,15 +779,22 @@ def extract_table_wrap_notes(extracted: etree._Element) -> str:
     return text
 
 
-def iter_extracted_tables(
-    tables_xml_path: Path | str,
-) -> Generator[dict[str, Any], None, None]:
-    """Yield one dict per extractable ``<table>`` in tables.xml.
+def _child_text(element: etree._Element, local_name: str) -> str | None:
+    for child in element:
+        if _local_tag_name(child.tag) == local_name:
+            text = " ".join("".join(child.itertext()).split())
+            return text or None
+    return None
 
-    Each item has keys ``table_element``, ``table_id``, ``table_label``,
-    ``caption``, ``table_notes``.
-    """
-    for extracted in load_extracted_tables(tables_xml_path):
+
+def _iter_local_elements(root: etree._Element, local_name: str):
+    for element in root.iter():
+        if _local_tag_name(element.tag) == local_name:
+            yield element
+
+
+def _iter_pubget_tables(root: etree._Element) -> Generator[dict[str, Any], None, None]:
+    for extracted in _iter_local_elements(root, "extracted-table"):
         table_id = extracted.findtext("table-id") or ""
         table_label = extracted.findtext("table-label")
         caption = extracted.findtext("table-caption")
@@ -732,6 +811,187 @@ def iter_extracted_tables(
             "caption": caption,
             "table_notes": table_notes,
         }
+
+
+def _iter_jats_tables(root: etree._Element) -> Generator[dict[str, Any], None, None]:
+    for wrap in root:
+        if _local_tag_name(wrap.tag) != "table-wrap":
+            continue
+        table_element = None
+        for element in wrap.iter():
+            if element is wrap:
+                continue
+            if _local_tag_name(element.tag) == "table":
+                table_element = element
+                break
+        if table_element is None:
+            continue
+        yield {
+            "table_element": table_element,
+            "table_id": wrap.get("id") or "",
+            "table_label": _child_text(wrap, "label"),
+            "caption": _child_text(wrap, "caption"),
+            "table_notes": notes_from_table_wrap(wrap),
+        }
+
+
+def iter_extracted_tables(
+    tables_xml_path: Path | str,
+) -> Generator[dict[str, Any], None, None]:
+    """Yield one dict per extractable ``<table>`` in tables.xml.
+
+    Each item has keys ``table_element``, ``table_id``, ``table_label``,
+    ``caption``, ``table_notes``. Pubget files use ``extracted-table``.
+    The papers_data files use JATS ``table-wrap`` elements.
+    """
+    tree = etree.parse(str(tables_xml_path))
+    root = tree.getroot()
+    if _local_tag_name(root.tag) == "extracted-tables-set" or any(
+        _local_tag_name(element.tag) == "extracted-table" for element in root.iter()
+    ):
+        yield from _iter_pubget_tables(root)
+        return
+    yield from _iter_jats_tables(root)
+
+
+_ROMAN_TABLE_NUMBERS = {
+    "i": 1,
+    "ii": 2,
+    "iii": 3,
+    "iv": 4,
+    "v": 5,
+    "vi": 6,
+    "vii": 7,
+    "viii": 8,
+    "ix": 9,
+    "x": 10,
+    "xi": 11,
+    "xii": 12,
+    "xiii": 13,
+    "xiv": 14,
+    "xv": 15,
+}
+
+
+def normalize_table_label(table_label: str | None) -> str:
+    """Normalize a printed table label for unique equality checks.
+
+    Args:
+        table_label (str | None): NeuroQuery table name or XML label.
+
+    Returns:
+        str: Lowercased label with normalized spaces and separators.
+    """
+    if not table_label:
+        return ""
+    normalized = (
+        table_label.replace("\xa0", " ")
+        .replace("\u2009", " ")
+        .replace("\u202f", " ")
+    )
+    normalized = re.sub(r"\s+", " ", normalized).strip().lower()
+    normalized = normalized.rstrip(":.")
+    normalized = re.sub(r"^table[\s.\-]+", "table ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
+
+
+def table_label_key(
+    table_label: str | None,
+) -> tuple[str, int, str | None] | None:
+    """Parse a printed label into family, number, and optional panel.
+
+    Args:
+        table_label (str | None): NeuroQuery table name or XML label.
+
+    Returns:
+        tuple[str, int, str | None] | None: ``(family, number, panel)``,
+        or None when the label is not a unique table identity.
+    """
+    normalized = normalize_table_label(table_label)
+    if not normalized.startswith("table "):
+        return None
+    remainder = normalized[6:].strip()
+    if not remainder:
+        return None
+
+    appendix_match = re.fullmatch(
+        r"([a-z])(?:[\s.\-]*)(\d+)([a-z])?",
+        remainder,
+    )
+    if appendix_match is not None:
+        return (
+            appendix_match.group(1),
+            int(appendix_match.group(2)),
+            appendix_match.group(3),
+        )
+
+    main_match = re.fullmatch(r"(\d+)(?:[\s.\-]*([a-z]))?", remainder)
+    if main_match is not None:
+        return ("", int(main_match.group(1)), main_match.group(2))
+
+    roman_number = _ROMAN_TABLE_NUMBERS.get(remainder)
+    if roman_number is not None:
+        return ("", roman_number, None)
+    return None
+
+
+def _unique_matching_table(
+    matching_tables: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if len(matching_tables) == 1:
+        return matching_tables[0]
+    return None
+
+
+def select_extracted_table(
+    extracted_tables: Sequence[dict[str, Any]],
+    *,
+    table_id: str,
+    table_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick the extracted table for one NeuroQuery id.
+
+    The table id wins. Label fallback requires a unique printed identity:
+    either one exact normalized label, or one structured key such as
+    ``Table 1`` / ``Table I``. Substring and table-order matches are refused.
+
+    Args:
+        extracted_tables: Tables from one tables XML file.
+        table_id: NeuroQuery / pubget table id.
+        table_name: Printed label from NeuroQuery, if any.
+
+    Returns:
+        The matching extracted-table dict, or None.
+    """
+    tables = list(extracted_tables)
+    for extracted in tables:
+        if extracted.get("table_id") == table_id:
+            return extracted
+
+    normalized_table_name = normalize_table_label(table_name)
+    if normalized_table_name:
+        matching_tables = [
+            extracted
+            for extracted in tables
+            if normalize_table_label(extracted.get("table_label"))
+            == normalized_table_name
+        ]
+        unique_label_match = _unique_matching_table(matching_tables)
+        if unique_label_match is not None:
+            return unique_label_match
+        if matching_tables:
+            return None
+
+    table_key = table_label_key(table_name)
+    if table_key is None:
+        return None
+    matching_tables = [
+        extracted
+        for extracted in tables
+        if table_label_key(extracted.get("table_label")) == table_key
+    ]
+    return _unique_matching_table(matching_tables)
 
 
 def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:

@@ -33,6 +33,209 @@ def test_experiment_registry_has_eight_named_overlays():
         raise AssertionError("expected ValueError")
 
 
+def test_v3_frozen_encoder_runs_train_the_decoder_on_paraphrases():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    expected_losses = {
+        "v3_frozen_encoder_brain_masked_mse_paraphrase": "brain_masked_mse",
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase": (
+            "brain_masked_peak_weighted_mse"
+        ),
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase": (
+            "brain_masked_peak_weighted_mse_corr"
+        ),
+    }
+    assert set(expected_losses) <= set(registry)
+    for experiment_name, loss_name in expected_losses.items():
+        config = build_experiment_config(base, registry, experiment_name)
+        assert config.experiment_name == experiment_name
+        assert config.loss_name == loss_name
+        assert config.freeze_encoder is True
+        assert config.unfreeze_encoder_last_n_layers is None
+        assert config.use_text_variants is True
+        assert config.shuffle_train_text is False
+        assert config.input_text_mode == "original"
+        assert config.output_activation == "none"
+        assert config.output_batchnorm is True
+        assert config.early_stopping_patience == 150
+        assert config.experiment_blocks_path == base.experiment_blocks_path
+        assert config.activation_maps_root == base.activation_maps_root
+    peak_weighted = build_experiment_config(
+        base,
+        registry,
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase",
+    )
+    hybrid = build_experiment_config(
+        base,
+        registry,
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    assert peak_weighted.peak_weight == 10.0
+    assert hybrid.peak_weight == 10.0
+    assert hybrid.corr_weight == 0.01
+
+
+def test_v3_encoder_runs_change_only_what_the_encoder_trains():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    frozen = build_experiment_config(
+        base,
+        registry,
+        "v3_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    last_block = build_experiment_config(
+        base,
+        registry,
+        "v3_unfreeze_encoder_last1_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    full_encoder = build_experiment_config(
+        base,
+        registry,
+        "v3_full_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    assert last_block.freeze_encoder is False
+    assert last_block.unfreeze_encoder_last_n_layers == 1
+    assert last_block.encoder_pooling == "pooler"
+    assert full_encoder.freeze_encoder is False
+    assert full_encoder.unfreeze_encoder_last_n_layers is None
+    assert full_encoder.encoder_pooling == "pooler"
+    ignored = {
+        "experiment_name",
+        "freeze_encoder",
+        "unfreeze_encoder_last_n_layers",
+        "encoder_pooling",
+    }
+    frozen_settings = frozen.model_dump(exclude=ignored)
+    assert frozen.weight_decay == 1e-6
+    assert last_block.weight_decay == 1e-3
+    assert full_encoder.weight_decay == 1e-3
+    assert last_block.model_dump(exclude=ignored | {"weight_decay"}) == (
+        frozen.model_dump(exclude=ignored | {"weight_decay"})
+    )
+    assert full_encoder.model_dump(exclude=ignored | {"weight_decay"}) == (
+        frozen.model_dump(exclude=ignored | {"weight_decay"})
+    )
+    slower_encoder = build_experiment_config(
+        base,
+        registry,
+        "v3_unfreeze_encoder_last1_brain_masked_peak_weighted_mse_corr_paraphrase"
+        "_encoder_lr_5e_6_patience_50",
+    )
+    assert slower_encoder.encoder_learning_rate == 5e-6
+    assert slower_encoder.early_stopping_patience == 50
+    tuned_fields = {"encoder_learning_rate", "early_stopping_patience"}
+    assert slower_encoder.model_dump(exclude={"experiment_name"} | tuned_fields) == (
+        last_block.model_dump(exclude={"experiment_name"} | tuned_fields)
+    )
+    masked_words = build_experiment_config(
+        base,
+        registry,
+        "v3_unfreeze_encoder_last1_brain_masked_peak_weighted_mse_corr_paraphrase"
+        "_encoder_lr_1e_5_patience_50_whole_word_mask_0_1",
+    )
+    assert masked_words.encoder_learning_rate == 1e-5
+    assert masked_words.early_stopping_patience == 50
+    assert masked_words.whole_word_mask_probability == 0.1
+    mask_fields = {
+        "experiment_name",
+        "early_stopping_patience",
+        "whole_word_mask_probability",
+    }
+    assert masked_words.model_dump(exclude=mask_fields) == last_block.model_dump(
+        exclude=mask_fields
+    )
+
+
+def test_v4_short_query_run_copies_the_v3_full_encoder_with_patience_50():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    v3_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    v4_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v4_text2brain.json"
+    )
+    assert not any(name.startswith("v4_") for name in v3_registry)
+    full_encoder = build_experiment_config(
+        base,
+        v3_registry,
+        "v3_full_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
+    )
+    short_query = build_experiment_config(
+        base,
+        v4_registry,
+        "v4_full_encoder_brain_masked_peak_weighted_mse_corr_short_query_paraphrase",
+    )
+    assert short_query.early_stopping_patience == 50
+    assert short_query.use_text_variants is True
+    assert short_query.encoder_learning_rate == 1e-5
+    patience_fields = {"experiment_name", "early_stopping_patience"}
+    assert short_query.model_dump(exclude=patience_fields) == full_encoder.model_dump(
+        exclude=patience_fields
+    )
+
+
+def test_v6_relaxed_experiment_copies_v5_settings_onto_the_new_dataset():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    v5_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v5_text2brain.json"
+    )
+    v6_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v6_text2brain.json"
+    )
+    ignored = {
+        "experiment_name",
+        "dataset",
+        "experiment_blocks_path",
+        "activation_index_path",
+        "activation_maps_root",
+        "brain_mask_path",
+    }
+    assert set(v6_registry) == {"v6_relaxed_more_papers"}
+    v6_config = build_experiment_config(base, v6_registry, "v6_relaxed_more_papers")
+    v5_config = build_experiment_config(
+        base, v5_registry, "v5_relaxed_short_query_tags"
+    )
+    assert v6_config.dataset == "v6_more_papers"
+    assert v6_config.experiment_blocks_path == (
+        "data/v6_more_papers/processed/experiment_blocks.jsonl"
+    )
+    assert v6_config.brain_mask_path == (
+        "data/v6_more_papers/processed/activation_maps/brain_mask.npy"
+    )
+    assert v6_config.model_dump(exclude=ignored) == v5_config.model_dump(
+        exclude=ignored
+    )
+
+
+def test_v5_corr_weight_runs_copy_the_relaxed_baseline():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v5_text2brain.json"
+    )
+    relaxed = build_experiment_config(base, registry, "v5_relaxed_short_query_tags")
+    expected_weights = {
+        "v5_relaxed_short_query_tags_corr_0_05": 0.05,
+        "v5_relaxed_short_query_tags_corr_0_1": 0.1,
+    }
+    ignored = {"experiment_name", "corr_weight"}
+    for experiment_name, corr_weight in expected_weights.items():
+        config = build_experiment_config(base, registry, experiment_name)
+        assert config.corr_weight == corr_weight
+        assert config.peak_weight == 10.0
+        assert config.freeze_encoder is False
+        assert config.unfreeze_encoder_last_n_layers is None
+        assert config.model_dump(exclude=ignored) == relaxed.model_dump(exclude=ignored)
+
+
 def test_build_experiment_config_merges_base_and_overlay():
     repo_root = Path(__file__).resolve().parents[1]
     base = load_train_config(repo_root / "configs/train_text2brain.json")

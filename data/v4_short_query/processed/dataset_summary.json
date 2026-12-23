@@ -1,0 +1,119 @@
+{
+  "n_blocks": 10776,
+  "n_pmids": 3671,
+  "splits": {
+    "train": 8241,
+    "val": 1455,
+    "test": 1080
+  },
+  "n_blocks_original": 10776,
+  "test_ratio": 0.1,
+  "val_ratio": 0.15,
+  "keyword_split": false,
+  "n_pmids_dropped_keyword_overlap": 0,
+  "n_blocks_dropped_keyword_overlap": 0,
+  "n_test_blocks": 1080,
+  "n_val_blocks": 1455,
+  "n_train_blocks": 8241,
+  "parse_metrics": {
+    "n_tables": 6939,
+    "n_exact_match": 6882,
+    "n_tables_failed": 57,
+    "reconciliation_rate": 0.9918,
+    "status_counts": {
+      "exact_match": 6882,
+      "superset": 6,
+      "mismatch": 36,
+      "subset": 14,
+      "no_coords_parsed": 1
+    },
+    "mode_counts": {
+      "single_map": 4519,
+      "label_spans_col": 1600,
+      "headers_label": 114,
+      "two_level": 142,
+      "label_spans_row": 564
+    },
+    "n_parsed_blocks": 10840,
+    "n_demoted_single_map": 0,
+    "n_llm_structure": 0,
+    "n_llm_structure_exact": 0,
+    "n_llm_structure_cache_hits": 0,
+    "llm_structure": {
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "n_calls": 0,
+      "model": ""
+    },
+    "n_llm_coord_space": 0,
+    "n_llm_coord_space_cache_hits": 0,
+    "llm_coord_space": {
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "n_calls": 0,
+      "model": ""
+    },
+    "parse_time": "51.41 seconds"
+  },
+  "text_metrics": {
+    "n_workers": 30,
+    "n_kept": 10840,
+    "n_rejected": 0,
+    "n_papers": 3708,
+    "n_task_title_rejected": 6,
+    "n_task_retries": 429,
+    "n_table_rewrites": 8650,
+    "n_table_name_retries": 1711,
+    "n_rewrite_cache_hits": 0,
+    "n_relation_mismatches": 2372,
+    "llm_rewrite_paper": {
+      "prompt_tokens": 9379664,
+      "completion_tokens": 429708,
+      "total_tokens": 9809372,
+      "n_calls": 4137,
+      "model": "qwen/qwen3.5-9b"
+    },
+    "llm_rewrite_table": {
+      "prompt_tokens": 12885766,
+      "completion_tokens": 616965,
+      "total_tokens": 13502731,
+      "n_calls": 8650,
+      "model": "qwen/qwen3.5-9b"
+    },
+    "text_step_time": "3325.37 seconds"
+  },
+  "paraphrase_metrics": {
+    "n_blocks": 10840,
+    "n_cache_hits": 0,
+    "n_generated": 10840,
+    "variant_count_histogram": {
+      "5": 1093,
+      "3": 1361,
+      "1": 5195,
+      "2": 1378,
+      "4": 1427,
+      "6": 380,
+      "7": 4,
+      "10": 1,
+      "9": 1
+    },
+    "n_variants_dropped_relation": 4550,
+    "n_variants_dropped_phrase": 22075,
+    "n_synonym_variants": 1399,
+    "llm_paraphrase_block": {
+      "prompt_tokens": 8376322,
+      "completion_tokens": 2298684,
+      "total_tokens": 10675006,
+      "n_calls": 10840,
+      "model": "qwen/qwen3.5-9b"
+    },
+    "elapsed_seconds": 2377.37,
+    "fingerprint": "59fe55686cd454c1f4beb38b99f4bb414f6c70c7cb1c20612258f18b188fc144",
+    "provider": "locally",
+    "model": "qwen/qwen3.5-9b"
+  },
+  "jsonl": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/processed/experiment_blocks.jsonl",
+  "parquet": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/processed/experiment_blocks.parquet"
+}

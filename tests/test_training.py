@@ -21,8 +21,11 @@ from src.training.datamodule import (
     Text2BrainDataModule,
     collate_token_volume,
     join_blocks_to_maps,
+    mask_whole_words,
     select_train_subset,
+    swap_training_text_across_papers,
     train_subset_manifest_records,
+    whole_word_spans,
 )
 from src.training.lightning_module import (
     BrainMaskedPeakWeightedMSECorrLoss,
@@ -69,7 +72,11 @@ def test_load_train_config_defaults_and_json(tmp_path):
     assert shipped.peak_weight == 10.0
     assert shipped.output_activation == "none"
     assert shipped.experiment_name == "default"
-    assert shipped.brain_mask_path == "data/processed/activation_maps/brain_mask.npy"
+    assert shipped.dataset == "v4_short_query"
+    assert (
+        shipped.brain_mask_path
+        == "data/v4_short_query/processed/activation_maps/brain_mask.npy"
+    )
 
     path = tmp_path / "train.json"
     path.write_text(config.model_dump_json(indent=2), encoding="utf-8")
@@ -673,6 +680,83 @@ def test_dataset_samples_a_variant_only_when_asked(tmp_path, monkeypatch):
     assert original[0][0].tolist() == [1, 2]
 
 
+def test_whole_word_spans_group_wordpiece_pieces():
+    assert whole_word_spans(
+        ["[CLS]", "amy", "##gda", "##la", "left", "[SEP]"]
+    ) == [(1, 4), (4, 5)]
+
+
+def test_mask_whole_words_replaces_a_chosen_word_and_keeps_special_tokens(monkeypatch):
+    token_ids = [101, 10, 11, 12, 20, 102]
+    word_spans = [(1, 4), (4, 5)]
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.rand",
+        lambda _size: torch.tensor([0.0, 0.9]),
+    )
+    masked = mask_whole_words(
+        token_ids,
+        word_spans,
+        mask_probability=0.1,
+        mask_token_id=103,
+    )
+    assert masked == [101, 103, 103, 103, 20, 102]
+    assert token_ids == [101, 10, 11, 12, 20, 102]
+
+    unchanged = mask_whole_words(
+        token_ids,
+        word_spans,
+        mask_probability=0.0,
+        mask_token_id=103,
+    )
+    assert unchanged == token_ids
+
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.rand",
+        lambda size: torch.zeros(size),
+    )
+    fully_chosen = mask_whole_words(
+        token_ids,
+        word_spans,
+        mask_probability=0.1,
+        mask_token_id=103,
+    )
+    assert fully_chosen == token_ids
+
+
+def test_dataset_masks_the_sampled_variant(tmp_path, monkeypatch):
+    map_path = tmp_path / "map.npy"
+    np.save(map_path, np.ones((40, 48, 40), dtype=np.float32))
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.randint",
+        lambda _high, _size: torch.tensor([1]),
+    )
+    monkeypatch.setattr(
+        "src.training.datamodule.torch.rand",
+        lambda _size: torch.tensor([0.0, 0.9]),
+    )
+    original_ids = [101, 1, 102]
+    variant_ids = [101, 10, 11, 12, 20, 102]
+    rows = [
+        {
+            "input_ids": original_ids,
+            "word_spans": [(1, 2)],
+            "variant_input_ids": [original_ids, variant_ids],
+            "variant_word_spans": [[(1, 2)], [(1, 4), (4, 5)]],
+            "npy_path": str(map_path),
+        }
+    ]
+    masked = ActivationMapDataset(
+        rows,
+        sample_variants=True,
+        whole_word_mask_probability=0.1,
+        mask_token_id=103,
+    )
+    plain = ActivationMapDataset(rows, sample_variants=True)
+    assert masked[0][0].tolist() == [101, 103, 103, 103, 20, 102]
+    assert plain[0][0].tolist() == variant_ids
+    assert variant_ids == [101, 10, 11, 12, 20, 102]
+
+
 def test_datamodule_rejects_variants_with_title_only(tmp_path):
     module = Text2BrainDataModule(
         TrainConfig(use_text_variants=True, input_text_mode="title-only"),
@@ -735,6 +819,86 @@ def test_datamodule_rejects_training_rows_without_variants(tmp_path):
         assert "more than one text variant" in str(error)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_shuffle_train_text_moves_variants_and_leaves_other_splits(tmp_path):
+    processed = tmp_path / "data" / "processed"
+    maps_root = processed / "activation_maps"
+    maps_root.mkdir(parents=True)
+    np.save(maps_root / "map.npy", np.ones((2, 2, 2), dtype=np.float32))
+    blocks = []
+    index_rows = []
+    for pmid, block_ids, split in (
+        (1, ("a", "b"), "train"),
+        (2, ("c",), "train"),
+        (3, ("d",), "train"),
+        (4, ("e",), "val"),
+        (5, ("f",), "test"),
+    ):
+        for block_id in block_ids:
+            sentence = f"paper {pmid} block {block_id}"
+            blocks.append(
+                {
+                    "pmid": pmid,
+                    "table_id": "t",
+                    "block_id": block_id,
+                    "split": split,
+                    "text": sentence,
+                    "text_variants": [sentence, f"paraphrase {sentence}"],
+                }
+            )
+            index_rows.append(
+                {
+                    "pmid": pmid,
+                    "table_id": "t",
+                    "block_id": block_id,
+                    "npy_path": "map.npy",
+                    "n_peaks_in_grid": 1,
+                }
+            )
+    (processed / "experiment_blocks.jsonl").write_text(
+        "".join(json.dumps(block) + "\n" for block in blocks),
+        encoding="utf-8",
+    )
+    (maps_root / "index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in index_rows),
+        encoding="utf-8",
+    )
+    config = TrainConfig(
+        seed=42,
+        shuffle_train_text=True,
+        experiment_blocks_path="data/processed/experiment_blocks.jsonl",
+        activation_index_path="data/processed/activation_maps/index.jsonl",
+        activation_maps_root="data/processed/activation_maps",
+    )
+    rows = Text2BrainDataModule(config, tmp_path).load_split_rows()
+    originals = {
+        (block["pmid"], block["block_id"]): block
+        for block in blocks
+    }
+    for row in rows["train"]:
+        identity = (row["pmid"], row["block_id"])
+        original = originals[identity]
+        assert row["npy_path"].endswith("map.npy")
+        assert row["text"] != original["text"]
+        assert row["text_variants"][0] == row["text"]
+        assert row["text_variants"][1] == f"paraphrase {row['text']}"
+        assert not row["text"].startswith(f"paper {row['pmid']} ")
+    assert rows["val"][0]["text"] == "paper 4 block e"
+    assert rows["val"][0]["text_variants"][1] == "paraphrase paper 4 block e"
+    assert rows["test"][0]["text"] == "paper 5 block f"
+    repeated = swap_training_text_across_papers(
+        [
+            {
+                "pmid": row["pmid"],
+                "text": originals[(row["pmid"], row["block_id"])]["text"],
+                "text_variants": originals[(row["pmid"], row["block_id"])]["text_variants"],
+            }
+            for row in rows["train"]
+        ],
+        seed=42,
+    )
+    assert [row["text"] for row in repeated] == [row["text"] for row in rows["train"]]
 
 
 def test_load_cropped_brain_mask_reads_npy_and_rejects_missing(tmp_path):

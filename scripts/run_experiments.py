@@ -64,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated experiment names to run on this machine.",
     )
     parser.add_argument(
+        "--seeds",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated training seeds. Default: the seed stored in each "
+            "experiment config."
+        ),
+    )
+    parser.add_argument(
         "--keep-alive",
         action="store_true",
         help="Do not destroy the RunPod or Vast instance after the run.",
@@ -71,10 +80,92 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_seeds(seeds_text: str | None) -> list[int] | None:
+    """Parse ``--seeds`` into integers.
+
+    Args:
+        seeds_text (str | None): Comma-separated seeds, or ``None`` when the
+            flag was omitted.
+
+    Returns:
+        list[int] | None: Seeds to train, or ``None`` to keep each config's seed.
+    """
+    if not seeds_text:
+        return None
+    seeds = [int(part.strip()) for part in seeds_text.split(",") if part.strip()]
+    if not seeds:
+        raise ValueError("--seeds needs at least one integer.")
+    return seeds
+
+
+def experiment_config_path(
+    repo_root: Path,
+    experiment_name: str,
+    seed: int,
+    *,
+    seeds_requested: bool,
+) -> Path:
+    """Path of the written TrainConfig for one experiment and seed.
+
+    Args:
+        repo_root (Path): Repository root.
+        experiment_name (str): Overlay name.
+        seed (int): Training seed.
+        seeds_requested (bool): True when ``--seeds`` was passed. Each seed then
+            gets its own file so later seeds do not overwrite earlier ones.
+
+    Returns:
+        Path: ``outputs/experiment_configs/<name>_seed<seed>.json``, or
+        ``<name>.json`` when the config's own seed is used.
+    """
+    filename = (
+        f"{experiment_name}_seed{seed}.json"
+        if seeds_requested
+        else f"{experiment_name}.json"
+    )
+    return repo_root / "outputs" / "experiment_configs" / filename
+
+
+def analysis_command(
+    repo_root: Path,
+    experiments_path: Path,
+    experiment_name: str,
+    seed: int,
+) -> list[str]:
+    """Build the analysis command for the seed that just finished training.
+
+    Args:
+        repo_root (Path): Repository root.
+        experiments_path (Path): Registry that contains ``experiment_name``.
+        experiment_name (str): Experiment that just finished training.
+        seed (int): Seed of the run directory to score.
+
+    Returns:
+        list[str]: Command for ``analyze_experiments.py``.
+    """
+    return [
+        sys.executable,
+        str(repo_root / "scripts/analyze_experiments.py"),
+        "--repo-root",
+        str(repo_root),
+        "--experiments",
+        str(experiments_path),
+        "--only",
+        experiment_name,
+        "--seed",
+        str(seed),
+        "--splits",
+        "train,val,test",
+        "--checkpoints",
+        "best-corr,last",
+    ]
+
+
 def run_experiment_analysis(
     repo_root: Path,
     experiments_path: Path,
     experiment_name: str,
+    seed: int,
 ) -> int:
     """Score best-corr and the final epoch checkpoint for one finished run.
 
@@ -82,26 +173,13 @@ def run_experiment_analysis(
         repo_root (Path): Repository root.
         experiments_path (Path): Registry that contains ``experiment_name``.
         experiment_name (str): Experiment that just finished training.
+        seed (int): Seed of the run directory to score.
 
     Returns:
         int: Process exit code from ``analyze_experiments.py``.
     """
-    analyze_script = repo_root / "scripts/analyze_experiments.py"
     completed = subprocess.run(
-        [
-            sys.executable,
-            str(analyze_script),
-            "--repo-root",
-            str(repo_root),
-            "--experiments",
-            str(experiments_path),
-            "--only",
-            experiment_name,
-            "--splits",
-            "train,val,test",
-            "--checkpoints",
-            "best-corr,last",
-        ],
+        analysis_command(repo_root, experiments_path, experiment_name, seed),
         check=False,
     )
     return completed.returncode
@@ -172,10 +250,12 @@ def main(argv: list[str] | None = None) -> int:
         repo_root, args.config, experiments_path
     )
     experiment_names = select_experiment_names(registry, args.only)
+    requested_seeds = parse_seeds(args.seeds)
     logger.info(
-        "Will run %s experiment(s): %s",
+        "Will run %s experiment(s): %s%s",
         len(experiment_names),
         ", ".join(experiment_names) or "(none)",
+        "" if requested_seeds is None else f" on seeds {requested_seeds}",
     )
     token, hf_repo = huggingface_settings()
     can_upload = bool(token and hf_repo)
@@ -194,12 +274,18 @@ def main(argv: list[str] | None = None) -> int:
     analysis_ok = True
     train_script = repo_root / "scripts/train_text2brain.py"
 
-    for index, experiment_name in enumerate(experiment_names, start=1):
+    jobs = [
+        (experiment_name, seed)
+        for experiment_name in experiment_names
+        for seed in (requested_seeds if requested_seeds is not None else [None])
+    ]
+    for index, (experiment_name, seed) in enumerate(jobs, start=1):
         logger.info(
-            "[%s/%s] Preparing %s (output_activation=%s, loss_name=%s)",
+            "[%s/%s] Preparing %s seed %s (output_activation=%s, loss_name=%s)",
             index,
-            len(experiment_names),
+            len(jobs),
             experiment_name,
+            seed if seed is not None else "config",
             registry[experiment_name].get("output_activation"),
             registry[experiment_name].get("loss_name"),
         )
@@ -213,7 +299,14 @@ def main(argv: list[str] | None = None) -> int:
                 logger.error("Upload failed for %s; keeping checkpoints.", previous_run_dir)
 
         config = build_experiment_config(base_config, registry, experiment_name)
-        config_path = repo_root / "outputs" / "experiment_configs" / f"{experiment_name}.json"
+        if seed is not None:
+            config = config.model_copy(update={"seed": seed})
+        config_path = experiment_config_path(
+            repo_root,
+            experiment_name,
+            config.seed,
+            seeds_requested=requested_seeds is not None,
+        )
         write_experiment_config(config, config_path)
         run_dir = experiment_run_dir(
             repo_root, config.checkpoint_dir, config.experiment_name, config.seed
@@ -256,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             break
         logger.info("Training finished for %s", experiment_name)
         analysis_code = run_experiment_analysis(
-            repo_root, experiments_path, experiment_name
+            repo_root, experiments_path, experiment_name, config.seed
         )
         if analysis_code != 0:
             logger.error(

@@ -15,10 +15,13 @@ from src.text.llm_rewrite import (
     _abbreviations_found_in_source,
 )
 from src.text.relation import (
+    _TASK_FRAMES,
     _parse_contrast,
+    assigned_task_frame,
     build_block_relation,
     literal_relation_sentence,
     relation_fidelity,
+    relation_preserved,
     relation_word_constraints,
     required_relation_clause,
 )
@@ -176,7 +179,9 @@ def test_versus_with_greater_wording_is_kept_without_literal_fallback():
     assert stored.text.startswith("During the balloon analog risk task")
     assert stored.fallback_text == ""
     assert rewriter.last_fidelity_failures == []
-    assert client.table_calls == 1
+    assert client.table_calls == 2
+    assert rewriter.last_relation_mismatches[0]["reason"] == "vs_gained_direction"
+    assert rewriter.last_relation_mismatches[0]["block_id"] == "active_passive"
     assert rewriter.last_text_origins["T3::active_passive"] == TEXT_ORIGIN_LLM
 
 
@@ -465,6 +470,7 @@ def test_fallback_sentence_keeps_the_relation_and_can_end_with_the_task():
     assert "During The experiment" not in placeholder
     colliding = literal_relation_sentence("passive choice task", greater)
     assert colliding.lower().endswith("passive choice task.")
+    assert not colliding.startswith("In the")
 
 
 def test_relation_word_constraints_are_cues_not_canned_clauses():
@@ -711,6 +717,64 @@ def test_roi_mention_in_notes_does_not_discard_activation_peaks():
     )
 
 
+def test_result_wording_keeps_peaks_that_also_name_a_seed_or_atlas():
+    assert (
+        classify_target_role(
+            "List of clusters showing a significant association between a "
+            "behavioural performance and functional connectivity at rest for "
+            "each seed for Group A.",
+            "",
+            {"inner": "HF - ∗"},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Local maxima of clusters of significant change in GM volume in "
+            "the patient group compared to controls. The center of mass of "
+            "each ROI is shown in bold.",
+            "",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Functional MRI activation coordinates in MNI space and AAL label.",
+            "",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "List of brain regions showing significantly reduced functional "
+            "connectivity with a given seed region.",
+            "",
+            {},
+        )
+        == "activation_peak"
+    )
+    assert (
+        classify_target_role(
+            "Anatomical locations and MNI coordinates of the centers of mass "
+            "of clusters used as stimulus category functional ROIs.",
+            "",
+            {},
+        )
+        == "roi_catalog"
+    )
+    assert (
+        classify_target_role(
+            "List of seed regions used during the resting state connectivity "
+            "analysis.",
+            "",
+            {},
+        )
+        == "roi_catalog"
+    )
+
+
 def test_pvalue_does_not_replace_the_contrast_operator():
     assert _parse_contrast(
         "stop error > stop success (p < 0.001, uncorrected)"
@@ -769,17 +833,71 @@ def test_table_prompt_states_the_relation_record():
     lowered = _TABLE_INSTRUCTIONS.lower()
     assert "must_include" in lowered
     assert "versus" in lowered
-    assert "compared between" in lowered
-    assert "while performing" in lowered
+    assert "at least 5 words" in lowered
+    assert "do not change the frame" in lowered
     assert "associated with" in lowered
     assert "contrast between active and passive" in lowered
+
+
+def test_relation_preserved_keeps_direction_and_relation_kind():
+    greater = build_block_relation(
+        BlockLabels(outer="combination > generation"), ""
+    )
+    assert relation_preserved(
+        "Generation lower than combination in the creative cognition task.",
+        greater,
+    ) == (True, "ok")
+    assert relation_preserved(
+        "Generation greater than combination in the creative cognition task.",
+        greater,
+    ) == (False, "direction_flipped")
+    versus = build_block_relation(BlockLabels(outer="faces versus houses"), "")
+    assert relation_preserved(
+        "Faces greater than houses in the localizer task.",
+        versus,
+    ) == (False, "vs_gained_direction")
+    named = build_block_relation(
+        BlockLabels(outer="less well-learned > well-learned"), ""
+    )
+    assert relation_preserved(
+        "Less well-learned greater than well-learned in the memory task.",
+        named,
+    ) == (True, "ok")
+    main_effect = build_block_relation(
+        BlockLabels(outer="Main effect of group"), ""
+    )
+    assert relation_preserved(
+        "Patients greater than controls during inhibition.",
+        main_effect,
+    ) == (False, "main_effect")
+    connectivity = build_block_relation(
+        BlockLabels(outer="threat > neutral"),
+        "Psychophysiological interaction with the amygdala cluster.",
+    )
+    assert relation_preserved(
+        "Higher activation for threat than neutral trials in the emotion task.",
+        connectivity,
+    )[0] is False
+    failed, reason = relation_preserved(
+        "Connectivity higher for threat than neutral trials in the emotion task.",
+        connectivity,
+    )
+    assert failed is False
+    assert reason == "seed"
+
+
+def test_assigned_task_frames_are_clause_first_or_one_task_first_shape():
+    frames = [assigned_task_frame("table-7", index) for index in range(3)]
+    assert len(set(frames)) == 3
+    assert set(frames) <= set(_TASK_FRAMES)
+    assert all(frame in _TASK_FRAMES for frame in frames)
 
 
 def test_export_sends_nonpeak_tables_to_the_audit_file(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.pipeline.random.Random.shuffle", lambda self, sequence: None
     )
-    processed = tmp_path / "data" / "processed"
+    processed = tmp_path / "data" / "v4_short_query" / "processed"
     processed.mkdir(parents=True)
     records = [
         {

@@ -11,15 +11,22 @@ import shutil
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import pandas as pd
 from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from src.ai import get_json_client
+from src.dataset_paths import dataset_paths_from_args, write_dataset_manifest
 from src.ai.base import TokenUsage, UsageMeter
-from src.ids import load_pmcid_paths, resolve_article_paths
+from src.ids import (
+    PUBGET_COORDINATE_SPACE_CSV,
+    load_pmcid_paths,
+    mapping_paths_for_articles_root,
+    resolve_article_paths,
+    uses_papers_data_layout,
+)
 from src.inventory import (
     build_inventory,
     coords_index_from_df,
@@ -33,6 +40,7 @@ from src.schemas import (
     BlockTextBundle,
     ExperimentBlockRecord,
     PaperTextBundle,
+    ParsedTable,
     ValidationStatus,
 )
 from src.tables.coords import detect_coordinate_space, reported_coordinate_space
@@ -59,6 +67,7 @@ from src.tables.target_role import classify_target_role, partition_by_target_rol
 from src.tables.parse_blocks import (
     iter_extracted_tables,
     parse_table_element,
+    select_extracted_table,
 )
 from src.tables.regression import compare_parse_inventories, write_parse_diff
 from src.tables.validate import (
@@ -100,12 +109,180 @@ def _resolve_provider(args: argparse.Namespace, keyword: str) -> str:
             return "locally"
     return "gemini"
 
+class XmlTableParseJob(BaseModel):
+    """One unique XML table, or one unmatched NeuroQuery row."""
+
+    pmid: int
+    pmcid: int
+    xml_table_id: str
+    table_name: str | None = None
+    unmatched: bool = False
+    neuroquery_table_ids: list[str] = Field(default_factory=list)
+    neuroquery_rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def group_ready_rows_for_paper(
+    ready_items: list[dict[str, Any]],
+    extracted_tables: Sequence[dict[str, Any]],
+) -> list[XmlTableParseJob]:
+    """Group one paper's NeuroQuery rows onto unique XML tables.
+
+    Args:
+        ready_items (list[dict[str, Any]]): Ready work-queue rows for one paper.
+        extracted_tables (Sequence[dict[str, Any]]): Tables from that paper XML.
+
+    Returns:
+        list[XmlTableParseJob]: One job per matched XML table, then unmatched rows.
+    """
+    claims: dict[str, list[dict[str, Any]]] = {}
+    xml_order: list[str] = []
+    xml_labels: dict[str, str | None] = {}
+    unmatched_jobs: list[XmlTableParseJob] = []
+
+    for item in ready_items:
+        matched = select_extracted_table(
+            extracted_tables,
+            table_id=str(item["table_id"]),
+            table_name=item.get("table_name"),
+        )
+        if matched is None:
+            unmatched_jobs.append(
+                XmlTableParseJob(
+                    pmid=int(item["pmid"]),
+                    pmcid=int(item["pmcid"]),
+                    xml_table_id=str(item["table_id"]),
+                    table_name=item.get("table_name"),
+                    unmatched=True,
+                    neuroquery_table_ids=[str(item["table_id"])],
+                    neuroquery_rows=[item],
+                )
+            )
+            continue
+        xml_table_id = str(matched["table_id"])
+        if xml_table_id not in claims:
+            claims[xml_table_id] = []
+            xml_order.append(xml_table_id)
+            xml_labels[xml_table_id] = matched.get("table_label")
+        claims[xml_table_id].append(item)
+
+    jobs: list[XmlTableParseJob] = []
+    for xml_table_id in xml_order:
+        rows = claims[xml_table_id]
+        jobs.append(
+            XmlTableParseJob(
+                pmid=int(rows[0]["pmid"]),
+                pmcid=int(rows[0]["pmcid"]),
+                xml_table_id=xml_table_id,
+                table_name=xml_labels.get(xml_table_id) or rows[0].get("table_name"),
+                unmatched=False,
+                neuroquery_table_ids=[str(row["table_id"]) for row in rows],
+                neuroquery_rows=rows,
+            )
+        )
+    jobs.extend(unmatched_jobs)
+    return jobs
+
+
+def build_xml_table_parse_jobs(
+    ready_items: list[dict[str, Any]],
+    path_index: dict[str, dict[str, str]],
+    repo_root: Path,
+) -> list[XmlTableParseJob]:
+    """Build unique XML-table parse jobs from ready NeuroQuery rows.
+
+    Args:
+        ready_items (list[dict[str, Any]]): Ready work-queue rows.
+        path_index (dict[str, dict[str, str]]): PMCID path index.
+        repo_root (Path): Repository root.
+
+    Returns:
+        list[XmlTableParseJob]: Parse jobs in first-seen paper order.
+    """
+    rows_by_paper: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    paper_order: list[tuple[int, int]] = []
+    for item in ready_items:
+        paper_key = (int(item["pmid"]), int(item["pmcid"]))
+        if paper_key not in rows_by_paper:
+            rows_by_paper[paper_key] = []
+            paper_order.append(paper_key)
+        rows_by_paper[paper_key].append(item)
+
+    jobs: list[XmlTableParseJob] = []
+    extracted_tables_by_pmcid: dict[int, list[dict[str, Any]]] = {}
+    for pmid, pmcid in paper_order:
+        if pmcid not in extracted_tables_by_pmcid:
+            _article_xml, tables_xml = resolve_article_paths(
+                pmcid, path_index, repo_root=repo_root
+            )
+            if tables_xml is None:
+                extracted_tables_by_pmcid[pmcid] = []
+            else:
+                extracted_tables_by_pmcid[pmcid] = list(
+                    iter_extracted_tables(tables_xml)
+                )
+        jobs.extend(
+            group_ready_rows_for_paper(
+                rows_by_paper[(pmid, pmcid)],
+                extracted_tables_by_pmcid[pmcid],
+            )
+        )
+    return jobs
+
+
+def choose_best_neuroquery_listing(
+    parsed: ParsedTable | None,
+    listings: list[tuple[str, set]],
+    xml_table_id: str,
+) -> str:
+    """Pick the NeuroQuery listing whose peaks best match the parsed table.
+
+    Args:
+        parsed (ParsedTable | None): Parsed XML table, if parsing succeeded.
+        listings (list[tuple[str, set]]): ``(neuroquery_table_id, peaks)`` pairs.
+        xml_table_id (str): XML table id used as a tie breaker.
+
+    Returns:
+        str: Chosen NeuroQuery table id.
+    """
+    if not listings:
+        raise ValueError("At least one NeuroQuery listing is required")
+
+    def listing_rank(listing: tuple[str, set]) -> tuple[int, int, int, str]:
+        neuroquery_table_id, expected = listing
+        result = reconcile(parsed, expected)
+        exact_rank = (
+            0 if result["status"] == ValidationStatus.EXACT_MATCH.value else 1
+        )
+        peak_delta = len(result.get("missing") or []) + len(result.get("extra") or [])
+        xml_id_rank = 0 if neuroquery_table_id == xml_table_id else 1
+        return (exact_rank, peak_delta, xml_id_rank, neuroquery_table_id)
+
+    return min(listings, key=listing_rank)[0]
+
+
+def parser_trusted_lookup_id(
+    *,
+    pmid: int,
+    xml_table_id: str,
+    neuroquery_table_id: str,
+    trusted_tables: frozenset[tuple[int, str]],
+) -> str:
+    """Return the table id that should be checked against the trusted list."""
+    if (pmid, xml_table_id) in trusted_tables:
+        return xml_table_id
+    if (pmid, neuroquery_table_id) in trusted_tables:
+        return neuroquery_table_id
+    return xml_table_id
+
+
 def _construct_coordinate_space_path(repo: Path, args: argparse.Namespace) -> Path:
     csv_arg = getattr(args, "coord_space_csv", None)
     if csv_arg:
         csv_path = Path(csv_arg)
         if not csv_path.is_absolute():
             csv_path = repo / csv_path
+    elif uses_papers_data_layout(args.articles_root):
+        csv_path = repo / PUBGET_COORDINATE_SPACE_CSV
     else:
         csv_path = (
             Path(args.articles_root).parent
@@ -215,14 +392,59 @@ DEFAULT_NQ = (
 )
 
 
+def _bind_dataset(args: argparse.Namespace):
+    """Resolve the dataset folders for a pipeline step.
+
+    Args:
+        args (argparse.Namespace): CLI arguments. ``dataset_paths`` is set.
+
+    Returns:
+        tuple[DatasetPaths, Path]: Dataset locations and the processed folder.
+    """
+    paths = getattr(args, "dataset_paths", None)
+    if paths is None:
+        paths = dataset_paths_from_args(args)
+        args.dataset_paths = paths
+    return paths, paths.processed
+
+
+def _record_step(
+    args: argparse.Namespace,
+    step: str,
+    fingerprints: dict[str, str] | None = None,
+) -> None:
+    """Append this step to the dataset manifest."""
+    cli_args: dict[str, Any] = {}
+    for key, value in vars(args).items():
+        if key == "dataset_paths":
+            continue
+        if isinstance(value, Path):
+            cli_args[key] = str(value)
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            cli_args[key] = value
+    write_dataset_manifest(
+        args.dataset_paths,
+        repo_root=args.repo_root,
+        step=step,
+        cli_args=cli_args,
+        parent_dataset=getattr(args, "from_dataset", None),
+        fingerprints=fingerprints,
+    )
+
+
 def step_inventory(args: argparse.Namespace) -> None:
+    paths, _processed = _bind_dataset(args)
     summary = build_inventory(
         repo_root=Path(args.repo_root),
         neuroquery_tsv=Path(args.neuroquery_tsv),
         articles_root=Path(args.articles_root),
+        coords_out=paths.processed / "neuroquery_coords_clean.jsonl",
+        work_queue_out=paths.processed / "work_queue.jsonl",
+        keywords_out=paths.processed / "paper_keywords.jsonl",
         force_refresh_mapping=args.force_refresh_mapping,
         skip_api=args.skip_api,
     )
+    _record_step(args, "inventory")
     logger.info("Inventory complete: %s", summary)
     print(json.dumps(summary, indent=2))
 
@@ -231,24 +453,29 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     logger.info("Starting parse and validate step")
     t1 = time.time()
     repo = Path(args.repo_root)
-    work_queue = read_jsonl(repo / "data/processed/work_queue.jsonl")
+    paths, processed = _bind_dataset(args)
+    work_queue = read_jsonl(processed / "work_queue.jsonl")
     coords_df = load_neuroquery_coords(args.neuroquery_tsv)
     expected_index = coords_index_from_df(coords_df)
-    path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
+    _mapping_path, paths_path = mapping_paths_for_articles_root(
+        repo, args.articles_root
+    )
+    path_index = load_pmcid_paths(paths_path)
     parser_trusted_tables = load_parser_trusted_tables(
         repo / PARSER_TRUSTED_TABLES_RELATIVE
     )
-    quarantine_dir = repo / "data/quarantine"
+    quarantine_dir = paths.quarantine
     quarantine_dir.mkdir(parents=True, exist_ok=True)
 
     inventory = []
     quarantine_summary = []
-    parsed_blocks_path = repo / "data/processed/parsed_blocks.jsonl"
+    parsed_blocks_path = processed / "parsed_blocks.jsonl"
     parsed_records = []
 
     ready = [item for item in work_queue if item.get("status") == "ready"]
+    parse_jobs = build_xml_table_parse_jobs(ready, path_index, repo)
     if args.limit:
-        ready = ready[: args.limit]
+        parse_jobs = parse_jobs[: args.limit]
 
     status_counts: Counter[str] = Counter()
     mode_counts: Counter[str] = Counter()
@@ -261,7 +488,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         enabled=getattr(args, "llm_structure", False),
         provider=_resolve_provider(args, "llm_provider"),
         repo=repo,
-        default_cache=repo / "data/processed/llm_structure_cache.json",
+        default_cache=processed / "llm_structure_cache.json",
         cache_arg=getattr(args, "llm_structure_cache", None),
         fingerprint_fn=structure_cache_fingerprint,
         load_fn=load_structure_cache,
@@ -281,7 +508,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         enabled=getattr(args, "llm_coord_space", False),
         provider=_resolve_provider(args, "coord_space_provider"),
         repo=repo,
-        default_cache=repo / "data/processed/llm_coord_space_cache.json",
+        default_cache=processed / "llm_coord_space_cache.json",
         cache_arg=getattr(args, "llm_coord_space_cache", None),
         fingerprint_fn=coord_space_cache_fingerprint,
         load_fn=load_coord_space_cache,
@@ -292,22 +519,40 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     coord_space_cache_path = coord_job.cache_path
     coord_space_fingerprint = coord_job.fingerprint
     coord_space_cache_dirty = False
-    methods_cache_dir = repo / "data/processed/methods_cache"
+    methods_cache_dir = processed / "methods_cache"
     methods_by_pmid: dict[int, dict] = {}
 
     csv_path = _construct_coordinate_space_path(repo, args)
     csv_spaces = load_pubget_coordinate_spaces(csv_path)
     logger.info("Loaded %d pubget coordinate spaces from %s", len(csv_spaces), csv_path)
-    with tqdm(ready) as tables_pbar:
-        for item in tables_pbar:
-            pmid = int(item["pmid"])
-            pmcid = int(item["pmcid"])
-            table_id = str(item["table_id"])
+    with tqdm(parse_jobs) as tables_pbar:
+        for job in tables_pbar:
+            pmid = job.pmid
+            pmcid = job.pmcid
+            table_id = job.xml_table_id
             tables_pbar.set_description(f"Processing pmid={pmid},table_id={table_id}")
             article_xml, tables_xml = resolve_article_paths(
                 pmcid, path_index, repo_root=repo
             )
-            expected = expected_index.get((pmid, table_id), set())
+            listings = [
+                (
+                    neuroquery_table_id,
+                    expected_index.get((pmid, neuroquery_table_id), set()),
+                )
+                for neuroquery_table_id in job.neuroquery_table_ids
+            ]
+            neuroquery_table_id = choose_best_neuroquery_listing(
+                None, listings, xml_table_id=table_id
+            )
+            expected = expected_index.get((pmid, neuroquery_table_id), set())
+            chosen_row = next(
+                (
+                    row
+                    for row in job.neuroquery_rows
+                    if str(row["table_id"]) == neuroquery_table_id
+                ),
+                job.neuroquery_rows[0],
+            )
 
             parsed = None
             skip_quarantine_rewrite = False
@@ -315,46 +560,58 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             debug_structure_hint: dict | None = None
             debug_structure_source: str | None = None
             try:
-                if tables_xml is None:
+                if tables_xml is None or job.unmatched:
                     result = reconcile(None, expected)
                     result["status"] = ValidationStatus.NO_TABLE_IN_XML.value
                 else:
                     matched_table_element = None
                     matched_table_id = table_id
-                    matched_table_label = None
+                    matched_table_label = job.table_name
                     matched_caption = None
                     matched_table_notes = ""
-                    for candidate in iter_extracted_tables(tables_xml):
-                        candidate_table_element = candidate["table_element"]
-                        candidate_table_id = candidate["table_id"]
-                        candidate_table_label = candidate["table_label"]
-                        candidate_caption = candidate["caption"]
-                        candidate_table_notes = candidate.get("table_notes") or ""
+                    matched = select_extracted_table(
+                        iter_extracted_tables(tables_xml),
+                        table_id=table_id,
+                        table_name=job.table_name,
+                    )
+                    if matched is not None:
+                        matched_table_element = matched["table_element"]
+                        matched_table_id = matched["table_id"]
+                        matched_table_label = matched["table_label"]
+                        matched_caption = matched["caption"]
+                        matched_table_notes = matched.get("table_notes") or ""
+                        parsed = parse_table_element(
+                            matched_table_element,
+                            table_id=matched_table_id,
+                            table_label=matched_table_label,
+                            caption=matched_caption,
+                            table_notes=matched_table_notes,
+                            coordinate_space_hint=csv_spaces.get(pmcid),
+                        )
 
-                        label = (candidate_table_label or "").lower().replace(".", "")
-                        name = (item.get("table_name") or "").lower().replace(".", "")
-                        if candidate_table_id == table_id or (name and name in label):
-                            matched_table_element = candidate_table_element
-                            matched_table_id = candidate_table_id
-                            matched_table_label = candidate_table_label
-                            matched_caption = candidate_caption
-                            matched_table_notes = candidate_table_notes
-                            parsed = parse_table_element(
-                                matched_table_element,
-                                table_id=matched_table_id,
-                                table_label=matched_table_label,
-                                caption=matched_caption,
-                                table_notes=matched_table_notes,
-                                coordinate_space_hint=csv_spaces.get(pmcid),
-                            )
-                            break
-
+                    neuroquery_table_id = choose_best_neuroquery_listing(
+                        parsed, listings, xml_table_id=table_id
+                    )
+                    expected = expected_index.get((pmid, neuroquery_table_id), set())
+                    chosen_row = next(
+                        (
+                            row
+                            for row in job.neuroquery_rows
+                            if str(row["table_id"]) == neuroquery_table_id
+                        ),
+                        job.neuroquery_rows[0],
+                    )
                     result = reconcile(parsed, expected)
                     result = apply_parser_trusted_override(
                         result,
                         parsed,
                         pmid=pmid,
-                        table_id=table_id,
+                        table_id=parser_trusted_lookup_id(
+                            pmid=pmid,
+                            xml_table_id=table_id,
+                            neuroquery_table_id=neuroquery_table_id,
+                            trusted_tables=parser_trusted_tables,
+                        ),
                         trusted_tables=parser_trusted_tables,
                     )
                     if (
@@ -409,6 +666,20 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                     table_notes=matched_table_notes,
                                     structure_hint=hint,
                                     coordinate_space_hint=csv_spaces.get(pmcid),
+                                )
+                                neuroquery_table_id = choose_best_neuroquery_listing(
+                                    parsed, listings, xml_table_id=table_id
+                                )
+                                expected = expected_index.get(
+                                    (pmid, neuroquery_table_id), set()
+                                )
+                                chosen_row = next(
+                                    (
+                                        row
+                                        for row in job.neuroquery_rows
+                                        if str(row["table_id"]) == neuroquery_table_id
+                                    ),
+                                    job.neuroquery_rows[0],
                                 )
                                 result = reconcile(parsed, expected)
                                 if (
@@ -527,7 +798,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 "pmid": pmid,
                 "pmcid": pmcid,
                 "table_id": table_id,
-                "table_name": item.get("table_name"),
+                "table_name": job.table_name or chosen_row.get("table_name"),
+                "neuroquery_table_id": neuroquery_table_id,
+                "neuroquery_table_ids": job.neuroquery_table_ids,
                 "validation_status": result["status"],
                 "table_mode": result.get("mode"),
                 "n_blocks": result.get("n_blocks", 0),
@@ -567,7 +840,8 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             pmid=pmid,
                             pmcid=pmcid,
                             table_id=table_id,
-                            table_name=item.get("table_name")
+                            table_name=job.table_name
+                            or chosen_row.get("table_name")
                             or (parsed.table_label if parsed else None),
                             table_mode=(parsed.mode.value if parsed else None),
                             block_id="nq_table_fallback",
@@ -587,6 +861,11 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             clear_quarantine_entry(
                 quarantine_dir, pmid=pmid, table_id=table_id
             )
+            for alias_table_id in job.neuroquery_table_ids:
+                if alias_table_id != table_id:
+                    clear_quarantine_entry(
+                        quarantine_dir, pmid=pmid, table_id=alias_table_id
+                    )
             assert parsed is not None
             for block in parsed.blocks:
                 parsed_records.append(
@@ -594,7 +873,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                         pmid=pmid,
                         pmcid=pmcid,
                         table_id=table_id,
-                        table_name=item.get("table_name") or parsed.table_label,
+                        table_name=job.table_name
+                        or chosen_row.get("table_name")
+                        or parsed.table_label,
                         table_mode=parsed.mode.value,
                         block_id=block.block_id,
                         block_labels=block.labels.model_dump(),
@@ -609,10 +890,10 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                     )
                 )
 
-    inventory_path = repo / "data/processed/table_inventory.jsonl"
+    inventory_path = processed / "table_inventory.jsonl"
     write_jsonl(inventory, inventory_path)
     write_jsonl(
-        quarantine_summary, repo / "data/processed/quarantine_summary.jsonl"
+        quarantine_summary, processed / "quarantine_summary.jsonl"
     )
     write_jsonl(parsed_records, parsed_blocks_path)
 
@@ -664,7 +945,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             baseline = repo / baseline
         if baseline.exists():
             diff_out = getattr(args, "parse_diff_out", None) or (
-                repo / "data/processed/parse_diff.json"
+                processed / "parse_diff.json"
             )
             diff_out = Path(diff_out)
             if not diff_out.is_absolute():
@@ -709,10 +990,11 @@ def step_parse_validate(args: argparse.Namespace) -> None:
         "llm_coord_space": coord_space_usage_meter.job("coord_space"),
         "parse_time": f"{t2 - t1:.2f} seconds",
     }
-    (repo / "data/processed/parse_metrics.json").write_text(
+    (processed / "parse_metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
     print(json.dumps(metrics, indent=2))
+    _record_step(args, "parse")
 
 
 
@@ -720,12 +1002,16 @@ def step_text(args: argparse.Namespace) -> None:
     logger.info("Starting constructing text for experiment blocks")
     t1 = time.time()
     repo = Path(args.repo_root)
-    path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
-    parsed_blocks = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
+    _paths, processed = _bind_dataset(args)
+    _mapping_path, paths_path = mapping_paths_for_articles_root(
+        repo, args.articles_root
+    )
+    path_index = load_pmcid_paths(paths_path)
+    parsed_blocks = read_jsonl(processed / "parsed_blocks.jsonl")
     if args.limit:
         parsed_blocks = parsed_blocks[: args.limit]
 
-    cache_dir = repo / "data/processed/methods_cache"
+    cache_dir = processed / "methods_cache"
     lexicon_path = (
         repo
         / "neuroquery_data/data/data-neuroquery_version-1_termcategories.csv"
@@ -733,7 +1019,7 @@ def step_text(args: argparse.Namespace) -> None:
     lexicon = load_anatomy_lexicon(lexicon_path if lexicon_path.exists() else None)
     if args.rewriter == "heuristic":
         logger.warning(
-            "Heuristic rewriter will not write data/processed/rewrite_cache."
+            "Heuristic rewriter will not write the dataset rewrite_cache."
         )
     rewriter = get_rewriter(args.rewriter)
     rewrite_usage_meter = UsageMeter()
@@ -782,7 +1068,7 @@ def step_text(args: argparse.Namespace) -> None:
                 len(unique_pmids),
             )
 
-    rewrite_cache_dir = repo / "data/processed/rewrite_cache"
+    rewrite_cache_dir = processed / "rewrite_cache"
     rewrite_model = str(
         getattr(getattr(rewriter, "client", None), "model", "") or ""
     )
@@ -840,6 +1126,7 @@ def step_text(args: argparse.Namespace) -> None:
     structured_by_key: dict[tuple[int, str, str], object] = {}
     origin_by_key: dict[tuple[int, str, str], str] = {}
     fidelity_failures: list[dict] = []
+    relation_mismatches: list[dict] = []
     n_rewrite_cache_hits = 0
     n_task_title_rejected = 0
     n_task_retries = 0
@@ -853,6 +1140,7 @@ def step_text(args: argparse.Namespace) -> None:
         n_table_rewrites += result.n_table_rewrites
         n_table_name_retries += result.n_table_name_retries
         fidelity_failures.extend(result.fidelity_failures)
+        relation_mismatches.extend(result.relation_mismatches)
         if result.usage_paper and int(result.usage_paper.get("n_calls") or 0) > 0:
             rewrite_usage_meter.add(
                 TokenUsage(
@@ -924,9 +1212,12 @@ def step_text(args: argparse.Namespace) -> None:
         else:
             rejected.append({**record, "reject_reason": reason})
 
-    write_jsonl(out_records, repo / "data/processed/blocks_with_text.jsonl")
-    write_jsonl(rejected, repo / "data/processed/text_rejected.jsonl")
-    write_jsonl(fidelity_failures, repo / "data/processed/fidelity_failures.jsonl")
+    write_jsonl(out_records, processed / "blocks_with_text.jsonl")
+    write_jsonl(rejected, processed / "text_rejected.jsonl")
+    write_jsonl(fidelity_failures, processed / "fidelity_failures.jsonl")
+    write_jsonl(
+        relation_mismatches, processed / "relation_mismatches.jsonl"
+    )
     t2 = time.time()
     logger.info("Text step completed in %s seconds", t2 - t1)
     text_metrics = {
@@ -939,14 +1230,20 @@ def step_text(args: argparse.Namespace) -> None:
         "n_table_rewrites": n_table_rewrites,
         "n_table_name_retries": n_table_name_retries,
         "n_rewrite_cache_hits": n_rewrite_cache_hits,
+        "n_relation_mismatches": len(relation_mismatches),
         "llm_rewrite_paper": rewrite_usage_meter.job("rewrite_paper"),
         "llm_rewrite_table": rewrite_usage_meter.job("rewrite_table"),
         "text_step_time": f"{t2 - t1:.2f} seconds",
     }
-    (repo / "data/processed/text_metrics.json").write_text(
+    (processed / "text_metrics.json").write_text(
         json.dumps(text_metrics, indent=2), encoding="utf-8"
     )
     print(json.dumps(text_metrics, indent=2))
+    _record_step(
+        args,
+        "text",
+        {"rewrite": rewrite_cache_fingerprint(rewriter_kind=args.rewriter)},
+    )
 
 
 def _take_papers_until_blocks(
@@ -1154,10 +1451,11 @@ def assign_splits(
 
 def step_export(args: argparse.Namespace) -> None:
     repo = Path(args.repo_root)
-    records = read_jsonl(repo / "data/processed/blocks_with_text.jsonl")
+    _paths, processed = _bind_dataset(args)
+    records = read_jsonl(processed / "blocks_with_text.jsonl")
     if not records:
         # Allow export from parsed blocks without text during early runs
-        records = read_jsonl(repo / "data/processed/parsed_blocks.jsonl")
+        records = read_jsonl(processed / "parsed_blocks.jsonl")
         for record in records:
             record.setdefault("text", "")
             record.setdefault("text_structured", {})
@@ -1165,7 +1463,7 @@ def step_export(args: argparse.Namespace) -> None:
             record.setdefault("granularity", "effect")
 
     keywords_by_pmid = load_paper_keywords(
-        repo / "data/processed/paper_keywords.jsonl"
+        processed / "paper_keywords.jsonl"
     )
     kept_keywords_by_pmid = {
         pmid: list(row.get("kept_keywords") or [])
@@ -1179,7 +1477,7 @@ def step_export(args: argparse.Namespace) -> None:
     peak_records, nonpeak_records = partition_by_target_role(records)
     write_jsonl(
         nonpeak_records,
-        repo / "data/processed/nonpeak_coordinate_tables.jsonl",
+        processed / "nonpeak_coordinate_tables.jsonl",
     )
     records = peak_records
     records, split_stats = assign_splits(
@@ -1218,6 +1516,9 @@ def step_export(args: argparse.Namespace) -> None:
                 coordinate_space=record.get("coordinate_space") or "unknown",
                 text=record.get("text") or "",
                 text_variants=list(record.get("text_variants") or []),
+                text_variant_candidates=list(
+                    record.get("text_variant_candidates") or []
+                ),
                 fallback_text=fallback_text,
                 text_structured=record.get("text_structured") or {},
                 text_sources=record.get("text_sources") or {},
@@ -1230,7 +1531,7 @@ def step_export(args: argparse.Namespace) -> None:
             ).model_dump()
         )
 
-    jsonl_path = repo / "data/processed/experiment_blocks.jsonl"
+    jsonl_path = processed / "experiment_blocks.jsonl"
     write_jsonl(final, jsonl_path)
 
     # Derive Parquet from JSONL
@@ -1241,23 +1542,24 @@ def step_export(args: argparse.Namespace) -> None:
         "text_structured",
         "text_sources",
         "text_variants",
+        "text_variant_candidates",
         "keywords",
     ):
         if col in df.columns:
             df[col] = df[col].apply(lambda x: json.dumps(x, ensure_ascii=False))
-    parquet_path = repo / "data/processed/experiment_blocks.parquet"
+    parquet_path = processed / "experiment_blocks.parquet"
     df.to_parquet(parquet_path, index=False)
 
     parse_metrics = {}
-    parse_metrics_path = repo / "data/processed/parse_metrics.json"
+    parse_metrics_path = processed / "parse_metrics.json"
     if parse_metrics_path.exists():
         parse_metrics = json.loads(parse_metrics_path.read_text(encoding="utf-8"))
     text_metrics = {}
-    text_metrics_path = repo / "data/processed/text_metrics.json"
+    text_metrics_path = processed / "text_metrics.json"
     if text_metrics_path.exists():
         text_metrics = json.loads(text_metrics_path.read_text(encoding="utf-8"))
     paraphrase_metrics = {}
-    paraphrase_metrics_path = repo / "data/processed/paraphrase_metrics.json"
+    paraphrase_metrics_path = processed / "paraphrase_metrics.json"
     if paraphrase_metrics_path.exists():
         paraphrase_metrics = json.loads(
             paraphrase_metrics_path.read_text(encoding="utf-8")
@@ -1279,10 +1581,11 @@ def step_export(args: argparse.Namespace) -> None:
         "jsonl": str(jsonl_path),
         "parquet": str(parquet_path),
     }
-    (repo / "data/processed/dataset_summary.json").write_text(
+    (processed / "dataset_summary.json").write_text(
         json.dumps(summary, indent=2, default=str), encoding="utf-8"
     )
     print(json.dumps(summary, indent=2, default=str))
+    _record_step(args, "export")
 
 
 def step_paraphrase(args: argparse.Namespace) -> None:
@@ -1293,7 +1596,8 @@ def step_paraphrase(args: argparse.Namespace) -> None:
     """
     started = time.time()
     repo = Path(args.repo_root)
-    source_path = repo / "data/processed/blocks_with_text.jsonl"
+    _paths, processed = _bind_dataset(args)
+    source_path = processed / "blocks_with_text.jsonl"
     rows = read_jsonl(source_path)
     limit = getattr(args, "limit", None)
     if limit is None:
@@ -1310,7 +1614,7 @@ def step_paraphrase(args: argparse.Namespace) -> None:
     usage_meter = UsageMeter()
     updated, stats = paraphrase_blocks_cached(
         selected,
-        cache_dir=repo / "data/processed/paraphrase_cache",
+        cache_dir=processed / "paraphrase_cache",
         provider=provider,
         fingerprint=fingerprint,
         usage_meter=usage_meter,
@@ -1327,13 +1631,17 @@ def step_paraphrase(args: argparse.Namespace) -> None:
         "n_cache_hits": stats.n_cache_hits,
         "n_generated": stats.n_generated,
         "variant_count_histogram": stats.variant_counts,
+        "n_variants_dropped_relation": stats.n_variants_dropped_relation,
+        "n_variants_dropped_phrase": stats.n_variants_dropped_phrase,
+        "n_synonym_variants": stats.n_synonym_variants,
+        "check_counts": getattr(stats, "check_counts", {}),
         "llm_paraphrase_block": usage_meter.job("llm_paraphrase_block"),
         "elapsed_seconds": round(time.time() - started, 2),
         "fingerprint": fingerprint,
         "provider": provider,
         "model": str(getattr(client, "model", "") or ""),
     }
-    (repo / "data/processed/paraphrase_metrics.json").write_text(
+    (processed / "paraphrase_metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
     logger.info(
@@ -1342,11 +1650,22 @@ def step_paraphrase(args: argparse.Namespace) -> None:
         stats.n_cache_hits,
         stats.n_generated,
     )
+    _record_step(args, "paraphrase", {"paraphrase": fingerprint})
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Experiment-block dataset pipeline")
     p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
+    p.add_argument(
+        "--dataset",
+        default="v4_short_query",
+        help="Dataset folder under data/. Writes go to data/<name>/{processed,quarantine}.",
+    )
+    p.add_argument(
+        "--from-dataset",
+        default=None,
+        help="Copy this dataset into --dataset when the destination does not exist yet.",
+    )
     p.add_argument("--neuroquery-tsv", type=Path, default=DEFAULT_NQ)
     p.add_argument("--articles-root", type=Path, default=DEFAULT_ARTICLES)
     p.add_argument(
@@ -1398,7 +1717,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "JSON cache for successful LLM structure hints and miss ids "
-            "(default: data/processed/llm_structure_cache.json). "
+            "(default: data/<dataset>/processed/llm_structure_cache.json). "
             "Delete this file after changing llm_structure prompts."
         ),
     )
@@ -1435,7 +1754,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "JSON cache for LLM coordinate-space results keyed by PMID "
-            "(default: data/processed/llm_coord_space_cache.json). "
+            "(default: data/<dataset>/processed/llm_coord_space_cache.json). "
             "Delete this file after changing coord-space prompts."
         ),
     )
@@ -1504,7 +1823,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "After parse, copy table_inventory.jsonl to this path "
-            "(e.g. data/processed/baselines/table_inventory_before.jsonl)"
+            "(e.g. data/<dataset>/processed/baselines/table_inventory_before.jsonl)"
         ),
     )
     p.add_argument(
@@ -1520,7 +1839,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--parse-diff-out",
         type=Path,
         default=None,
-        help="Output path for --compare-baseline (default: data/processed/parse_diff.json)",
+        help="Output path for --compare-baseline (default: the dataset processed/parse_diff.json)",
     )
     p.add_argument("-v", "--verbose", action="store_true")
     return p

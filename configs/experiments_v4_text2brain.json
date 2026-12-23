@@ -1,0 +1,17 @@
+{
+  "v4_full_encoder_brain_masked_peak_weighted_mse_corr_short_query_paraphrase": {
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "shuffle_train_text": false,
+    "early_stopping_patience": 50,
+    "freeze_encoder": false,
+    "encoder_pooling": "pooler",
+    "weight_decay": 1e-3
+  }
+}

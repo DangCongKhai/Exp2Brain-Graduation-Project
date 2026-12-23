@@ -200,8 +200,14 @@ def test_nested_banner_sections_28516421():
     assert parsed.xyz_groups == [(2, 3, 4)]
     labels = {(b.labels.outer, b.labels.inner) for b in parsed.blocks}
     assert ("TD > ASD", "Happiness > anger") in labels
+    # The autistic-traits correlation is its own analysis, not a TD > ASD map.
+    assert (
+        "Autistic traits (ASD group only)",
+        "Happiness > disappointment",
+    ) in labels
     assert not any(
-        outer and "Autistic traits" in outer for outer, _inner in labels
+        outer == "TD > ASD" and inner and "disappointment" in inner
+        for outer, inner in labels
     )
     for _x, _y, z in parsed.union_coords():
         assert abs(z) < 150
@@ -917,6 +923,34 @@ def test_iter_extracted_tables_reads_table_wrap_foot(tmp_path):
     assert by_id["t0015"]["table_notes"] == ""
 
 
+_JATS_TABLES_XML = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<tables>
+  <table-wrap id="T1">
+    <label>Table 1</label>
+    <caption><p>Regions of significant activation in the SPCH &gt; SIL contrast</p></caption>
+    <table><tr><td>-59, -33, 9</td></tr></table>
+    <table-wrap-foot><p>SPCH &gt; SIL = speech relative to silence.</p></table-wrap-foot>
+  </table-wrap>
+  <table-wrap id="T2">
+    <label>Table 2</label>
+    <caption><p>Attachment only</p></caption>
+  </table-wrap>
+</tables>
+"""
+
+
+def test_iter_extracted_tables_reads_jats_table_wrap(tmp_path):
+    path = tmp_path / "tables.xml"
+    path.write_text(_JATS_TABLES_XML, encoding="utf-8")
+    tables = list(iter_extracted_tables(path))
+    assert [item["table_id"] for item in tables] == ["T1"]
+    assert tables[0]["table_label"] == "Table 1"
+    assert "SPCH > SIL" in (tables[0]["caption"] or "")
+    assert "speech relative to silence" in tables[0]["table_notes"]
+    assert tables[0]["table_element"] is not None
+
+
 def test_extract_table_wrap_notes_truncates():
     from lxml import etree as xml_etree
 
@@ -1468,4 +1502,334 @@ def test_printed_coordinates_are_kept_when_neuroquery_shifted_a_column():
     assert (22.0, -6.0, -34.0) in printed_coords
     assert (-6.0, -6.0, -34.0) not in printed_coords
 
+
+def test_select_extracted_table_prefers_the_id_over_a_repeated_label():
+    from src.tables.parse_blocks import select_extracted_table
+
+    tables = [
+        {"table_id": "T1a", "table_label": "(a)"},
+        {"table_id": "T2a", "table_label": "(a)"},
+    ]
+    selected = select_extracted_table(
+        tables, table_id="T2a", table_name="(a)"
+    )
+    assert selected["table_id"] == "T2a"
+    fallback = select_extracted_table(
+        [{"table_id": "T1", "table_label": "Table 1"}],
+        table_id="missing",
+        table_name="Table 1",
+    )
+    assert fallback["table_id"] == "T1"
+
+
+def test_select_extracted_table_matches_unique_normalized_labels():
+    from src.tables.parse_blocks import select_extracted_table
+
+    nbsp_match = select_extracted_table(
+        [{"table_id": "T1", "table_label": "Table 1"}],
+        table_id="t0005",
+        table_name="Table\xa01",
+    )
+    assert nbsp_match["table_id"] == "T1"
+
+    for xml_label in ("Table 2:", "Table-2", "Table.2"):
+        selected = select_extracted_table(
+            [{"table_id": "T2", "table_label": xml_label}],
+            table_id="t0010",
+            table_name="Table 2",
+        )
+        assert selected["table_id"] == "T2"
+
+    roman_match = select_extracted_table(
+        [{"table_id": "T1", "table_label": "Table I"}],
+        table_id="t0005",
+        table_name="Table 1",
+    )
+    assert roman_match["table_id"] == "T1"
+
+    panel_spelling = select_extracted_table(
+        [{"table_id": "T3", "table_label": "Table 2.B"}],
+        table_id="t0015",
+        table_name="Table 2B",
+    )
+    assert panel_spelling["table_id"] == "T3"
+
+    appendix_match = select_extracted_table(
+        [{"table_id": "T5", "table_label": "Table A 5"}],
+        table_id="t0025",
+        table_name="Table A.5",
+    )
+    assert appendix_match["table_id"] == "T5"
+
+
+def test_select_extracted_table_refuses_ambiguous_or_nearby_labels():
+    from src.tables.parse_blocks import select_extracted_table
+
+    assert (
+        select_extracted_table(
+            [{"table_id": "T3", "table_label": "Table 2a"}],
+            table_id="tbl2",
+            table_name="Table 2",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T3", "table_label": "Table 3"}],
+            table_id="t0015",
+            table_name="Table 3a",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [
+                {"table_id": "T1", "table_label": "Table 1"},
+                {"table_id": "T2", "table_label": "Table 1"},
+            ],
+            table_id="tbl1",
+            table_name="Table 1",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [
+                {"table_id": "T1", "table_label": "Table 1"},
+                {"table_id": "T2", "table_label": "Table 2"},
+                {"table_id": "T3", "table_label": "Table 3"},
+                {"table_id": "T4", "table_label": "Table 5"},
+            ],
+            table_id="t0020",
+            table_name="Table 4",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [
+                {"table_id": "T5", "table_label": "Table 5"},
+                {"table_id": "T6", "table_label": "Table 5"},
+            ],
+            table_id="tbl6",
+            table_name="Table 6",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T1", "table_label": "Table A.1"}],
+            table_id="tbl1",
+            table_name="Table 1",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T1", "table_label": "Table"}],
+            table_id="t0005",
+            table_name="Table 1",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T10", "table_label": "Table 10"}],
+            table_id="t0005",
+            table_name="Table 1",
+        )
+        is None
+    )
+
+
+def _extracted_table(table_id: str, table_label: str) -> dict:
+    return {
+        "table_id": table_id,
+        "table_label": table_label,
+        "table_element": None,
+        "caption": None,
+        "table_notes": "",
+    }
+
+
+def test_two_neuroquery_ids_for_one_xml_table_make_one_parse_job():
+    from src.pipeline import group_ready_rows_for_paper
+
+    jobs = group_ready_rows_for_paper(
+        [
+            {
+                "pmid": 22569101,
+                "pmcid": 3407313,
+                "table_id": "T2",
+                "table_name": "Table 2",
+            },
+            {
+                "pmid": 22569101,
+                "pmcid": 3407313,
+                "table_id": "tbl0010",
+                "table_name": "Table 2",
+            },
+        ],
+        [_extracted_table("T2", "Table 2")],
+    )
+
+    assert len(jobs) == 1
+    assert jobs[0].xml_table_id == "T2"
+    assert jobs[0].unmatched is False
+    assert jobs[0].neuroquery_table_ids == ["T2", "tbl0010"]
+
+
+def test_unmatched_neuroquery_id_stays_a_missing_xml_table():
+    from src.pipeline import group_ready_rows_for_paper
+
+    jobs = group_ready_rows_for_paper(
+        [
+            {
+                "pmid": 1,
+                "pmcid": 2,
+                "table_id": "tbl9",
+                "table_name": "Table 9",
+            }
+        ],
+        [_extracted_table("T1", "Table 1")],
+    )
+
+    assert len(jobs) == 1
+    assert jobs[0].unmatched is True
+    assert jobs[0].xml_table_id == "tbl9"
+    assert jobs[0].neuroquery_table_ids == ["tbl9"]
+
+
+def test_best_neuroquery_listing_prefers_the_parsed_peak_match():
+    from src.pipeline import choose_best_neuroquery_listing
+
+    parsed = ParsedTable(
+        table_id="T3",
+        mode=TableMode.SINGLE_MAP,
+        blocks=[
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=[(46.0, 4.0, 20.0), (-4.0, -46.0, 4.0)],
+            )
+        ],
+    )
+    chosen = choose_best_neuroquery_listing(
+        parsed,
+        [
+            ("T3", {(2.98, 54.0, -46.0), (46.0, 4.0, 20.0)}),
+            ("t0015", {(46.0, 4.0, 20.0), (-4.0, -46.0, 4.0)}),
+        ],
+        xml_table_id="T3",
+    )
+    assert chosen == "t0015"
+
+
+def test_identical_neuroquery_listings_validate_as_one_exact_match():
+    from src.pipeline import choose_best_neuroquery_listing
+
+    peaks = {(-6.0, -101.0, -4.0), (29.0, -76.0, -8.0)}
+    parsed = ParsedTable(
+        table_id="T2",
+        mode=TableMode.SINGLE_MAP,
+        blocks=[
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=sorted(peaks),
+            )
+        ],
+    )
+    chosen = choose_best_neuroquery_listing(
+        parsed,
+        [("T2", peaks), ("tbl0010", peaks)],
+        xml_table_id="T2",
+    )
+    result = reconcile(parsed, peaks)
+    assert chosen == "T2"
+    assert result["status"] == "exact_match"
+
+
+def test_statistic_column_with_contrast_like_values_is_not_a_label_column():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>ROIs</th><th>Vol mm3</th><th>Talairach coord. x y z</th>
+                <th>Side effect</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Precuneus</td><td>569</td><td>4 -60 30</td><td>13.9* (R&gt;L)</td></tr>
+            <tr><td>Cingulate</td><td>412</td><td>4 21 44</td><td>10.8* (R&gt;L)</td></tr>
+            <tr><td>Insula</td><td>300</td><td>46 -31 32</td><td>13.4* (R&gt;L)</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t004")
+    labels = {block.labels.inner for block in parsed.blocks}
+    assert not any(label and "R>L" in label for label in labels)
+    assert not any(label and label[0].isdigit() for label in labels)
+
+
+def test_contrast_banner_with_degrees_of_freedom_cell_still_splits_blocks():
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr><th>Contrasts and regions</th><th colspan="3">Talairach coordinates</th>
+                <th>Volume (mm3)</th><th>Maximum t</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Sequence&gt;Control (all subjects)</td><td></td><td></td><td></td><td></td><td>t(21)</td></tr>
+            <tr><td>Right precuneus (BA7)</td><td>21</td><td>-62</td><td>49</td><td>2698</td><td>6.12</td></tr>
+            <tr><td>Right SMA (BA6)</td><td>24</td><td>-14</td><td>53</td><td>730</td><td>5.29</td></tr>
+            <tr><td>Sequence&gt;Control (Global&gt;Incremental)</td><td></td><td></td><td></td><td></td><td>t(10)</td></tr>
+            <tr><td>Right STG (BA21)</td><td>54</td><td>-22</td><td>-2</td><td>830</td><td>3.84</td></tr>
+          </tbody>
+        </table>
+        """
+    )
+    parsed = parse_table_element(table, table_id="t002")
+    assert parsed.mode == TableMode.LABEL_SPANS_COL
+    assert [block.labels.outer for block in parsed.blocks] == [
+        "Sequence>Control (all subjects)",
+        "Sequence>Control (Global>Incremental)",
+    ]
+    assert [len(block.coordinates) for block in parsed.blocks] == [2, 1]
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_nested_banners_keep_group_headings_24348371():
+    parsed = _parse(24348371, "TA1")
+    assert parsed is not None
+    labels = {(block.labels.outer, block.labels.inner) for block in parsed.blocks}
+    assert labels == {
+        ("EXPERTS", "Chess minus random chess"),
+        ("EXPERTS", "Random chess minus chess"),
+        ("LESS EXPERIENCED PLAYERS", "Random chess minus chess"),
+        ("EXPERT > LESS EXPERIENCED PLAYERS", "Chess minus random chess"),
+        ("EXPERT > LESS EXPERIENCED PLAYERS", "Random chess minus chess"),
+    }
+
+
+@pytest.mark.skipif(not MAPPINGS_OK, reason="pmid/pmcid mappings not present")
+def test_nested_banners_do_not_use_region_names_27670428():
+    parsed = _parse(27670428, "Tab2")
+    assert parsed is not None
+    labels = [(block.labels.outer, block.labels.inner) for block in parsed.blocks]
+    assert labels == [
+        ("EM vs. NC", "EM<NC"),
+        ("CM vs. NC", "CM<NC"),
+        ("MOH + CMvs. NC", "MOH + CM>NC"),
+    ]
+
+
+def test_header_words_that_only_start_like_statistics_do_not_block_labels():
+    from src.tables.classify import _header_blocks_label_column
+
+    assert _header_blocks_label_column("t-contrast") is False
+    assert _header_blocks_label_column("Voxel-based cortical thickness analysis") is False
+    assert _header_blocks_label_column("F value (best>worst blocks)") is True
+    assert _header_blocks_label_column("Vol mm3") is True
 

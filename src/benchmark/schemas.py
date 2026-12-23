@@ -23,7 +23,8 @@ class BenchmarkConfig(BaseModel):
     our_runs: list[str] = Field(default_factory=list)
     our_checkpoint: str = "best-corr"
     baselines: list[str] = Field(default_factory=list)
-    train_maps_glob: str = "data/processed/activation_maps/**/*.npy"
+    train_maps_glob: str = "data/v4_short_query/processed/activation_maps/**/*.npy"
+    brain_mask_path: str = "data/v4_short_query/processed/activation_maps/brain_mask.npy"
     output_dir: str = ""
     official_checkpoint: str = "outputs/external_benchmark/_cache/ngohgia_text2brain/text2brain.safetensors"
     official_bert_dir: str = "allenai/scibert_scivocab_uncased"

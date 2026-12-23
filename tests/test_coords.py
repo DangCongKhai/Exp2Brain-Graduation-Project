@@ -2,6 +2,7 @@
 
 from src.tables.coords import (
     _axis_letter_from_header,
+    extract_all_xyz_from_cells,
     extract_xyz_candidates_from_header_cells,
     extract_xyz_from_cells,
     find_comparison_column,
@@ -11,6 +12,7 @@ from src.tables.coords import (
     normalize_text,
     select_xyz_groups_from_candidates,
     slugify,
+    split_all_xyz_triplets,
     split_xyz_triplet,
     to_float,
     xyz_group_hit_count,
@@ -1034,6 +1036,13 @@ def test_peak_and_zmax_axis_headers_name_one_coordinate():
     assert _axis_letter_from_header("Peak Z Value") is None
     assert _axis_letter_from_header("Z-MAX") is None
     assert _axis_letter_from_header("Max Z") is None
+    assert _axis_letter_from_header("Max z-score") is None
+    assert _axis_letter_from_header("Max Z-stat") is None
+    assert _axis_letter_from_header("Maximum Z") is None
+    assert _axis_letter_from_header("Max Z(mm)") == "z"
+    assert _axis_letter_from_header("Max Z (mm)") == "z"
+    assert _axis_letter_from_header("Maximum Z (mm)") == "z"
+    assert _axis_letter_from_header("MAX Z (mm)") == "z"
     assert _axis_letter_from_header("Z-MAX X (mm)") == "x"
     assert _axis_letter_from_header("Z-MAX Y (mm)") == "y"
     assert _axis_letter_from_header("Z-MAX Z (mm)") == "z"
@@ -1044,6 +1053,259 @@ def test_peak_and_zmax_axis_headers_name_one_coordinate():
     assert extract_xyz_candidates_from_header_cells(header_cells, max_cols=3) == [
         (0, 1, 2)
     ]
+    repeated_peak_headers = [
+        "Region",
+        "Peak x",
+        "Peak y",
+        "Peak z",
+        "t",
+        "Peak x",
+        "Peak y",
+        "Peak z",
+    ]
+    repeated_cells = [
+        {"text": text, "col_index": index, "col_span": 1, "row_span": 1, "row_index": 0}
+        for index, text in enumerate(repeated_peak_headers)
+    ]
+    repeated_groups = extract_xyz_candidates_from_header_cells(
+        repeated_cells, max_cols=len(repeated_peak_headers)
+    )
+    assert (1, 2, 3) in repeated_groups
+    assert (5, 6, 7) in repeated_groups
+
+
+def test_max_z_with_unit_is_the_coordinate_not_the_voxel_column():
+    """Max X/Y/Z (mm) is one coordinate. Voxel # and Max z-score stay out."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Contrast</th>
+              <th>Regions</th>
+              <th>Voxel #</th>
+              <th>Max z-score</th>
+              <th>Max X(mm)</th>
+              <th>Max Y(mm)</th>
+              <th>Max Z(mm)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td></td>
+              <td>Left superior parietal lobule</td>
+              <td>984</td>
+              <td>4.28</td>
+              <td>− 26</td>
+              <td>− 64</td>
+              <td>56</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups == [(4, 5, 6)]
+    parsed = parse_table_element(table, table_id="t0015")
+    assert parsed.union_coords() == {(-26.0, -64.0, 56.0)}
+
+
+def test_short_xyz_header_row_starts_under_the_coordinate_parent():
+    """A short x/y/z row belongs under the one coordinate header above it."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Cluster</th>
+              <th>Size</th>
+              <th colspan="4">MNI coordinate(center of gravity)</th>
+              <th>Tract label</th>
+            </tr>
+            <tr>
+              <th>x</th>
+              <th>y</th>
+              <th>z</th>
+              <th>p-Value</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>#1</td>
+              <td>7439</td>
+              <td>33.4</td>
+              <td>−35.8</td>
+              <td>17.8</td>
+              <td>0.034</td>
+              <td>Inferior longitudinal fasciculus</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(table)
+    assert layout.xyz_groups == [(2, 3, 4)]
+    parsed = parse_table_element(table, table_id="t0020")
+    assert (33.4, -35.8, 17.8) in parsed.union_coords()
+
+    maximum_z_parent = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Region</th>
+              <th>Cluster size</th>
+              <th colspan="4">Maximum Z MNI coordinates</th>
+              <th colspan="2">Pearson r</th>
+            </tr>
+            <tr>
+              <th>x</th>
+              <th>y</th>
+              <th>z</th>
+              <th>MaxZ</th>
+              <th>BP group</th>
+              <th>Control group</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Precuneus</td>
+              <td>1650</td>
+              <td>− 4</td>
+              <td>− 66</td>
+              <td>20</td>
+              <td>4.05</td>
+              <td>− .331</td>
+              <td>.545</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(maximum_z_parent)
+    assert layout.xyz_groups == [(2, 3, 4)]
+    parsed = parse_table_element(maximum_z_parent, table_id="t0015")
+    assert (-4.0, -66.0, 20.0) in parsed.union_coords()
+
+
+def test_short_xyz_row_stays_put_when_two_coordinate_parents_match():
+    """Two coordinate headers can both hold the short row, so do not guess."""
+    from lxml import etree
+
+    from src.tables.classify import extract_thead_metadata
+
+    table = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Region</th>
+              <th colspan="3">Left MNI coordinates</th>
+              <th colspan="3">Right MNI coordinates</th>
+            </tr>
+            <tr>
+              <th>x</th>
+              <th>y</th>
+              <th>z</th>
+            </tr>
+          </thead>
+        </table>
+        """
+    )
+    x_cell = next(
+        cell
+        for cell in extract_thead_metadata(table).header_cells
+        if cell.text == "x"
+    )
+    assert x_cell.col_index == 0
+
+
+def test_coordinate_span_keeps_each_packed_column_except_sd():
+    """Left and right cells under one xyz header are both peaks. SD is not."""
+    from lxml import etree
+
+    from src.tables.classify import analyze_table_layout
+    from src.tables.parse_blocks import parse_table_element
+
+    both_sides = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Region</th>
+              <th colspan="2">Coordinate (x, y, z; in mm)</th>
+              <th>Voxel level (z-score)</th>
+            </tr>
+            <tr>
+              <th></th>
+              <th>LH</th>
+              <th>RH</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Parahippocampal gyrus</td>
+              <td></td>
+              <td>30, −52, −8</td>
+              <td>7.47</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>−26, −52, −10</td>
+              <td></td>
+              <td>5.67</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(both_sides)
+    assert (1, 1, 1) in layout.xyz_groups
+    assert (2, 2, 2) in layout.xyz_groups
+    parsed = parse_table_element(both_sides, table_id="t003")
+    assert (30.0, -52.0, -8.0) in parsed.union_coords()
+    assert (-26.0, -52.0, -10.0) in parsed.union_coords()
+
+    mean_and_sd = etree.fromstring(
+        """
+        <table>
+          <thead>
+            <tr>
+              <th>Structure</th>
+              <th colspan="2">Coordinates (X, Y, Z)</th>
+            </tr>
+            <tr>
+              <th></th>
+              <th>Mean</th>
+              <th>SD</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Left FFG</td>
+              <td>−42, −51, −22</td>
+              <td>0.6, 1.8, 1.1</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+    layout = analyze_table_layout(mean_and_sd)
+    assert layout.xyz_groups == [(1, 1, 1)]
+    parsed = parse_table_element(mean_and_sd, table_id="Tab2")
+    assert (-42.0, -51.0, -22.0) in parsed.union_coords()
+    assert (0.6, 1.8, 1.1) not in parsed.union_coords()
 
 
 def test_select_keeps_axis_groups_beside_a_coordinate_header():
@@ -1081,4 +1343,34 @@ def test_select_keeps_axis_groups_beside_a_coordinate_header():
         header_cells=header_cells,
     )
     assert groups == [(2, 3, 4), (5, 6, 7), (8, 9, 10)]
+
+
+def test_packed_cell_keeps_every_peak_including_a_glued_minus():
+    assert split_all_xyz_triplets("70 −12 −14") == [(70.0, -12.0, -14.0)]
+    assert split_xyz_triplet("70 −12 −14") == (70.0, -12.0, -14.0)
+    assert split_all_xyz_triplets("54 −48 8 48 −56 0 64 −32 −2") == [
+        (54.0, -48.0, 8.0),
+        (48.0, -56.0, 0.0),
+        (64.0, -32.0, -2.0),
+    ]
+    assert split_all_xyz_triplets("−62 −10 −8−42 −10 −4−38 −14 12") == [
+        (-62.0, -10.0, -8.0),
+        (-42.0, -10.0, -4.0),
+        (-38.0, -14.0, 12.0),
+    ]
+    assert extract_all_xyz_from_cells(
+        ["region", "54 −48 8 48 −56 0 64 −32 −2"],
+        [(1, 1, 1)],
+    ) == [
+        (54.0, -48.0, 8.0),
+        (48.0, -56.0, 0.0),
+        (64.0, -32.0, -2.0),
+    ]
+    assert extract_all_xyz_from_cells(["region", "36,10,-22,"], [(1, 1, 1)]) == []
+    assert extract_all_xyz_from_cells(
+        ["region", "+12.0, −55.0, +16.0 (+12, −55, +16)"],
+        [(1, 1, 1)],
+    ) == []
+    assert extract_all_xyz_from_cells(["region", "34.5. −72. −10.5"], [(1, 1, 1)]) == []
+    assert extract_all_xyz_from_cells(["region", "(48,7,26)a"], [(1, 1, 1)]) == []
 

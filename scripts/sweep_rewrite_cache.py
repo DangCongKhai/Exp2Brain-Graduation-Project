@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.dataset_paths import DEFAULT_DATASET_NAME, resolve_dataset_paths
 from src.text.llm_rewrite import join_rewrite_text
 
 
@@ -127,9 +128,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Dry-run or delete rewrite caches with an empty or malformed Call 1 task."
     )
+    parser.add_argument("--dataset", default=DEFAULT_DATASET_NAME)
     parser.add_argument(
         "--cache-dir",
-        default=str(ROOT / "data/processed/rewrite_cache"),
+        default=None,
         help="Directory of per-PMID rewrite JSON files.",
     )
     parser.add_argument(
@@ -139,10 +141,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--report",
-        default=str(ROOT / "data/processed/rewrite_cache_sweep.json"),
+        default=None,
         help="JSON path for the detailed file list.",
     )
     args = parser.parse_args()
+    processed = resolve_dataset_paths(ROOT, args.dataset).processed
+    if args.cache_dir is None:
+        args.cache_dir = str(processed / "rewrite_cache")
+    if args.report is None:
+        args.report = str(processed / "rewrite_cache_sweep.json")
     records = sweep_rewrite_cache(args.cache_dir, delete=args.delete)
     action = "deleted" if args.delete else "would_delete"
     report = build_sweep_report(

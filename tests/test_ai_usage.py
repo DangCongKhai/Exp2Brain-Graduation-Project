@@ -286,7 +286,7 @@ def test_step_export_merges_parse_and_text_metrics(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.pipeline.random.Random.shuffle", lambda self, sequence: None
     )
-    processed = tmp_path / "data" / "processed"
+    processed = tmp_path / "data" / "v4_short_query" / "processed"
     processed.mkdir(parents=True)
     write_jsonl(
         [

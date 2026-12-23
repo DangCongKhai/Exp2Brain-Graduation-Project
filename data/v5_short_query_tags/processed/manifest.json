@@ -1,0 +1,80 @@
+{
+  "dataset": "v5_short_query_tags",
+  "git_commit": "4b96269754e0558a0fd65a32e166b4462c7b6f3c",
+  "steps": {
+    "paraphrase": {
+      "cli": {
+        "repo_root": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project",
+        "dataset": "v5_short_query_tags",
+        "from_dataset": null,
+        "neuroquery_tsv": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/neuroquery_data/data/data-neuroquery_version-1_coordinates.tsv",
+        "articles_root": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050/articles",
+        "step": "paraphrase",
+        "skip_api": false,
+        "force_refresh_mapping": false,
+        "force_rewrite": false,
+        "rewrite_workers": 1,
+        "limit": null,
+        "rewriter": "locally",
+        "llm_structure": false,
+        "llm_structure_cache": null,
+        "llm_provider": null,
+        "llm_coord_space": false,
+        "coord_space_provider": null,
+        "llm_coord_space_cache": null,
+        "coord_space_csv": null,
+        "include_results": false,
+        "paraphrase_provider": "locally",
+        "paraphrase_workers": 1,
+        "force_paraphrase": false,
+        "seed": 42,
+        "keyword_split": false,
+        "test_ratio": 0.1,
+        "val_ratio": 0.15,
+        "snapshot_inventory": null,
+        "compare_baseline": null,
+        "parse_diff_out": null,
+        "verbose": false
+      },
+      "fingerprints": {
+        "paraphrase": "9313634113cd723ddb1d0832be5471a23eaee4840266b47886fc79c30c3e4a4e"
+      }
+    },
+    "export": {
+      "cli": {
+        "repo_root": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project",
+        "dataset": "v5_short_query_tags",
+        "from_dataset": null,
+        "neuroquery_tsv": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/neuroquery_data/data/data-neuroquery_version-1_coordinates.tsv",
+        "articles_root": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050/articles",
+        "step": "export",
+        "skip_api": false,
+        "force_refresh_mapping": false,
+        "force_rewrite": false,
+        "rewrite_workers": 1,
+        "limit": null,
+        "rewriter": "locally",
+        "llm_structure": false,
+        "llm_structure_cache": null,
+        "llm_provider": null,
+        "llm_coord_space": false,
+        "coord_space_provider": null,
+        "llm_coord_space_cache": null,
+        "coord_space_csv": null,
+        "include_results": false,
+        "paraphrase_provider": "locally",
+        "paraphrase_workers": 1,
+        "force_paraphrase": false,
+        "seed": 42,
+        "keyword_split": false,
+        "test_ratio": 0.1,
+        "val_ratio": 0.15,
+        "snapshot_inventory": null,
+        "compare_baseline": null,
+        "parse_diff_out": null,
+        "verbose": false
+      },
+      "fingerprints": {}
+    }
+  }
+}

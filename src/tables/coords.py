@@ -64,6 +64,23 @@ _COORD_DATA_TRIPLET = _TRIPLET.format(
     prefix=r"\s*",
     postfix=r"\s*",
 )
+# Same triple, without ^ and $, so one cell can hold several peaks.
+# A following peak may be glued on by a minus sign ("−8−42").
+_COORD_DATA_TRIPLET_REPEAT = re.compile(
+    r"""(?ix)
+    [\[({{]?
+    \s*(?P<x>"""
+    + _NB_PATTERN
+    + r""")\s*(?:,|;|\s)\s*
+    (?P<y>"""
+    + _NB_PATTERN
+    + r""")\s*(?:,|;|\s)\s*
+    (?P<z>"""
+    + _NB_PATTERN
+    + r""")\s*
+    [])}}]?
+    """
+)
 
 _COMPARISON_KEYWORD = re.compile(
     r"(?i)\b(comparisons?|contrasts?|conditions?|protocols?)\b"
@@ -135,16 +152,64 @@ def to_float(value: str | None) -> float | None:
         return None
 
 
-def split_xyz_triplet(cell: str) -> tuple[float, float, float] | None:
-    found = re.match(_COORD_DATA_TRIPLET, normalize_text(cell))
-    if found is None:
-        return None
+def _triplet_from_match(found: re.Match[str]) -> tuple[float, float, float] | None:
     x = to_float(found.group("x"))
     y = to_float(found.group("y"))
     z = to_float(found.group("z"))
     if x is None or y is None or z is None:
         return None
     return (x, y, z)
+
+
+def split_all_xyz_triplets(cell: str) -> list[tuple[float, float, float]]:
+    """Return every x, y, z triple written in one cell.
+
+    Args:
+        cell (str): A coordinate cell. Several peaks may be separated by
+            spaces, or glued where one z meets the next minus sign.
+
+    Returns:
+        list[tuple[float, float, float]]: Peaks in left-to-right order.
+    """
+    peaks: list[tuple[float, float, float]] = []
+    for found in _COORD_DATA_TRIPLET_REPEAT.finditer(normalize_text(cell)):
+        coord = _triplet_from_match(found)
+        if coord is not None:
+            peaks.append(coord)
+    return peaks
+
+
+def peaks_in_packed_cell(cell: str) -> list[tuple[float, float, float]]:
+    """Return the peaks written in one coordinate cell.
+
+    Several peaks are kept only when the cell contains more than one distinct
+    triple, including a later triple glued on by a minus sign. A single triple
+    is kept only when it is the whole cell. A trailing comma, a repeated
+    parenthetical, or a trailing letter does not become an extra peak.
+
+    Args:
+        cell (str): Text of one packed x, y, z cell.
+
+    Returns:
+        list[tuple[float, float, float]]: Peaks in left-to-right order.
+    """
+    distinct: list[tuple[float, float, float]] = []
+    for coord in split_all_xyz_triplets(cell):
+        if coord not in distinct:
+            distinct.append(coord)
+    if len(distinct) >= 2:
+        return distinct
+    single = split_xyz_triplet(cell)
+    if single is None:
+        return []
+    return [single]
+
+
+def split_xyz_triplet(cell: str) -> tuple[float, float, float] | None:
+    found = re.match(_COORD_DATA_TRIPLET, normalize_text(cell))
+    if found is None:
+        return None
+    return _triplet_from_match(found)
 
 
 def is_coord_header(text: str) -> bool:
@@ -203,6 +268,10 @@ def _axis_letter_from_header(text: str) -> str | None:
         return axis_leaf.group(1).lower()
     if re.match(r"(?i)^(?:z-?max|zmax)$", normalized):
         return None
+    # "Max Z (mm)" names the z coordinate. "Max z-score" and a bare "Max Z"
+    # have no unit, so they stay statistics.
+    if re.match(r"(?i)^max(?:imum)?\s+z\s*\([^)]+\)$", normalized):
+        return "z"
     if _STAT_AXIS_NOISE.search(normalized):
         return None
     if _COORD_HEAD_XYZ.search(normalized):
@@ -219,21 +288,40 @@ def _axis_triplets_from_cells(
 ) -> list[tuple[int, int, int]]:
     """Build x/y/z triplets from axis-labelled cells in one row or span."""
     axis_cells: list[tuple[int, str]] = []
-    peak_axes: dict[str, int] = {}
-    for cell in cells:
+    peak_groups: list[tuple[int, int, int]] = []
+    current_peak: dict[str, int] = {}
+
+    def flush_peak_group() -> None:
+        if (
+            {"x", "y", "z"} <= set(current_peak)
+            and current_peak["x"] < current_peak["y"] < current_peak["z"]
+        ):
+            peak_groups.append(
+                (current_peak["x"], current_peak["y"], current_peak["z"])
+            )
+
+    ordered_cells = sorted(
+        cells,
+        key=lambda cell: int(_cell_value(cell, "col_index") or 0),
+    )
+    for cell in ordered_cells:
         text = _cell_text(cell)
         peak_axis = re.match(
             r"(?i)^peak\s+([xyz])(?:\s*\([^)]*\))?$",
             text,
         )
         if peak_axis is not None:
-            peak_axes[peak_axis.group(1).lower()] = int(
-                _cell_value(cell, "col_index") or 0
-            )
+            letter = peak_axis.group(1).lower()
+            column = int(_cell_value(cell, "col_index") or 0)
+            if letter == "x" and "x" in current_peak:
+                flush_peak_group()
+                current_peak = {}
+            current_peak[letter] = column
         axis = _axis_letter_from_header(text)
         if axis is None:
             continue
         axis_cells.append((int(_cell_value(cell, "col_index") or 0), axis))
+    flush_peak_group()
     axis_cells.sort(key=lambda item: item[0])
     triplets: list[tuple[int, int, int]] = []
     index = 0
@@ -254,9 +342,51 @@ def _axis_triplets_from_cells(
         if y_col is not None and z_col is not None:
             triplets.append((col_index, y_col, z_col))
         index += 1
-    if {"x", "y", "z"} <= set(peak_axes) and peak_axes["x"] < peak_axes["y"] < peak_axes["z"]:
-        triplets.append((peak_axes["x"], peak_axes["y"], peak_axes["z"]))
+    for peak_group in peak_groups:
+        if peak_group not in triplets:
+            triplets.append(peak_group)
     return triplets
+
+
+_STAT_PACKED_COLUMN = re.compile(
+    r"(?i)\b("
+    r"sd|s\.d\.|std\.?|standard\s+deviation|"
+    r"voxel|voxels|volume|cluster|size|"
+    r"t-?value|t-?score|z-?score|p-?value|peak\s*z"
+    r")\b"
+)
+
+
+def _packed_column_is_statistic(
+    cells_by_row: dict[int, list[HeaderCellDict | Any]],
+    row_indices: Sequence[int],
+    parent_row: int,
+    column: int,
+) -> bool:
+    """True when the leaf under ``column`` is a statistic, not a coordinate.
+
+    A header such as "Coordinates (x, y, z)" can span both the mean and the
+    standard deviation. The mean column is a peak. The SD column is not.
+
+    Args:
+        cells_by_row: Header cells grouped by row index.
+        row_indices: Row indexes in the header.
+        parent_row: Row of the spanning coordinate header.
+        column: Column to test.
+
+    Returns:
+        bool: Whether a single-column leaf names a statistic.
+    """
+    for row_index in row_indices:
+        if row_index <= parent_row:
+            continue
+        for cell in cells_by_row.get(row_index, []):
+            start, end = _cell_range(cell)
+            if start != column or end != column:
+                continue
+            if _STAT_PACKED_COLUMN.search(_cell_text(cell)):
+                return True
+    return False
 
 
 def _packed_and_split_candidates(
@@ -437,9 +567,18 @@ def extract_xyz_candidates_from_header_cells(
             if not text or not is_coord_header(text):
                 continue
             start, end = _cell_range(cell)
-            # Case B: header already names xyz.
+            # Case B: header already names xyz. Each column of the span can
+            # be its own packed triple (left and right). A statistic leaf
+            # under the span, such as SD, is not a coordinate column.
             if _COORD_HEAD_XYZ.search(text):
-                candidates.extend(_packed_and_split_candidates(start, end))
+                for column in range(start, end + 1):
+                    if _packed_column_is_statistic(
+                        cells_by_row, row_indices, row_index, column
+                    ):
+                        continue
+                    candidates.append((column, column, column))
+                if end >= start + 2:
+                    candidates.append((start, start + 1, start + 2))
                 continue
             # Case C: coord span without xyz — look only at rows below.
             descendants = _descendant_cells_in_span(
@@ -775,33 +914,53 @@ def is_plausible_brain_coord(coord: tuple[float, float, float]) -> bool:
     return True
 
 
-def extract_xyz_from_cells(
+def extract_xyz_list_from_cells(
     cells: Sequence[str],
     xyz_group: tuple[int, int, int],
-) -> tuple[float, float, float] | None:
-    """Extract x,y,z from a row given one (x,y,z) column-index group.
+) -> list[tuple[float, float, float]]:
+    """Extract every peak in one (x, y, z) column group.
 
-    If all three indices are equal, treat that cell as an x,y,z triplet string.
+    A packed group (the same column three times) can hold several triples
+    in that one cell. Split columns still yield at most one peak.
+
+    Args:
+        cells (Sequence[str]): One body row.
+        xyz_group (tuple[int, int, int]): Column indexes for x, y, and z.
+
+    Returns:
+        list[tuple[float, float, float]]: Plausible peaks, in cell order.
     """
     xi, yi, zi = xyz_group
     if min(xi, yi, zi) < 0:
-        return None
+        return []
     if xi == yi == zi:
         if xi >= len(cells):
-            return None
-        coord = split_xyz_triplet(cells[xi])
+            return []
+        coords = peaks_in_packed_cell(cells[xi])
     else:
         if max(xi, yi, zi) >= len(cells):
-            return None
+            return []
         x = to_float(cells[xi])
         y = to_float(cells[yi])
         z = to_float(cells[zi])
         if x is None or y is None or z is None:
-            return None
-        coord = (x, y, z)
-    if coord is None or not is_plausible_brain_coord(coord):
+            return []
+        coords = [(x, y, z)]
+    return [coord for coord in coords if is_plausible_brain_coord(coord)]
+
+
+def extract_xyz_from_cells(
+    cells: Sequence[str],
+    xyz_group: tuple[int, int, int],
+) -> tuple[float, float, float] | None:
+    """Extract the first x,y,z from a row given one column-index group.
+
+    If all three indices are equal, treat that cell as an x,y,z triplet string.
+    """
+    peaks = extract_xyz_list_from_cells(cells, xyz_group)
+    if not peaks:
         return None
-    return coord
+    return peaks[0]
 
 
 _SIDE_TOKEN = re.compile(r"(?i)^(l|r|lh|rh|left|right)$")
@@ -851,21 +1010,8 @@ def extract_all_xyz_from_cells(
         found.append(coord)
 
     for group in xyz_groups:
-        _add(extract_xyz_from_cells(cell_list, group))
-
-    # Only scan numeric runs when header groups produced nothing
-    # if not found:
-    #     print("No xyz groups found, scanning numeric runs")
-    #     for i in range(len(cell_list) - 2):
-    #         x = to_float(cell_list[i])
-    #         y = to_float(cell_list[i + 1])
-    #         z = to_float(cell_list[i + 2])
-    #         if x is None or y is None or z is None:
-    #             continue
-    #         coord = (x, y, z)
-    #         if is_plausible_brain_coord(coord):
-    #             _add(coord)
-
+        for coord in extract_xyz_list_from_cells(cell_list, group):
+            _add(coord)
     return found
 
 

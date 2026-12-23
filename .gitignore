@@ -13,6 +13,7 @@ wheels/
 # Raw corpora (not shipped with this repo)
 neuroquery_data/
 pubget_data/
+papers_data/
 nilearn_cache/
 
 
@@ -26,31 +27,31 @@ nilearn_cache/
 # Training run artifacts (checkpoints, CSV logs)
 outputs/
 
-# Pipeline intermediates. Keep mappings + the exported training table.
-data/quarantine/
-data/processed/activation_maps/
-data/processed/baselines/
-data/processed/blocks_with_text.jsonl
-data/processed/llm_coord_space_cache.json
-data/processed/llm_structure_cache.json
-data/processed/methods_cache/
-data/processed/neuroquery_coords_clean.jsonl
-data/processed/paper_keywords.jsonl
-data/processed/parse_diff.json
-data/processed/parse_metrics.json
-data/processed/parsed_blocks.jsonl
-data/processed/quarantine_summary.jsonl
-data/processed/rewrite_cache/
-data/processed/rewrite_cache_sweep.json
-data/processed/table_inventory.jsonl
-data/processed/text_metrics.json
-data/processed/text_rejected.jsonl
-data/processed/work_queue.jsonl
-data/processed/fidelity_failures.jsonl
-data/processed/nonpeak_coordinate_tables.jsonl
+# Pipeline intermediates. Keep mappings, dataset summaries, and manifests.
 data/external/
-data/processed/paraphrase_cache/
-data/processed/paraphrase_metrics.json
+data/*/quarantine/
+data/*/processed/activation_maps/
+data/*/processed/baselines/
+data/*/processed/blocks_with_text.jsonl
+data/*/processed/llm_coord_space_cache.json
+data/*/processed/llm_structure_cache.json
+data/*/processed/methods_cache/
+data/*/processed/neuroquery_coords_clean.jsonl
+data/*/processed/paper_keywords.jsonl
+data/*/processed/parse_diff.json
+data/*/processed/parse_metrics.json
+data/*/processed/parsed_blocks.jsonl
+data/*/processed/quarantine_summary.jsonl
+data/*/processed/rewrite_cache/
+data/*/processed/rewrite_cache_sweep.json
+data/*/processed/table_inventory.jsonl
+data/*/processed/text_metrics.json
+data/*/processed/text_rejected.jsonl
+data/*/processed/work_queue.jsonl
+data/*/processed/fidelity_failures.jsonl
+data/*/processed/nonpeak_coordinate_tables.jsonl
+data/*/processed/paraphrase_cache/
+data/*/processed/paraphrase_metrics.json
 
 
 # Ignore log

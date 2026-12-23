@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class TrainConfig(BaseModel):
@@ -27,6 +27,8 @@ class TrainConfig(BaseModel):
     peak_weight: float = 10.0
     corr_weight: float = Field(default=0.01, ge=0.0)
     use_text_variants: bool = False
+    text_variant_checks: list[str] = Field(default_factory=lambda: ["ok"])
+    dataset: str = ""
     output_activation: Literal["none", "sigmoid", "relu"] = "none"
     output_batchnorm: bool = True
     experiment_name: str = "default"
@@ -41,10 +43,67 @@ class TrainConfig(BaseModel):
     input_text_mode: Literal["original", "title-only"] = Field(
         default="original", description="Text used for the training split only."
     )
+    shuffle_train_text: bool = False
+    whole_word_mask_probability: float = Field(default=0.0, ge=0.0, lt=1.0)
     experiment_blocks_path: str = "data/processed/experiment_blocks.jsonl"
     activation_index_path: str = "data/processed/activation_maps/index.jsonl"
     activation_maps_root: str = "data/processed/activation_maps"
     brain_mask_path: str = "data/processed/activation_maps/brain_mask.npy"
+
+    @field_validator("text_variant_checks")
+    @classmethod
+    def reject_meaning_changing_checks(cls, checks: list[str]) -> list[str]:
+        """Keep paraphrases that reverse or invent the contrast out of training.
+
+        Args:
+            checks (list[str]): Check tags the training step may sample.
+
+        Returns:
+            list[str]: The same tags when none of them change the claimed relation.
+        """
+        blocked = sorted(set(checks) & MEANING_CHANGING_TEXT_VARIANT_CHECKS)
+        if blocked:
+            raise ValueError(
+                "text_variant_checks cannot include meaning-changing tags: "
+                + ", ".join(blocked)
+            )
+        return checks
+
+    @model_validator(mode="after")
+    def derive_paths_from_dataset(self) -> TrainConfig:
+        """Fill data paths from ``dataset`` unless a custom path was set.
+
+        Returns:
+            TrainConfig: Config whose default processed paths point at the dataset.
+        """
+        if not self.dataset:
+            return self
+        for field_name, suffix in _DATASET_PATH_SUFFIXES.items():
+            current = getattr(self, field_name)
+            legacy = f"data/processed/{suffix}"
+            derived = f"data/{self.dataset}/processed/{suffix}"
+            if current in {legacy, derived}:
+                object.__setattr__(self, field_name, derived)
+        return self
+
+
+MEANING_CHANGING_TEXT_VARIANT_CHECKS = frozenset(
+    {
+        "direction_flipped",
+        "vs_gained_direction",
+        "association_sign",
+        "main_effect",
+        "association",
+        "connectivity",
+        "seed",
+    }
+)
+_DATASET_PATH_SUFFIXES = {
+    "experiment_blocks_path": "experiment_blocks.jsonl",
+    "activation_index_path": "activation_maps/index.jsonl",
+    "activation_maps_root": "activation_maps",
+    "brain_mask_path": "activation_maps/brain_mask.npy",
+}
 
 
 def load_train_config(path: Path | str) -> TrainConfig:
@@ -73,6 +132,12 @@ def merge_train_config(
     base: TrainConfig, overlay: dict[str, Any], experiment_name: str
 ) -> TrainConfig:
     payload = base.model_dump()
+    new_dataset = overlay.get("dataset")
+    if new_dataset and new_dataset != base.dataset:
+        for field_name, suffix in _DATASET_PATH_SUFFIXES.items():
+            derived_from_base = f"data/{base.dataset}/processed/{suffix}"
+            if field_name not in overlay and payload.get(field_name) == derived_from_base:
+                payload.pop(field_name)
     payload.update(overlay)
     payload["experiment_name"] = experiment_name
     return TrainConfig.model_validate(payload)
