@@ -11,7 +11,7 @@ import shutil
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -40,6 +40,7 @@ from src.schemas import (
     BlockTextBundle,
     ExperimentBlockRecord,
     PaperTextBundle,
+    ParsedTable,
     ValidationStatus,
 )
 from src.tables.coords import detect_coordinate_space, reported_coordinate_space
@@ -108,50 +109,86 @@ def _resolve_provider(args: argparse.Namespace, keyword: str) -> str:
             return "locally"
     return "gemini"
 
-def choose_xml_table_owner(
-    claimant_table_ids: list[str],
-    xml_table_id: str,
-) -> str:
-    """Keep the NeuroQuery row whose id already equals the XML table id.
+class XmlTableParseJob(BaseModel):
+    """One unique XML table, or one unmatched NeuroQuery row."""
+
+    pmid: int
+    pmcid: int
+    xml_table_id: str
+    table_name: str | None = None
+    unmatched: bool = False
+    neuroquery_table_ids: list[str] = Field(default_factory=list)
+    neuroquery_rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def group_ready_rows_for_paper(
+    ready_items: list[dict[str, Any]],
+    extracted_tables: Sequence[dict[str, Any]],
+) -> list[XmlTableParseJob]:
+    """Group one paper's NeuroQuery rows onto unique XML tables.
 
     Args:
-        claimant_table_ids (list[str]): NeuroQuery ids that selected one XML table.
-        xml_table_id (str): Matched XML table id.
+        ready_items (list[dict[str, Any]]): Ready work-queue rows for one paper.
+        extracted_tables (Sequence[dict[str, Any]]): Tables from that paper XML.
 
     Returns:
-        str: Owner NeuroQuery table id.
+        list[XmlTableParseJob]: One job per matched XML table, then unmatched rows.
     """
-    for claimant_table_id in claimant_table_ids:
-        if claimant_table_id == xml_table_id:
-            return claimant_table_id
-    return claimant_table_ids[0]
+    claims: dict[str, list[dict[str, Any]]] = {}
+    xml_order: list[str] = []
+    xml_labels: dict[str, str | None] = {}
+    unmatched_jobs: list[XmlTableParseJob] = []
+
+    for item in ready_items:
+        matched = select_extracted_table(
+            extracted_tables,
+            table_id=str(item["table_id"]),
+            table_name=item.get("table_name"),
+        )
+        if matched is None:
+            unmatched_jobs.append(
+                XmlTableParseJob(
+                    pmid=int(item["pmid"]),
+                    pmcid=int(item["pmcid"]),
+                    xml_table_id=str(item["table_id"]),
+                    table_name=item.get("table_name"),
+                    unmatched=True,
+                    neuroquery_table_ids=[str(item["table_id"])],
+                    neuroquery_rows=[item],
+                )
+            )
+            continue
+        xml_table_id = str(matched["table_id"])
+        if xml_table_id not in claims:
+            claims[xml_table_id] = []
+            xml_order.append(xml_table_id)
+            xml_labels[xml_table_id] = matched.get("table_label")
+        claims[xml_table_id].append(item)
+
+    jobs: list[XmlTableParseJob] = []
+    for xml_table_id in xml_order:
+        rows = claims[xml_table_id]
+        jobs.append(
+            XmlTableParseJob(
+                pmid=int(rows[0]["pmid"]),
+                pmcid=int(rows[0]["pmcid"]),
+                xml_table_id=xml_table_id,
+                table_name=xml_labels.get(xml_table_id) or rows[0].get("table_name"),
+                unmatched=False,
+                neuroquery_table_ids=[str(row["table_id"]) for row in rows],
+                neuroquery_rows=rows,
+            )
+        )
+    jobs.extend(unmatched_jobs)
+    return jobs
 
 
-def duplicate_claim_status(
-    expected: set,
-    owner_expected: set,
-) -> str:
-    """Classify a skipped duplicate NeuroQuery table.
-
-    Args:
-        expected (set): Peaks for the skipped NeuroQuery table.
-        owner_expected (set): Peaks for the kept owner table.
-
-    Returns:
-        str: ``duplicate_table`` when the peak sets match, otherwise
-        ``duplicate_id_conflict``.
-    """
-    if expected == owner_expected:
-        return "duplicate_table"
-    return "duplicate_id_conflict"
-
-
-def build_xml_table_owners(
+def build_xml_table_parse_jobs(
     ready_items: list[dict[str, Any]],
     path_index: dict[str, dict[str, str]],
     repo_root: Path,
-) -> dict[tuple[int, str], str]:
-    """Map each contested XML table to the NeuroQuery id that should keep it.
+) -> list[XmlTableParseJob]:
+    """Build unique XML-table parse jobs from ready NeuroQuery rows.
 
     Args:
         ready_items (list[dict[str, Any]]): Ready work-queue rows.
@@ -159,16 +196,20 @@ def build_xml_table_owners(
         repo_root (Path): Repository root.
 
     Returns:
-        dict[tuple[int, str], str]: ``(pmid, xml_table_id)`` to owner table id
-        for XML tables claimed by more than one NeuroQuery row.
+        list[XmlTableParseJob]: Parse jobs in first-seen paper order.
     """
-    xml_claims: dict[tuple[int, str], list[str]] = defaultdict(list)
-    extracted_tables_by_pmcid: dict[int, list[dict[str, Any]]] = {}
-
+    rows_by_paper: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    paper_order: list[tuple[int, int]] = []
     for item in ready_items:
-        pmid = int(item["pmid"])
-        pmcid = int(item["pmcid"])
-        table_id = str(item["table_id"])
+        paper_key = (int(item["pmid"]), int(item["pmcid"]))
+        if paper_key not in rows_by_paper:
+            rows_by_paper[paper_key] = []
+            paper_order.append(paper_key)
+        rows_by_paper[paper_key].append(item)
+
+    jobs: list[XmlTableParseJob] = []
+    extracted_tables_by_pmcid: dict[int, list[dict[str, Any]]] = {}
+    for pmid, pmcid in paper_order:
         if pmcid not in extracted_tables_by_pmcid:
             _article_xml, tables_xml = resolve_article_paths(
                 pmcid, path_index, repo_root=repo_root
@@ -179,23 +220,59 @@ def build_xml_table_owners(
                 extracted_tables_by_pmcid[pmcid] = list(
                     iter_extracted_tables(tables_xml)
                 )
-        matched = select_extracted_table(
-            extracted_tables_by_pmcid[pmcid],
-            table_id=table_id,
-            table_name=item.get("table_name"),
+        jobs.extend(
+            group_ready_rows_for_paper(
+                rows_by_paper[(pmid, pmcid)],
+                extracted_tables_by_pmcid[pmcid],
+            )
         )
-        if matched is None:
-            continue
-        xml_claims[(pmid, str(matched["table_id"]))].append(table_id)
+    return jobs
 
-    owners: dict[tuple[int, str], str] = {}
-    for claim_key, claimant_table_ids in xml_claims.items():
-        if len(claimant_table_ids) < 2:
-            continue
-        owners[claim_key] = choose_xml_table_owner(
-            claimant_table_ids, claim_key[1]
+
+def choose_best_neuroquery_listing(
+    parsed: ParsedTable | None,
+    listings: list[tuple[str, set]],
+    xml_table_id: str,
+) -> str:
+    """Pick the NeuroQuery listing whose peaks best match the parsed table.
+
+    Args:
+        parsed (ParsedTable | None): Parsed XML table, if parsing succeeded.
+        listings (list[tuple[str, set]]): ``(neuroquery_table_id, peaks)`` pairs.
+        xml_table_id (str): XML table id used as a tie breaker.
+
+    Returns:
+        str: Chosen NeuroQuery table id.
+    """
+    if not listings:
+        raise ValueError("At least one NeuroQuery listing is required")
+
+    def listing_rank(listing: tuple[str, set]) -> tuple[int, int, int, str]:
+        neuroquery_table_id, expected = listing
+        result = reconcile(parsed, expected)
+        exact_rank = (
+            0 if result["status"] == ValidationStatus.EXACT_MATCH.value else 1
         )
-    return owners
+        peak_delta = len(result.get("missing") or []) + len(result.get("extra") or [])
+        xml_id_rank = 0 if neuroquery_table_id == xml_table_id else 1
+        return (exact_rank, peak_delta, xml_id_rank, neuroquery_table_id)
+
+    return min(listings, key=listing_rank)[0]
+
+
+def parser_trusted_lookup_id(
+    *,
+    pmid: int,
+    xml_table_id: str,
+    neuroquery_table_id: str,
+    trusted_tables: frozenset[tuple[int, str]],
+) -> str:
+    """Return the table id that should be checked against the trusted list."""
+    if (pmid, xml_table_id) in trusted_tables:
+        return xml_table_id
+    if (pmid, neuroquery_table_id) in trusted_tables:
+        return neuroquery_table_id
+    return xml_table_id
 
 
 def _construct_coordinate_space_path(repo: Path, args: argparse.Namespace) -> Path:
@@ -396,8 +473,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     parsed_records = []
 
     ready = [item for item in work_queue if item.get("status") == "ready"]
+    parse_jobs = build_xml_table_parse_jobs(ready, path_index, repo)
     if args.limit:
-        ready = ready[: args.limit]
+        parse_jobs = parse_jobs[: args.limit]
 
     status_counts: Counter[str] = Counter()
     mode_counts: Counter[str] = Counter()
@@ -447,76 +525,34 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     csv_path = _construct_coordinate_space_path(repo, args)
     csv_spaces = load_pubget_coordinate_spaces(csv_path)
     logger.info("Loaded %d pubget coordinate spaces from %s", len(csv_spaces), csv_path)
-    xml_table_owners = build_xml_table_owners(ready, path_index, repo)
-    with tqdm(ready) as tables_pbar:
-        for item in tables_pbar:
-            pmid = int(item["pmid"])
-            pmcid = int(item["pmcid"])
-            table_id = str(item["table_id"])
+    with tqdm(parse_jobs) as tables_pbar:
+        for job in tables_pbar:
+            pmid = job.pmid
+            pmcid = job.pmcid
+            table_id = job.xml_table_id
             tables_pbar.set_description(f"Processing pmid={pmid},table_id={table_id}")
             article_xml, tables_xml = resolve_article_paths(
                 pmcid, path_index, repo_root=repo
             )
-            expected = expected_index.get((pmid, table_id), set())
-            if tables_xml is not None:
-                matched_for_claim = select_extracted_table(
-                    iter_extracted_tables(tables_xml),
-                    table_id=table_id,
-                    table_name=item.get("table_name"),
+            listings = [
+                (
+                    neuroquery_table_id,
+                    expected_index.get((pmid, neuroquery_table_id), set()),
                 )
-                if matched_for_claim is not None:
-                    owner_table_id = xml_table_owners.get(
-                        (pmid, str(matched_for_claim["table_id"]))
-                    )
-                    if owner_table_id is not None and owner_table_id != table_id:
-                        owner_expected = expected_index.get(
-                            (pmid, owner_table_id), set()
-                        )
-                        skip_status = duplicate_claim_status(
-                            expected, owner_expected
-                        )
-                        status_counts[skip_status] += 1
-                        inv_row = {
-                            "pmid": pmid,
-                            "pmcid": pmcid,
-                            "table_id": table_id,
-                            "table_name": item.get("table_name"),
-                            "validation_status": skip_status,
-                            "table_mode": None,
-                            "n_blocks": 0,
-                            "n_expected": len(expected),
-                            "n_parsed": 0,
-                            "n_missing": len(expected),
-                            "n_extra": 0,
-                            "comparison_cols": None,
-                            "xyz_groups": None,
-                        }
-                        inventory.append(inv_row)
-                        quarantine_summary.append(
-                            {
-                                **inv_row,
-                                "failure_reason": skip_status,
-                                "owner_table_id": owner_table_id,
-                            }
-                        )
-                        if skip_status == "duplicate_id_conflict":
-                            write_quarantine(
-                                quarantine_dir,
-                                pmid=pmid,
-                                table_id=table_id,
-                                tables_xml=tables_xml,
-                                parsed=None,
-                                result={
-                                    "status": skip_status,
-                                    "parsed": set(),
-                                    "expected": expected,
-                                    "missing": sorted(expected),
-                                    "extra": [],
-                                    "n_blocks": 0,
-                                    "mode": None,
-                                },
-                            )
-                        continue
+                for neuroquery_table_id in job.neuroquery_table_ids
+            ]
+            neuroquery_table_id = choose_best_neuroquery_listing(
+                None, listings, xml_table_id=table_id
+            )
+            expected = expected_index.get((pmid, neuroquery_table_id), set())
+            chosen_row = next(
+                (
+                    row
+                    for row in job.neuroquery_rows
+                    if str(row["table_id"]) == neuroquery_table_id
+                ),
+                job.neuroquery_rows[0],
+            )
 
             parsed = None
             skip_quarantine_rewrite = False
@@ -524,19 +560,19 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             debug_structure_hint: dict | None = None
             debug_structure_source: str | None = None
             try:
-                if tables_xml is None:
+                if tables_xml is None or job.unmatched:
                     result = reconcile(None, expected)
                     result["status"] = ValidationStatus.NO_TABLE_IN_XML.value
                 else:
                     matched_table_element = None
                     matched_table_id = table_id
-                    matched_table_label = None
+                    matched_table_label = job.table_name
                     matched_caption = None
                     matched_table_notes = ""
                     matched = select_extracted_table(
                         iter_extracted_tables(tables_xml),
                         table_id=table_id,
-                        table_name=item.get("table_name"),
+                        table_name=job.table_name,
                     )
                     if matched is not None:
                         matched_table_element = matched["table_element"]
@@ -553,12 +589,29 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             coordinate_space_hint=csv_spaces.get(pmcid),
                         )
 
+                    neuroquery_table_id = choose_best_neuroquery_listing(
+                        parsed, listings, xml_table_id=table_id
+                    )
+                    expected = expected_index.get((pmid, neuroquery_table_id), set())
+                    chosen_row = next(
+                        (
+                            row
+                            for row in job.neuroquery_rows
+                            if str(row["table_id"]) == neuroquery_table_id
+                        ),
+                        job.neuroquery_rows[0],
+                    )
                     result = reconcile(parsed, expected)
                     result = apply_parser_trusted_override(
                         result,
                         parsed,
                         pmid=pmid,
-                        table_id=table_id,
+                        table_id=parser_trusted_lookup_id(
+                            pmid=pmid,
+                            xml_table_id=table_id,
+                            neuroquery_table_id=neuroquery_table_id,
+                            trusted_tables=parser_trusted_tables,
+                        ),
                         trusted_tables=parser_trusted_tables,
                     )
                     if (
@@ -613,6 +666,20 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                                     table_notes=matched_table_notes,
                                     structure_hint=hint,
                                     coordinate_space_hint=csv_spaces.get(pmcid),
+                                )
+                                neuroquery_table_id = choose_best_neuroquery_listing(
+                                    parsed, listings, xml_table_id=table_id
+                                )
+                                expected = expected_index.get(
+                                    (pmid, neuroquery_table_id), set()
+                                )
+                                chosen_row = next(
+                                    (
+                                        row
+                                        for row in job.neuroquery_rows
+                                        if str(row["table_id"]) == neuroquery_table_id
+                                    ),
+                                    job.neuroquery_rows[0],
                                 )
                                 result = reconcile(parsed, expected)
                                 if (
@@ -731,7 +798,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 "pmid": pmid,
                 "pmcid": pmcid,
                 "table_id": table_id,
-                "table_name": item.get("table_name"),
+                "table_name": job.table_name or chosen_row.get("table_name"),
+                "neuroquery_table_id": neuroquery_table_id,
+                "neuroquery_table_ids": job.neuroquery_table_ids,
                 "validation_status": result["status"],
                 "table_mode": result.get("mode"),
                 "n_blocks": result.get("n_blocks", 0),
@@ -771,7 +840,8 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                             pmid=pmid,
                             pmcid=pmcid,
                             table_id=table_id,
-                            table_name=item.get("table_name")
+                            table_name=job.table_name
+                            or chosen_row.get("table_name")
                             or (parsed.table_label if parsed else None),
                             table_mode=(parsed.mode.value if parsed else None),
                             block_id="nq_table_fallback",
@@ -791,6 +861,11 @@ def step_parse_validate(args: argparse.Namespace) -> None:
             clear_quarantine_entry(
                 quarantine_dir, pmid=pmid, table_id=table_id
             )
+            for alias_table_id in job.neuroquery_table_ids:
+                if alias_table_id != table_id:
+                    clear_quarantine_entry(
+                        quarantine_dir, pmid=pmid, table_id=alias_table_id
+                    )
             assert parsed is not None
             for block in parsed.blocks:
                 parsed_records.append(
@@ -798,7 +873,9 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                         pmid=pmid,
                         pmcid=pmcid,
                         table_id=table_id,
-                        table_name=item.get("table_name") or parsed.table_label,
+                        table_name=job.table_name
+                        or chosen_row.get("table_name")
+                        or parsed.table_label,
                         table_mode=parsed.mode.value,
                         block_id=block.block_id,
                         block_labels=block.labels.model_dump(),

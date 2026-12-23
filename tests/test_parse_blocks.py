@@ -1642,17 +1642,112 @@ def test_select_extracted_table_refuses_ambiguous_or_nearby_labels():
     )
 
 
-def test_duplicate_xml_claim_keeps_the_exact_id_row():
-    from src.pipeline import choose_xml_table_owner, duplicate_claim_status
+def _extracted_table(table_id: str, table_label: str) -> dict:
+    return {
+        "table_id": table_id,
+        "table_label": table_label,
+        "table_element": None,
+        "caption": None,
+        "table_notes": "",
+    }
 
-    owner = choose_xml_table_owner(["t0005", "T1"], "T1")
-    assert owner == "T1"
-    assert duplicate_claim_status({(1.0, 2.0, 3.0)}, {(1.0, 2.0, 3.0)}) == (
-        "duplicate_table"
+
+def test_two_neuroquery_ids_for_one_xml_table_make_one_parse_job():
+    from src.pipeline import group_ready_rows_for_paper
+
+    jobs = group_ready_rows_for_paper(
+        [
+            {
+                "pmid": 22569101,
+                "pmcid": 3407313,
+                "table_id": "T2",
+                "table_name": "Table 2",
+            },
+            {
+                "pmid": 22569101,
+                "pmcid": 3407313,
+                "table_id": "tbl0010",
+                "table_name": "Table 2",
+            },
+        ],
+        [_extracted_table("T2", "Table 2")],
     )
-    assert duplicate_claim_status({(1.0, 2.0, 3.0)}, {(4.0, 5.0, 6.0)}) == (
-        "duplicate_id_conflict"
+
+    assert len(jobs) == 1
+    assert jobs[0].xml_table_id == "T2"
+    assert jobs[0].unmatched is False
+    assert jobs[0].neuroquery_table_ids == ["T2", "tbl0010"]
+
+
+def test_unmatched_neuroquery_id_stays_a_missing_xml_table():
+    from src.pipeline import group_ready_rows_for_paper
+
+    jobs = group_ready_rows_for_paper(
+        [
+            {
+                "pmid": 1,
+                "pmcid": 2,
+                "table_id": "tbl9",
+                "table_name": "Table 9",
+            }
+        ],
+        [_extracted_table("T1", "Table 1")],
     )
+
+    assert len(jobs) == 1
+    assert jobs[0].unmatched is True
+    assert jobs[0].xml_table_id == "tbl9"
+    assert jobs[0].neuroquery_table_ids == ["tbl9"]
+
+
+def test_best_neuroquery_listing_prefers_the_parsed_peak_match():
+    from src.pipeline import choose_best_neuroquery_listing
+
+    parsed = ParsedTable(
+        table_id="T3",
+        mode=TableMode.SINGLE_MAP,
+        blocks=[
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=[(46.0, 4.0, 20.0), (-4.0, -46.0, 4.0)],
+            )
+        ],
+    )
+    chosen = choose_best_neuroquery_listing(
+        parsed,
+        [
+            ("T3", {(2.98, 54.0, -46.0), (46.0, 4.0, 20.0)}),
+            ("t0015", {(46.0, 4.0, 20.0), (-4.0, -46.0, 4.0)}),
+        ],
+        xml_table_id="T3",
+    )
+    assert chosen == "t0015"
+
+
+def test_identical_neuroquery_listings_validate_as_one_exact_match():
+    from src.pipeline import choose_best_neuroquery_listing
+
+    peaks = {(-6.0, -101.0, -4.0), (29.0, -76.0, -8.0)}
+    parsed = ParsedTable(
+        table_id="T2",
+        mode=TableMode.SINGLE_MAP,
+        blocks=[
+            LeafBlock(
+                block_id="default",
+                labels=BlockLabels(),
+                coordinates=sorted(peaks),
+            )
+        ],
+    )
+    chosen = choose_best_neuroquery_listing(
+        parsed,
+        [("T2", peaks), ("tbl0010", peaks)],
+        xml_table_id="T2",
+    )
+    result = reconcile(parsed, peaks)
+    assert chosen == "T2"
+    assert result["status"] == "exact_match"
 
 
 def test_statistic_column_with_contrast_like_values_is_not_a_label_column():
