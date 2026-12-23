@@ -198,7 +198,11 @@ def test_v6_relaxed_experiment_copies_v5_settings_onto_the_new_dataset():
         "activation_maps_root",
         "brain_mask_path",
     }
-    assert set(v6_registry) == {"v6_relaxed_more_papers"}
+    assert set(v6_registry) == {
+        "v6_relaxed_more_papers",
+        "v6_relaxed_more_papers_shuffle_train_text",
+        "v6_relaxed_more_papers_no_text_variants",
+    }
     v6_config = build_experiment_config(base, v6_registry, "v6_relaxed_more_papers")
     v5_config = build_experiment_config(
         base, v5_registry, "v5_relaxed_short_query_tags"
@@ -212,6 +216,31 @@ def test_v6_relaxed_experiment_copies_v5_settings_onto_the_new_dataset():
     )
     assert v6_config.model_dump(exclude=ignored) == v5_config.model_dump(
         exclude=ignored
+    )
+
+
+def test_v6_ablation_runs_change_only_the_named_training_text_setting():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v6_text2brain.json"
+    )
+    baseline = build_experiment_config(base, registry, "v6_relaxed_more_papers")
+    shuffled = build_experiment_config(
+        base, registry, "v6_relaxed_more_papers_shuffle_train_text"
+    )
+    no_variants = build_experiment_config(
+        base, registry, "v6_relaxed_more_papers_no_text_variants"
+    )
+    assert shuffled.shuffle_train_text is True
+    assert shuffled.use_text_variants is True
+    assert no_variants.use_text_variants is False
+    assert no_variants.shuffle_train_text is False
+    assert shuffled.model_dump(exclude={"experiment_name", "shuffle_train_text"}) == (
+        baseline.model_dump(exclude={"experiment_name", "shuffle_train_text"})
+    )
+    assert no_variants.model_dump(exclude={"experiment_name", "use_text_variants"}) == (
+        baseline.model_dump(exclude={"experiment_name", "use_text_variants"})
     )
 
 

@@ -257,6 +257,27 @@ The dataset that adds recovered PMC full text to the v5 snapshot. Files live und
 
 `v6_relaxed_more_papers` in `configs/experiments_v6_text2brain.json` uses the same relaxed settings as `v5_relaxed_short_query_tags`: unfrozen encoder, `brain_masked_peak_weighted_mse_corr`, `peak_weight` 10, and `corr_weight` 0.01. Five-seed HCP/IBC scores are under `outputs/external_benchmark/v6_relaxed_more_papers/`.
 
+Two seed-42 ablations keep that recipe and change one training-text setting:
+
+- `v6_relaxed_more_papers_shuffle_train_text` — `shuffle_train_text` is true. Each training map is paired with text from another paper. Validation and test stay on the original sentences.
+- `v6_relaxed_more_papers_no_text_variants` — `use_text_variants` is false. Training uses the original sentence only.
+
+**How to run the ablations**
+
+```bash
+python scripts/run_experiments.py \
+  --experiments configs/experiments_v6_text2brain.json \
+  --only v6_relaxed_more_papers_shuffle_train_text,v6_relaxed_more_papers_no_text_variants \
+  --seeds 42 \
+  --keep-alive
+
+.venv/bin/python -m src.benchmark.run \
+  --our-run outputs/text2brain/v6_relaxed_more_papers_shuffle_train_text/seed42
+
+.venv/bin/python -m src.benchmark.run \
+  --our-run outputs/text2brain/v6_relaxed_more_papers_no_text_variants/seed42
+```
+
 **Five-seed HCP/IBC means, seeds 42–46**
 
 | Metric | v6 Exp2Brain | Text2Brain | v5 Exp2Brain |
