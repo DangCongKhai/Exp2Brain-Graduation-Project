@@ -408,14 +408,84 @@ def evaluate_criteria(report: dict) -> dict:
     }
 
 
+def _load_prediction_stack(
+    contrast_ids: list[str],
+    path_for_contrast,
+) -> np.ndarray | None:
+    """Load one model's maps in registry order.
+
+    Args:
+        contrast_ids (list[str]): Contrasts that have HCP targets.
+        path_for_contrast: Callable from contrast id to a NIfTI path.
+
+    Returns:
+        np.ndarray | None: Stacked maps, or ``None`` when any file is missing.
+    """
+    import nibabel as nib
+
+    volumes = []
+    for contrast_id in contrast_ids:
+        path = path_for_contrast(contrast_id)
+        if not path.is_file():
+            return None
+        volumes.append(np.asarray(nib.load(str(path)).get_fdata(), dtype=np.float64))
+    if not volumes:
+        return None
+    return np.stack(volumes)
+
+
+def _load_cached_baseline_matrices(
+    repo_root: Path,
+    entries,
+    contrast_ids: list[str],
+    target_stack: np.ndarray,
+    brain_mask: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Load Text2Brain and NeuroQuery maps from the shared prediction cache.
+
+    Args:
+        repo_root (Path): Repository root.
+        entries: Contrast registry rows with ``contrast_id`` and ``query_text``.
+        contrast_ids (list[str]): Contrasts that have HCP targets.
+        target_stack (np.ndarray): HCP targets in ``contrast_ids`` order.
+        brain_mask (np.ndarray): Evaluation brain mask.
+
+    Returns:
+        dict[str, np.ndarray]: Correlation matrix for each baseline with a full cache.
+    """
+    from src.benchmark.run import baseline_map_path, baseline_prediction_cache_dir
+
+    query_by_contrast = {
+        entry.contrast_id: entry.query_text
+        for entry in entries
+        if entry.contrast_id in contrast_ids
+    }
+    cache_dir = baseline_prediction_cache_dir(repo_root)
+    matrices = {}
+    for model_name in (TEXT2BRAIN_MODEL, NEUROQUERY_MODEL):
+        def cached_map_path(contrast_id: str, model_name: str = model_name) -> Path:
+            return baseline_map_path(
+                cache_dir,
+                model_name,
+                contrast_id,
+                query_by_contrast[contrast_id],
+            )
+
+        prediction_stack = _load_prediction_stack(contrast_ids, cached_map_path)
+        if prediction_stack is None:
+            continue
+        matrices[model_name] = correlation_matrix(
+            prediction_stack, target_stack, brain_mask
+        )
+    return matrices
+
+
 def _load_similarity_matrices(
     seed_dirs: list[Path],
     repo_root: Path,
     brain_mask_path: Path,
     registry_path: Path,
 ) -> dict[str, np.ndarray]:
-    import nibabel as nib
-
     from src.benchmark.io import load_contrast_registry, load_hcp_maps
     from src.benchmark.space import cropped_reference_image, load_brain_mask
 
@@ -424,27 +494,32 @@ def _load_similarity_matrices(
     targets = load_hcp_maps(entries, repo_root, cropped_reference_image())
     contrast_ids = [entry.contrast_id for entry in entries if entry.contrast_id in targets]
     target_stack = np.stack([targets[contrast_id] for contrast_id in contrast_ids])
+    cached_baseline_models = {TEXT2BRAIN_MODEL, NEUROQUERY_MODEL}
     matrices: dict[str, list[np.ndarray]] = {}
     for seed_dir in seed_dirs:
         prediction_root = seed_dir / "predictions"
         if not prediction_root.is_dir():
             continue
         for model_dir in sorted(prediction_root.iterdir()):
-            volumes = []
-            for contrast_id in contrast_ids:
-                path = model_dir / f"{contrast_id}.nii.gz"
-                if not path.is_file():
-                    volumes = []
-                    break
-                volumes.append(np.asarray(nib.load(str(path)).get_fdata(), dtype=np.float64))
-            if not volumes:
+            if model_dir.name in cached_baseline_models:
+                continue
+            def seed_map_path(contrast_id: str, model_dir: Path = model_dir) -> Path:
+                return model_dir / f"{contrast_id}.nii.gz"
+
+            prediction_stack = _load_prediction_stack(contrast_ids, seed_map_path)
+            if prediction_stack is None:
                 continue
             matrices.setdefault(model_dir.name, []).append(
-                correlation_matrix(np.stack(volumes), target_stack, brain_mask)
+                correlation_matrix(prediction_stack, target_stack, brain_mask)
             )
     averaged = {
         model: np.mean(np.stack(items), axis=0) for model, items in matrices.items()
     }
+    averaged.update(
+        _load_cached_baseline_matrices(
+            repo_root, entries, contrast_ids, target_stack, brain_mask
+        )
+    )
     return averaged
 
 

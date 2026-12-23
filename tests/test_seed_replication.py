@@ -6,6 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
+from src.benchmark.run import baseline_map_path, baseline_prediction_cache_dir
+from src.benchmark.space import save_cropped_nifti
+from src.maps.activation_volume import CROP_SHAPE
 from src.training.config import merge_train_config, TrainConfig
 from src.training.datamodule import training_text_pool_summary, write_training_text_pool
 from src.training.experiments import build_experiment_config, load_base_and_registry
@@ -170,3 +173,83 @@ def test_holm_adjustment_and_bootstrap_interval():
     holm_p = report["paired_tests"]["dice_auc"]["text2brain"]["wilcoxon_p_holm"]
     assert holm_p is not None
     assert 0.0 <= holm_p <= 1.0
+
+
+def _contrast_volume(hot_slice: slice) -> np.ndarray:
+    volume = np.zeros(CROP_SHAPE, dtype=np.float32)
+    volume[hot_slice, 8:16, 8:16] = 1.0
+    return volume
+
+
+def test_cached_baseline_maps_produce_pairwise_interval_without_seed_copies(
+    tmp_path: Path,
+):
+    aggregator = _load_script("aggregate_benchmark_seeds.py")
+    registry = [
+        {
+            "contrast_id": "LEFT",
+            "query_text": "Move left hand",
+            "hcp_path": "hcp/left.nii.gz",
+        },
+        {
+            "contrast_id": "RIGHT",
+            "query_text": "Move right hand",
+            "hcp_path": "hcp/right.nii.gz",
+        },
+    ]
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    left_target = _contrast_volume(slice(4, 12))
+    right_target = _contrast_volume(slice(20, 28))
+    save_cropped_nifti(left_target, tmp_path / "hcp/left.nii.gz")
+    save_cropped_nifti(right_target, tmp_path / "hcp/right.nii.gz")
+
+    brain_mask = np.zeros(CROP_SHAPE, dtype=bool)
+    brain_mask[4:28, 8:16, 8:16] = True
+    mask_path = tmp_path / "brain_mask.npy"
+    np.save(mask_path, brain_mask)
+
+    seed_dir = tmp_path / "outputs/external_benchmark/demo/seed42"
+    save_cropped_nifti(left_target, seed_dir / "predictions/exp2brain/LEFT.nii.gz")
+    save_cropped_nifti(right_target, seed_dir / "predictions/exp2brain/RIGHT.nii.gz")
+
+    cache_dir = baseline_prediction_cache_dir(tmp_path)
+    swapped_left = right_target
+    swapped_right = left_target
+    for model_name in ("text2brain", "neuroquery"):
+        save_cropped_nifti(
+            swapped_left,
+            baseline_map_path(cache_dir, model_name, "LEFT", "Move left hand"),
+        )
+        save_cropped_nifti(
+            swapped_right,
+            baseline_map_path(cache_dir, model_name, "RIGHT", "Move right hand"),
+        )
+
+    similarity = aggregator._load_similarity_matrices(
+        [seed_dir],
+        tmp_path,
+        mask_path,
+        registry_path,
+    )
+    assert "exp2brain" in similarity
+    assert "text2brain" in similarity
+    assert "neuroquery" in similarity
+
+    report = aggregator.aggregate_seed_results(
+        [_summary(0.12)],
+        [
+            _scores("exp2brain", [0.12, 0.13])
+            + _scores("text2brain", [0.10, 0.11])
+            + _scores("neuroquery", [0.09, 0.10])
+        ],
+        similarity,
+        n_bootstrap=40,
+        rng=np.random.default_rng(0),
+    )
+    interval = report["pairwise_bootstrap"]["text2brain"]
+    assert interval["ci_low"] <= interval["mean"] <= interval["ci_high"]
+    assert report["criteria"]["pairwise_closed_gap_with_text2brain"]["reading"] != (
+        "not_computed"
+    )

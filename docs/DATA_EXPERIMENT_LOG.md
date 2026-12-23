@@ -242,3 +242,39 @@ The v5 snapshot above is unchanged. These counts are the Pubget copy and the mis
 - New downloaded tables with matching coordinates: 3202
 - New downloaded verified contrast blocks: 5234
 - Copied papers whose table ids changed: 0
+
+## v6_more_papers
+
+The dataset that adds recovered PMC full text to the v5 snapshot. Files live under `data/v6_more_papers/`. The v5 counts above stay the comparison point.
+
+**Snapshot** (from `data/v6_more_papers/processed/dataset_summary.json`)
+
+- Export holds 17064 blocks (5789 PMIDs)
+- Splits: train 13039, val 2316, test 1709
+- Tables: 10951. Coordinate-set agreement with NeuroQuery: 10706 `exact_match` (0.9776)
+
+**Experiment**
+
+`v6_relaxed_more_papers` in `configs/experiments_v6_text2brain.json` uses the same relaxed settings as `v5_relaxed_short_query_tags`: unfrozen encoder, `brain_masked_peak_weighted_mse_corr`, `peak_weight` 10, and `corr_weight` 0.01. Five-seed HCP/IBC scores are under `outputs/external_benchmark/v6_relaxed_more_papers/`.
+
+**Five-seed HCP/IBC means, seeds 42–46**
+
+| Metric | v6 Exp2Brain | Text2Brain | v5 Exp2Brain |
+|---|---:|---:|---:|
+| Dice AUC, all 47 | 0.1044 ± 0.0016 | 0.0998 | 0.1019 ± 0.0039 |
+| Dice AUC, 21 reliable | 0.1088 ± 0.0018 | 0.1040 | 0.1037 ± 0.0041 |
+| Pearson *r*, all | 0.286 ± 0.006 | 0.274 | 0.273 ± 0.021 |
+| Pearson *r*, reliable | 0.326 ± 0.010 | 0.318 | 0.296 ± 0.023 |
+| Pairwise accuracy | 0.651 ± 0.027 | 0.637 | 0.628 ± 0.010 |
+| Between-query correlation | 0.608 ± 0.047 | 0.625 | 0.604 ± 0.016 |
+
+Paired Dice intervals use the 47 seed-averaged contrast differences:
+
+- v6 versus Text2Brain: +0.0046, 95% interval [0.0010, 0.0082]
+- v6 versus v5: +0.0025, 95% interval [-0.0007, 0.0056]
+
+**Pre-registered claims**
+
+- Dice beats Text2Brain: met. All five seeds win, Holm Wilcoxon *p* = 0.019
+- Pairwise closes the gap with Text2Brain: met (`closed_the_gap`). Bootstrap difference +0.018, 95% interval [-0.033, 0.060]
+- Between-query correlation below 0.70: met. Mean 0.608

@@ -133,7 +133,7 @@ Mean brain-masked Pearson *r*, seed 42, from `correlation_summary.csv`.
 
 The benchmark asks whether a model trained on peak-derived maps can recover Human Connectome Project (HCP) group z-maps from short contrast sentences. It is separate from the training Pearson score.
 
-The reported checkpoint is `full_none_peak_weighted_mse_corr_paraphrase_v1`, seed 42, `best-corr`. Figures label it **Exp2Brain**. **Text2Brain** is the official Ngo et al. checkpoint.
+The reported run is `v6_relaxed_more_papers` on `v6_more_papers`, five seeds, `best-corr`. Figures label it **Exp2Brain**. **Text2Brain** is the official Ngo et al. checkpoint.
 
 ### Benchmark data
 
@@ -160,33 +160,46 @@ Targets and predictions are resampled to `(40, 48, 40)`. Scores use voxels insid
 
 ```bash
 .venv/bin/python -m src.benchmark.run \
-  --our-run outputs/text2brain/full_none_peak_weighted_mse_corr_paraphrase_v1/seed42
+  --our-run outputs/text2brain/v6_relaxed_more_papers/seed42
+
+.venv/bin/python scripts/aggregate_benchmark_seeds.py \
+  --experiment v6_relaxed_more_papers
 ```
 
-Add `--qualitative-only` to redraw figures from saved predictions. Outputs go to `outputs/external_benchmark/full_none_peak_weighted_mse_corr_paraphrase_v1/`.
+The aggregate writes `outputs/external_benchmark/v6_relaxed_more_papers/seed_summary.json`.
 
 ### Benchmark results
 
-| Model | Dice AUC, all 47 | Dice AUC, 21 reliable | Pearson *r*, all | Pearson *r*, reliable | Pairwise |
-|---|---:|---:|---:|---:|---:|
-| Exp2Brain | 0.107 | 0.109 | 0.294 | 0.319 | 0.605 |
-| Text2Brain | 0.100 | 0.104 | 0.274 | 0.318 | 0.637 |
-| NeuroQuery | 0.096 | 0.096 | 0.264 | 0.266 | 0.692 |
-| Mean training map | 0.078 | 0.081 | 0.165 | 0.196 | 0.500 |
-| Neurosynth | 0.061 | 0.058 | 0.103 | 0.108 | 0.681 |
+Five-seed means for `v6_relaxed_more_papers`, seeds 42–46. Exp2Brain values include the seed standard deviation. Baseline scores do not change with the training seed.
+
+| Model | Dice AUC, all 47 | Dice AUC, 21 reliable | Pearson *r*, all | Pearson *r*, reliable | Pairwise | Between-query |
+|---|---:|---:|---:|---:|---:|---:|
+| Exp2Brain | 0.104 ± 0.002 | 0.109 ± 0.002 | 0.286 ± 0.006 | 0.326 ± 0.010 | 0.651 ± 0.027 | 0.608 ± 0.047 |
+| Text2Brain | 0.100 | 0.104 | 0.274 | 0.318 | 0.637 | 0.625 |
+| NeuroQuery | 0.096 | 0.096 | 0.264 | 0.266 | 0.692 | 0.259 |
+| Mean training map | 0.077 | 0.080 | 0.161 | 0.192 | 0.500 | 1.000 |
+| Neurosynth | 0.061 | 0.058 | 0.103 | 0.108 | 0.681 | 0.119 |
 
 Neurosynth misses `Move tongue` and `2-back vs 0-back`. Those two queries add Dice AUC 0.
 
-Paired tests compare per-contrast Dice AUC. Positive *t* means Exp2Brain is higher.
+The five-seed paired tests average each contrast across seeds, then compare Exp2Brain with each baseline. Positive *t* means Exp2Brain is higher. The reported *p* is the Holm-adjusted Wilcoxon *p*.
 
-| Baseline | *t* | *p* | *n* |
+| Baseline | Dice *t* | Holm Wilcoxon *p* | *n* |
 |---|---:|---:|---:|
-| Text2Brain | 2.87 | 6.12×10⁻³ | 47 |
-| NeuroQuery | 3.18 | 2.66×10⁻³ | 47 |
-| Neurosynth | 11.61 | 2.86×10⁻¹⁵ | 47 |
-| Mean training map | 9.96 | 4.63×10⁻¹³ | 47 |
+| Text2Brain | 2.56 | 0.019 | 47 |
+| NeuroQuery | 2.44 | 0.019 | 47 |
+| Neurosynth | 12.60 | 5.68×10⁻¹² | 45 |
+| Mean training map | 9.36 | 1.84×10⁻¹⁰ | 47 |
 
-Exp2Brain overlaps the correct HCP map more than the baselines. It is less able to tell contrasts apart: pairwise accuracy is lower than Text2Brain, NeuroQuery, and Neurosynth.
+The paired Dice difference versus Text2Brain is +0.0046, with a 95% interval of [0.0010, 0.0082]. Versus the v5 five-seed result the Dice difference is +0.0025, with a 95% interval of [-0.0007, 0.0056].
+
+Three claims were fixed before the five-seed runs:
+
+- Dice beats Text2Brain: met. Mean Dice is higher, all five seeds win, and the Holm Wilcoxon *p* is below 0.05.
+- Pairwise closes the gap with Text2Brain: met. The bootstrap difference is +0.018, with a 95% interval of [-0.033, 0.060]. The interval includes 0 and stays above -0.05.
+- Between-query correlation stays below 0.70: met. The five-seed mean is 0.608.
+
+Exp2Brain has the highest mean Dice among these models. NeuroQuery still ranks maps more distinctly: its pairwise accuracy is 0.692 and its between-query correlation is 0.259. The brain panels below are examples, not the five-seed result.
 
 ![Paired Dice AUC. Exp2Brain is the top row. Other rows show the paired p-value.](docs/benchmark/dice_auc_paired_tests.png)
 
@@ -207,10 +220,12 @@ The brain figures are three contrasts where Exp2Brain beats every baseline, draw
 - Training targets are sparse Gaussians on reported peaks. They are not the original study images, and Pearson *r* is noisy when a contrast has few peaks.
 - Rewritten training text still varies in quality.
 - A large decoder step can drive an output BatchNorm toward zero and blank the prediction. Checkpoints are about 1 GB each.
-- The Dice gain does not come with a pairwise gain.
+- The Dice lead over Text2Brain is small in absolute terms. Perfect Dice AUC is 0.25.
+- Pairwise accuracy is statistically tied with Text2Brain and still below NeuroQuery.
+- Between-query correlation is about 0.61, so predicted maps remain fairly similar across queries.
 - IBC reliability exists for 38 contrasts, and 21 of those sit above the mean. That reference is not a score the model is expected to reach.
 - The Neurosynth baseline is a term association, not the full website meta-analysis, and two queries have no vocabulary entry.
-- One seed is reported. The brain panels are three winning contrasts, not every task.
+- Five seeds are reported. The brain panels are examples, not every task.
 
 ## References
 
