@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.ids import build_mapping_from_articles, build_pmcid_path_index
+from src.ids import (
+    build_mapping_from_articles,
+    build_pmcid_path_index,
+    mapping_paths_for_articles_root,
+)
+from src.pipeline import _construct_coordinate_space_path
 from src.papers_data import (
     copy_pubget_paper,
     missing_pmcids,
@@ -163,3 +168,29 @@ def test_path_index_reads_papers_data_and_pubget_layouts(tmp_path):
     mapping = build_mapping_from_articles(papers_root, tmp_path / "papers_map.tsv")
     assert int(mapping.iloc[0]["pmid"]) == 15953396
     assert int(mapping.iloc[0]["pmcid"]) == 1143777
+
+
+def test_papers_data_root_uses_separate_mapping_files(tmp_path):
+    mapping_path, paths_path = mapping_paths_for_articles_root(
+        tmp_path, tmp_path / "papers_data"
+    )
+    assert mapping_path == tmp_path / "data/mappings/papers_data_pmid_pmcid.tsv"
+    assert paths_path == tmp_path / "data/mappings/papers_data_paths.json"
+
+    old_mapping, old_paths = mapping_paths_for_articles_root(
+        tmp_path,
+        tmp_path / "pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050/articles",
+    )
+    assert old_mapping == tmp_path / "data/mappings/pmid_pmcid.tsv"
+    assert old_paths == tmp_path / "data/mappings/pmcid_paths.json"
+
+
+def test_papers_data_keeps_pubget_coordinate_space_csv(tmp_path):
+    args = type("Args", (), {"coord_space_csv": None, "articles_root": tmp_path / "papers_data"})()
+    csv_path = _construct_coordinate_space_path(tmp_path, args)
+    assert csv_path == (
+        tmp_path
+        / "pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050"
+        / "subset_allArticles_extractedData"
+        / "coordinate_space.csv"
+    )

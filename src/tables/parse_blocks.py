@@ -854,6 +854,96 @@ def iter_extracted_tables(
     yield from _iter_jats_tables(root)
 
 
+_ROMAN_TABLE_NUMBERS = {
+    "i": 1,
+    "ii": 2,
+    "iii": 3,
+    "iv": 4,
+    "v": 5,
+    "vi": 6,
+    "vii": 7,
+    "viii": 8,
+    "ix": 9,
+    "x": 10,
+    "xi": 11,
+    "xii": 12,
+    "xiii": 13,
+    "xiv": 14,
+    "xv": 15,
+}
+
+
+def normalize_table_label(table_label: str | None) -> str:
+    """Normalize a printed table label for unique equality checks.
+
+    Args:
+        table_label (str | None): NeuroQuery table name or XML label.
+
+    Returns:
+        str: Lowercased label with normalized spaces and separators.
+    """
+    if not table_label:
+        return ""
+    normalized = (
+        table_label.replace("\xa0", " ")
+        .replace("\u2009", " ")
+        .replace("\u202f", " ")
+    )
+    normalized = re.sub(r"\s+", " ", normalized).strip().lower()
+    normalized = normalized.rstrip(":.")
+    normalized = re.sub(r"^table[\s.\-]+", "table ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
+
+
+def table_label_key(
+    table_label: str | None,
+) -> tuple[str, int, str | None] | None:
+    """Parse a printed label into family, number, and optional panel.
+
+    Args:
+        table_label (str | None): NeuroQuery table name or XML label.
+
+    Returns:
+        tuple[str, int, str | None] | None: ``(family, number, panel)``,
+        or None when the label is not a unique table identity.
+    """
+    normalized = normalize_table_label(table_label)
+    if not normalized.startswith("table "):
+        return None
+    remainder = normalized[6:].strip()
+    if not remainder:
+        return None
+
+    appendix_match = re.fullmatch(
+        r"([a-z])(?:[\s.\-]*)(\d+)([a-z])?",
+        remainder,
+    )
+    if appendix_match is not None:
+        return (
+            appendix_match.group(1),
+            int(appendix_match.group(2)),
+            appendix_match.group(3),
+        )
+
+    main_match = re.fullmatch(r"(\d+)(?:[\s.\-]*([a-z]))?", remainder)
+    if main_match is not None:
+        return ("", int(main_match.group(1)), main_match.group(2))
+
+    roman_number = _ROMAN_TABLE_NUMBERS.get(remainder)
+    if roman_number is not None:
+        return ("", roman_number, None)
+    return None
+
+
+def _unique_matching_table(
+    matching_tables: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if len(matching_tables) == 1:
+        return matching_tables[0]
+    return None
+
+
 def select_extracted_table(
     extracted_tables: Sequence[dict[str, Any]],
     *,
@@ -862,8 +952,9 @@ def select_extracted_table(
 ) -> dict[str, Any] | None:
     """Pick the extracted table for one NeuroQuery id.
 
-    The table id wins. The printed label is only a fallback when that
-    id is absent, because labels such as "(a)" are reused inside one article.
+    The table id wins. Label fallback requires a unique printed identity:
+    either one exact normalized label, or one structured key such as
+    ``Table 1`` / ``Table I``. Substring and table-order matches are refused.
 
     Args:
         extracted_tables: Tables from one tables XML file.
@@ -877,14 +968,30 @@ def select_extracted_table(
     for extracted in tables:
         if extracted.get("table_id") == table_id:
             return extracted
-    name = (table_name or "").lower().replace(".", "")
-    if not name:
+
+    normalized_table_name = normalize_table_label(table_name)
+    if normalized_table_name:
+        matching_tables = [
+            extracted
+            for extracted in tables
+            if normalize_table_label(extracted.get("table_label"))
+            == normalized_table_name
+        ]
+        unique_label_match = _unique_matching_table(matching_tables)
+        if unique_label_match is not None:
+            return unique_label_match
+        if matching_tables:
+            return None
+
+    table_key = table_label_key(table_name)
+    if table_key is None:
         return None
-    for extracted in tables:
-        label = (extracted.get("table_label") or "").lower().replace(".", "")
-        if name in label:
-            return extracted
-    return None
+    matching_tables = [
+        extracted
+        for extracted in tables
+        if table_label_key(extracted.get("table_label")) == table_key
+    ]
+    return _unique_matching_table(matching_tables)
 
 
 def parse_tables_xml(tables_xml_path: Path | str) -> list[ParsedTable]:

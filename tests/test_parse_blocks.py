@@ -1522,6 +1522,139 @@ def test_select_extracted_table_prefers_the_id_over_a_repeated_label():
     assert fallback["table_id"] == "T1"
 
 
+def test_select_extracted_table_matches_unique_normalized_labels():
+    from src.tables.parse_blocks import select_extracted_table
+
+    nbsp_match = select_extracted_table(
+        [{"table_id": "T1", "table_label": "Table 1"}],
+        table_id="t0005",
+        table_name="Table\xa01",
+    )
+    assert nbsp_match["table_id"] == "T1"
+
+    for xml_label in ("Table 2:", "Table-2", "Table.2"):
+        selected = select_extracted_table(
+            [{"table_id": "T2", "table_label": xml_label}],
+            table_id="t0010",
+            table_name="Table 2",
+        )
+        assert selected["table_id"] == "T2"
+
+    roman_match = select_extracted_table(
+        [{"table_id": "T1", "table_label": "Table I"}],
+        table_id="t0005",
+        table_name="Table 1",
+    )
+    assert roman_match["table_id"] == "T1"
+
+    panel_spelling = select_extracted_table(
+        [{"table_id": "T3", "table_label": "Table 2.B"}],
+        table_id="t0015",
+        table_name="Table 2B",
+    )
+    assert panel_spelling["table_id"] == "T3"
+
+    appendix_match = select_extracted_table(
+        [{"table_id": "T5", "table_label": "Table A 5"}],
+        table_id="t0025",
+        table_name="Table A.5",
+    )
+    assert appendix_match["table_id"] == "T5"
+
+
+def test_select_extracted_table_refuses_ambiguous_or_nearby_labels():
+    from src.tables.parse_blocks import select_extracted_table
+
+    assert (
+        select_extracted_table(
+            [{"table_id": "T3", "table_label": "Table 2a"}],
+            table_id="tbl2",
+            table_name="Table 2",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T3", "table_label": "Table 3"}],
+            table_id="t0015",
+            table_name="Table 3a",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [
+                {"table_id": "T1", "table_label": "Table 1"},
+                {"table_id": "T2", "table_label": "Table 1"},
+            ],
+            table_id="tbl1",
+            table_name="Table 1",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [
+                {"table_id": "T1", "table_label": "Table 1"},
+                {"table_id": "T2", "table_label": "Table 2"},
+                {"table_id": "T3", "table_label": "Table 3"},
+                {"table_id": "T4", "table_label": "Table 5"},
+            ],
+            table_id="t0020",
+            table_name="Table 4",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [
+                {"table_id": "T5", "table_label": "Table 5"},
+                {"table_id": "T6", "table_label": "Table 5"},
+            ],
+            table_id="tbl6",
+            table_name="Table 6",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T1", "table_label": "Table A.1"}],
+            table_id="tbl1",
+            table_name="Table 1",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T1", "table_label": "Table"}],
+            table_id="t0005",
+            table_name="Table 1",
+        )
+        is None
+    )
+    assert (
+        select_extracted_table(
+            [{"table_id": "T10", "table_label": "Table 10"}],
+            table_id="t0005",
+            table_name="Table 1",
+        )
+        is None
+    )
+
+
+def test_duplicate_xml_claim_keeps_the_exact_id_row():
+    from src.pipeline import choose_xml_table_owner, duplicate_claim_status
+
+    owner = choose_xml_table_owner(["t0005", "T1"], "T1")
+    assert owner == "T1"
+    assert duplicate_claim_status({(1.0, 2.0, 3.0)}, {(1.0, 2.0, 3.0)}) == (
+        "duplicate_table"
+    )
+    assert duplicate_claim_status({(1.0, 2.0, 3.0)}, {(4.0, 5.0, 6.0)}) == (
+        "duplicate_id_conflict"
+    )
+
+
 def test_statistic_column_with_contrast_like_values_is_not_a_label_column():
     table = etree.fromstring(
         """

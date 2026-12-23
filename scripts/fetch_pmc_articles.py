@@ -18,8 +18,11 @@ from src.papers_data import (
     append_fetch_counts_to_log,
     copy_indexed_pubget_papers,
     download_missing_papers,
+    load_manifest,
     load_neuroquery_coords,
+    load_progress,
     missing_pmcids,
+    paper_folder_is_complete,
     read_requested_pmcids,
     verify_coordinates,
     verify_copied_table_ids,
@@ -62,6 +65,26 @@ def main() -> None:
             papers_root=papers_root,
             progress_path=repo_root / "outputs/pmc_fetch/progress.jsonl",
         )
+    else:
+        progress = load_progress(repo_root / "outputs/pmc_fetch/progress.jsonl")
+        download_counts["n_oai_error"] = sum(
+            1 for record in progress.values() if record.status == "oai_error"
+        )
+        download_counts["n_request_failed"] = sum(
+            1
+            for record in progress.values()
+            if record.status in {"request_failed", "no_article"}
+        )
+        for pmcid in missing_ids:
+            folder = papers_root / pmcid
+            if not paper_folder_is_complete(folder):
+                continue
+            manifest = load_manifest(folder)
+            if manifest.source != "oai":
+                continue
+            download_counts["n_full_text"] += 1
+            if manifest.pmid is None:
+                download_counts["n_no_pmid"] += 1
 
     write_papers_data_mappings(
         papers_root=papers_root,
@@ -77,6 +100,11 @@ def main() -> None:
         papers_root=papers_root,
         expected_coords=expected,
     )
+    _new_tables, n_new_matching, n_new_blocks = verify_coordinates(
+        papers_root=papers_root,
+        expected_coords=expected,
+        source="oai",
+    )
     summary = FetchSummary(
         n_copied_pubget=n_copied,
         n_copy_failed=len(copy_failures),
@@ -88,6 +116,8 @@ def main() -> None:
         n_tables_with_cells=n_tables,
         n_matching_coordinate_tables=n_matching,
         n_verified_contrast_blocks=n_blocks,
+        n_new_matching_coordinate_tables=n_new_matching,
+        n_new_verified_contrast_blocks=n_new_blocks,
         n_copied_table_id_mismatches=verify_copied_table_ids(
             repo_root=repo_root,
             pubget_index=pubget_index,

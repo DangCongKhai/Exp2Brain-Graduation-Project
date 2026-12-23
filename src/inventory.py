@@ -13,6 +13,7 @@ from src.ids import (
     DEFAULT_ARTICLES_ROOT,
     build_mapping_from_articles,
     build_pmcid_path_index,
+    mapping_paths_for_articles_root,
     load_or_build_pmid_pmcid,
     resolve_article_paths,
     save_pmcid_paths,
@@ -89,8 +90,11 @@ def build_inventory(
         else repo_root / articles_root
     )
     dataset_paths = resolve_dataset_paths(repo_root, DEFAULT_DATASET_NAME)
-    mapping_path = mapping_path or (repo_root / "data/mappings/pmid_pmcid.tsv")
-    paths_path = paths_path or (repo_root / "data/mappings/pmcid_paths.json")
+    default_mapping_path, default_paths_path = mapping_paths_for_articles_root(
+        repo_root, articles_root
+    )
+    mapping_path = mapping_path or default_mapping_path
+    paths_path = paths_path or default_paths_path
     coords_out = coords_out or (dataset_paths.processed / "neuroquery_coords_clean.jsonl")
     work_queue_out = work_queue_out or (dataset_paths.processed / "work_queue.jsonl")
     keywords_out = keywords_out or (dataset_paths.processed / "paper_keywords.jsonl")

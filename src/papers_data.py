@@ -69,6 +69,8 @@ class FetchSummary(BaseModel):
     n_tables_with_cells: int = 0
     n_matching_coordinate_tables: int = 0
     n_verified_contrast_blocks: int = 0
+    n_new_matching_coordinate_tables: int = 0
+    n_new_verified_contrast_blocks: int = 0
     n_copied_table_id_mismatches: int = 0
     copy_failures: list[str] = Field(default_factory=list)
 
@@ -646,12 +648,14 @@ def verify_coordinates(
     *,
     papers_root: Path,
     expected_coords: dict[tuple[int, str], set[tuple[float, float, float]]],
+    source: str | None = None,
 ) -> tuple[int, int, int]:
     """Compare parsed papers_data tables with NeuroQuery coordinates.
 
     Args:
         papers_root (Path): papers_data root.
         expected_coords (dict): NeuroQuery peaks keyed by PMID and table id.
+        source (str | None): If set, count only manifests with this source.
 
     Returns:
         tuple[int, int, int]: Tables with cells, matching tables, verified blocks.
@@ -669,6 +673,8 @@ def verify_coordinates(
         if not paper_folder_is_complete(folder):
             continue
         manifest = load_manifest(folder)
+        if source is not None and manifest.source != source:
+            continue
         extracted = list(iter_extracted_tables(folder / "tables.xml"))
         n_tables_with_cells += len(extracted)
         if manifest.pmid is None:
@@ -717,6 +723,8 @@ def append_fetch_counts_to_log(log_path: Path, summary: FetchSummary) -> None:
             f"- Tables with cells: {summary.n_tables_with_cells}",
             f"- Matching coordinate tables: {summary.n_matching_coordinate_tables}",
             f"- Verified contrast blocks: {summary.n_verified_contrast_blocks}",
+            f"- New downloaded tables with matching coordinates: {summary.n_new_matching_coordinate_tables}",
+            f"- New downloaded verified contrast blocks: {summary.n_new_verified_contrast_blocks}",
             f"- Copied papers whose table ids changed: {summary.n_copied_table_id_mismatches}",
             "",
         ]

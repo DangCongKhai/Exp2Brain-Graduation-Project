@@ -16,6 +16,41 @@ logger = logging.getLogger(__name__)
 DEFAULT_ARTICLES_ROOT = Path(
     "pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050/articles"
 )
+PAPERS_DATA_ROOT_NAME = "papers_data"
+PUBGET_COORDINATE_SPACE_CSV = Path(
+    "pubget_data/pmcidList_ed75c94342822f9a8aeca70888f6c050"
+    "/subset_allArticles_extractedData/coordinate_space.csv"
+)
+
+
+def uses_papers_data_layout(articles_root: Path | str) -> bool:
+    """Return True when the articles root is the papers_data folder."""
+    return Path(articles_root).name == PAPERS_DATA_ROOT_NAME
+
+
+def mapping_paths_for_articles_root(
+    repo_root: Path | str,
+    articles_root: Path | str,
+) -> tuple[Path, Path]:
+    """Return the PMID mapping and path index for one articles root.
+
+    Args:
+        repo_root (Path | str): Repository root.
+        articles_root (Path | str): Pubget articles folder or ``papers_data``.
+
+    Returns:
+        tuple[Path, Path]: Mapping TSV path and PMCID path-index JSON path.
+    """
+    root = Path(repo_root)
+    if uses_papers_data_layout(articles_root):
+        return (
+            root / "data/mappings/papers_data_pmid_pmcid.tsv",
+            root / "data/mappings/papers_data_paths.json",
+        )
+    return (
+        root / "data/mappings/pmid_pmcid.tsv",
+        root / "data/mappings/pmcid_paths.json",
+    )
 
 
 def normalize_pmcid(value: str | int | None) -> str | None:

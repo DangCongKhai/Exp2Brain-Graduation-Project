@@ -20,7 +20,13 @@ from tqdm import tqdm
 from src.ai import get_json_client
 from src.dataset_paths import dataset_paths_from_args, write_dataset_manifest
 from src.ai.base import TokenUsage, UsageMeter
-from src.ids import load_pmcid_paths, resolve_article_paths
+from src.ids import (
+    PUBGET_COORDINATE_SPACE_CSV,
+    load_pmcid_paths,
+    mapping_paths_for_articles_root,
+    resolve_article_paths,
+    uses_papers_data_layout,
+)
 from src.inventory import (
     build_inventory,
     coords_index_from_df,
@@ -102,12 +108,104 @@ def _resolve_provider(args: argparse.Namespace, keyword: str) -> str:
             return "locally"
     return "gemini"
 
+def choose_xml_table_owner(
+    claimant_table_ids: list[str],
+    xml_table_id: str,
+) -> str:
+    """Keep the NeuroQuery row whose id already equals the XML table id.
+
+    Args:
+        claimant_table_ids (list[str]): NeuroQuery ids that selected one XML table.
+        xml_table_id (str): Matched XML table id.
+
+    Returns:
+        str: Owner NeuroQuery table id.
+    """
+    for claimant_table_id in claimant_table_ids:
+        if claimant_table_id == xml_table_id:
+            return claimant_table_id
+    return claimant_table_ids[0]
+
+
+def duplicate_claim_status(
+    expected: set,
+    owner_expected: set,
+) -> str:
+    """Classify a skipped duplicate NeuroQuery table.
+
+    Args:
+        expected (set): Peaks for the skipped NeuroQuery table.
+        owner_expected (set): Peaks for the kept owner table.
+
+    Returns:
+        str: ``duplicate_table`` when the peak sets match, otherwise
+        ``duplicate_id_conflict``.
+    """
+    if expected == owner_expected:
+        return "duplicate_table"
+    return "duplicate_id_conflict"
+
+
+def build_xml_table_owners(
+    ready_items: list[dict[str, Any]],
+    path_index: dict[str, dict[str, str]],
+    repo_root: Path,
+) -> dict[tuple[int, str], str]:
+    """Map each contested XML table to the NeuroQuery id that should keep it.
+
+    Args:
+        ready_items (list[dict[str, Any]]): Ready work-queue rows.
+        path_index (dict[str, dict[str, str]]): PMCID path index.
+        repo_root (Path): Repository root.
+
+    Returns:
+        dict[tuple[int, str], str]: ``(pmid, xml_table_id)`` to owner table id
+        for XML tables claimed by more than one NeuroQuery row.
+    """
+    xml_claims: dict[tuple[int, str], list[str]] = defaultdict(list)
+    extracted_tables_by_pmcid: dict[int, list[dict[str, Any]]] = {}
+
+    for item in ready_items:
+        pmid = int(item["pmid"])
+        pmcid = int(item["pmcid"])
+        table_id = str(item["table_id"])
+        if pmcid not in extracted_tables_by_pmcid:
+            _article_xml, tables_xml = resolve_article_paths(
+                pmcid, path_index, repo_root=repo_root
+            )
+            if tables_xml is None:
+                extracted_tables_by_pmcid[pmcid] = []
+            else:
+                extracted_tables_by_pmcid[pmcid] = list(
+                    iter_extracted_tables(tables_xml)
+                )
+        matched = select_extracted_table(
+            extracted_tables_by_pmcid[pmcid],
+            table_id=table_id,
+            table_name=item.get("table_name"),
+        )
+        if matched is None:
+            continue
+        xml_claims[(pmid, str(matched["table_id"]))].append(table_id)
+
+    owners: dict[tuple[int, str], str] = {}
+    for claim_key, claimant_table_ids in xml_claims.items():
+        if len(claimant_table_ids) < 2:
+            continue
+        owners[claim_key] = choose_xml_table_owner(
+            claimant_table_ids, claim_key[1]
+        )
+    return owners
+
+
 def _construct_coordinate_space_path(repo: Path, args: argparse.Namespace) -> Path:
     csv_arg = getattr(args, "coord_space_csv", None)
     if csv_arg:
         csv_path = Path(csv_arg)
         if not csv_path.is_absolute():
             csv_path = repo / csv_path
+    elif uses_papers_data_layout(args.articles_root):
+        csv_path = repo / PUBGET_COORDINATE_SPACE_CSV
     else:
         csv_path = (
             Path(args.articles_root).parent
@@ -282,7 +380,10 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     work_queue = read_jsonl(processed / "work_queue.jsonl")
     coords_df = load_neuroquery_coords(args.neuroquery_tsv)
     expected_index = coords_index_from_df(coords_df)
-    path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
+    _mapping_path, paths_path = mapping_paths_for_articles_root(
+        repo, args.articles_root
+    )
+    path_index = load_pmcid_paths(paths_path)
     parser_trusted_tables = load_parser_trusted_tables(
         repo / PARSER_TRUSTED_TABLES_RELATIVE
     )
@@ -346,6 +447,7 @@ def step_parse_validate(args: argparse.Namespace) -> None:
     csv_path = _construct_coordinate_space_path(repo, args)
     csv_spaces = load_pubget_coordinate_spaces(csv_path)
     logger.info("Loaded %d pubget coordinate spaces from %s", len(csv_spaces), csv_path)
+    xml_table_owners = build_xml_table_owners(ready, path_index, repo)
     with tqdm(ready) as tables_pbar:
         for item in tables_pbar:
             pmid = int(item["pmid"])
@@ -356,6 +458,65 @@ def step_parse_validate(args: argparse.Namespace) -> None:
                 pmcid, path_index, repo_root=repo
             )
             expected = expected_index.get((pmid, table_id), set())
+            if tables_xml is not None:
+                matched_for_claim = select_extracted_table(
+                    iter_extracted_tables(tables_xml),
+                    table_id=table_id,
+                    table_name=item.get("table_name"),
+                )
+                if matched_for_claim is not None:
+                    owner_table_id = xml_table_owners.get(
+                        (pmid, str(matched_for_claim["table_id"]))
+                    )
+                    if owner_table_id is not None and owner_table_id != table_id:
+                        owner_expected = expected_index.get(
+                            (pmid, owner_table_id), set()
+                        )
+                        skip_status = duplicate_claim_status(
+                            expected, owner_expected
+                        )
+                        status_counts[skip_status] += 1
+                        inv_row = {
+                            "pmid": pmid,
+                            "pmcid": pmcid,
+                            "table_id": table_id,
+                            "table_name": item.get("table_name"),
+                            "validation_status": skip_status,
+                            "table_mode": None,
+                            "n_blocks": 0,
+                            "n_expected": len(expected),
+                            "n_parsed": 0,
+                            "n_missing": len(expected),
+                            "n_extra": 0,
+                            "comparison_cols": None,
+                            "xyz_groups": None,
+                        }
+                        inventory.append(inv_row)
+                        quarantine_summary.append(
+                            {
+                                **inv_row,
+                                "failure_reason": skip_status,
+                                "owner_table_id": owner_table_id,
+                            }
+                        )
+                        if skip_status == "duplicate_id_conflict":
+                            write_quarantine(
+                                quarantine_dir,
+                                pmid=pmid,
+                                table_id=table_id,
+                                tables_xml=tables_xml,
+                                parsed=None,
+                                result={
+                                    "status": skip_status,
+                                    "parsed": set(),
+                                    "expected": expected,
+                                    "missing": sorted(expected),
+                                    "extra": [],
+                                    "n_blocks": 0,
+                                    "mode": None,
+                                },
+                            )
+                        continue
 
             parsed = None
             skip_quarantine_rewrite = False
@@ -765,7 +926,10 @@ def step_text(args: argparse.Namespace) -> None:
     t1 = time.time()
     repo = Path(args.repo_root)
     _paths, processed = _bind_dataset(args)
-    path_index = load_pmcid_paths(repo / "data/mappings/pmcid_paths.json")
+    _mapping_path, paths_path = mapping_paths_for_articles_root(
+        repo, args.articles_root
+    )
+    path_index = load_pmcid_paths(paths_path)
     parsed_blocks = read_jsonl(processed / "parsed_blocks.jsonl")
     if args.limit:
         parsed_blocks = parsed_blocks[: args.limit]
