@@ -224,3 +224,21 @@ python scripts/run_experiments.py \
   --experiments configs/experiments_v5_text2brain.json \
   --only v5_relaxed_short_query_tags
 ```
+
+**PMC fetch after the v5 snapshot**
+
+The v5 snapshot above is unchanged. These counts are the Pubget copy and the missing-paper download.
+
+- Copied Pubget papers: 3708
+- Copy failures: 0
+- Requested missing PMCIDs: 3984
+- Request failures: 0
+- OAI errors: 1832
+- Full-text articles saved: 2152
+- Papers with no PMID: 0
+- Tables with cells: 18126
+- Matching coordinate tables: 9999
+- Verified contrast blocks: 15877
+- New downloaded tables with matching coordinates: 3202
+- New downloaded verified contrast blocks: 5234
+- Copied papers whose table ids changed: 0
