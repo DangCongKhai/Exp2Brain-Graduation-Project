@@ -181,6 +181,40 @@ def test_v4_short_query_run_copies_the_v3_full_encoder_with_patience_50():
     )
 
 
+def test_v6_relaxed_experiment_copies_v5_settings_onto_the_new_dataset():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    v5_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v5_text2brain.json"
+    )
+    v6_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v6_text2brain.json"
+    )
+    ignored = {
+        "experiment_name",
+        "dataset",
+        "experiment_blocks_path",
+        "activation_index_path",
+        "activation_maps_root",
+        "brain_mask_path",
+    }
+    assert set(v6_registry) == {"v6_relaxed_more_papers"}
+    v6_config = build_experiment_config(base, v6_registry, "v6_relaxed_more_papers")
+    v5_config = build_experiment_config(
+        base, v5_registry, "v5_relaxed_short_query_tags"
+    )
+    assert v6_config.dataset == "v6_more_papers"
+    assert v6_config.experiment_blocks_path == (
+        "data/v6_more_papers/processed/experiment_blocks.jsonl"
+    )
+    assert v6_config.brain_mask_path == (
+        "data/v6_more_papers/processed/activation_maps/brain_mask.npy"
+    )
+    assert v6_config.model_dump(exclude=ignored) == v5_config.model_dump(
+        exclude=ignored
+    )
+
+
 def test_v5_corr_weight_runs_copy_the_relaxed_baseline():
     repo_root = Path(__file__).resolve().parents[1]
     base = load_train_config(repo_root / "configs/train_text2brain.json")
