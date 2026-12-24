@@ -117,13 +117,19 @@ python scripts/analyze_experiments.py \
 
 Those reports go under `analysis/diagnostics/` and do not replace the original-text scores. The aggregate table is `outputs/text2brain/correlation_summary.csv`. Per-sample files are `analysis/val_per_sample_correlations_best.csv` and `analysis/test_per_sample_correlations_best.csv`.
 
-On a cloud machine, upload the code, configs, `experiment_blocks.jsonl`, and `activation_maps/`, then train there. Download a finished run with:
+On a cloud machine, upload the code, configs, `experiment_blocks.jsonl`, and `activation_maps/`, then train there. Finished runs are uploaded to `HF_REPO`. Download one the same way as in [Model weights](#model-weights), changing the `--include` path to the run you want.
+
+## Model weights
+
+Checkpoints and analysis reports for every run in this README are on Hugging Face: [DangCongKhai/text2brains-runs](https://huggingface.co/DangCongKhai/text2brains-runs). Each run sits in `<experiment>/seed<N>/`. The reported model is `v6_relaxed_more_papers`, seeds 42–46. The control runs `v6_relaxed_more_papers_no_text_variants` and `v6_relaxed_more_papers_shuffle_train_text` are there too.
 
 ```bash
-hf download <HF_REPO> \
-  --include "full_none_mse/seed42/**" \
+hf download DangCongKhai/text2brains-runs \
+  --include "v6_relaxed_more_papers/seed42/**" \
   --local-dir outputs/text2brain
 ```
+
+This places the run at `outputs/text2brain/v6_relaxed_more_papers/seed42/`, where the analysis and benchmark commands below expect it. No token is needed. Each seed holds three checkpoints of about 1.4 GB each. To fetch only the one used for held-out scores, add `--exclude "*best-mse*" --exclude "*last-epoch*"`.
 
 ## In-distribution results
 
