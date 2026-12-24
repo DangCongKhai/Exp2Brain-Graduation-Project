@@ -1,0 +1,28 @@
+Copyright (c) 2026 Dang Cong Khai. All rights reserved.
+
+This repository, including its source code, configuration files, documentation,
+figures, and trained model outputs, is the property of the copyright holder.
+
+No permission is granted to copy, modify, merge, publish, distribute,
+sublicense, sell, or use any part of this repository, in source or compiled
+form, without prior written permission from the copyright holder.
+
+Viewing the repository on GitHub, and forking it through GitHub's interface as
+permitted by the GitHub Terms of Service, does not grant any of the rights above.
+
+Academic examiners and reviewers of the author's graduation project may read
+and run the code solely to evaluate that project.
+
+Third-party components keep their own licences and terms. These include, but
+are not limited to, SciBERT (Apache License 2.0), NeuroQuery, Neurosynth, the
+Human Connectome Project (HCP) and Individual Brain Charting (IBC) datasets,
+and PubMed Central article content. This notice does not relicense them.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE USE OF THE
+SOFTWARE.
+
+For permission requests, contact the copyright holder through
+https://github.com/DangCongKhai.

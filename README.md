@@ -231,6 +231,12 @@ The brain figures are three contrasts where Exp2Brain beats every baseline on se
 - The Neurosynth baseline is a term association, not the full website meta-analysis, and two queries have no vocabulary entry.
 - Five seeds are reported. The brain panels are examples, not every task.
 
+## License
+
+Copyright (c) 2026 Dang Cong Khai. All rights reserved. You may not copy, modify, distribute, or use this code without written permission. See [LICENSE](LICENSE).
+
+Third-party models, datasets, and article content keep their own terms. These include SciBERT, NeuroQuery, Neurosynth, HCP, IBC, and PubMed Central.
+
 ## References
 
 - Dockès et al., NeuroQuery
