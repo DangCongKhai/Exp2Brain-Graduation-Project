@@ -4,6 +4,10 @@ Exp2Brain predicts a brain activation map from a short description of one neuroi
 
 The encoder is SciBERT. The decoder is a 3D convolutional network. Training uses PyTorch Lightning. Maps live on a cropped 4 mm MNI grid of shape `(40, 48, 40)`.
 
+![Exp2Brain pipeline. The parser turns each table contrast into a target map. An LLM rewrites and paraphrases the contrast text. Fine-tuned SciBERT and a 3D transposed-convolution decoder predict the map from one sampled sentence.](docs/exp2brain_architecture.png)
+
+*Figure 1. Exp2Brain pipeline. The parser reads each activation table and builds one target map per contrast from its reported peaks. Qwen3.5 uses the paper title, abstract, methods, table labels, captions, and notes to rewrite each contrast as a short sentence and generate paraphrases. During training, one sentence is sampled per map. Fine-tuned SciBERT encodes it into a 768-d vector. A dense layer reshapes that vector into a 4 × 5 × 4 volume with 64 channels. Four transposed-convolution blocks upsample it, and a final 3 × 3 × 3 convolution produces the one-channel activation map.*
+
 ## Setup
 
 ```bash
@@ -199,19 +203,21 @@ Three claims were fixed before the five-seed runs:
 - Pairwise closes the gap with Text2Brain: met. The bootstrap difference is +0.018, with a 95% interval of [-0.033, 0.060]. The interval includes 0 and stays above -0.05.
 - Between-query correlation stays below 0.70: met. The five-seed mean is 0.608.
 
-Exp2Brain has the highest mean Dice among these models. NeuroQuery still ranks maps more distinctly: its pairwise accuracy is 0.692 and its between-query correlation is 0.259. The brain panels below are examples, not the five-seed result.
+Exp2Brain has the highest mean Dice among these models. NeuroQuery still ranks maps more distinctly: its pairwise accuracy is 0.692 and its between-query correlation is 0.259. The figures below come from the seed 42 run, not the five-seed result.
 
-![Paired Dice AUC. Exp2Brain is the top row. Other rows show the paired p-value.](docs/benchmark/dice_auc_paired_tests.png)
+The box plot shows per-contrast Dice AUC for seed 42. The *p* values are unadjusted paired t-tests against Exp2Brain on that seed. Neurosynth's two missed queries count as 0 here, so *n* is 47 for every row.
+
+![Paired Dice AUC for seed 42. Exp2Brain is the top row. Other rows show the paired p-value.](docs/benchmark/dice_auc_paired_tests.png)
 
 Grey bars are the IBC↔HCP Dice AUC. Contrasts are sorted from the most reliable on the left.
 
-![Dice AUC on the 21 reliable contrasts.](docs/benchmark/dice_auc_barplot_reliable.png)
+![Dice AUC on the 21 reliable contrasts, seed 42.](docs/benchmark/dice_auc_barplot_reliable.png)
 
-The brain figures are three contrasts where Exp2Brain beats every baseline, drawn with seed 0: emotional face comparison vs shape comparison, move right hand, and body image 2-back vs fixation. In the overlap figure, blue is the target only, red is the prediction only, and yellow is the intersection. The left-hand percent is the top-k threshold.
+The brain figures are three contrasts where Exp2Brain beats every baseline on seed 42, sampled with `random.Random(0)`: move right foot, move left foot, and body image 0-back task vs fixation. In the overlap figure, blue is the target only, red is the prediction only, and yellow is the intersection. The left-hand percent is the top-k threshold.
 
-![Overlap for emotional face comparison vs shape comparison.](docs/benchmark/dice_overlap_faces_shapes.png)
+![Overlap for body image 0-back task vs fixation.](docs/benchmark/dice_overlap_wm_0bk_body.png)
 
-![Top-k surfaces for the same contrast. Each row is one threshold.](docs/benchmark/threshold_montage_faces_shapes.png)
+![Top-k surfaces for the same contrast. Each row is one threshold.](docs/benchmark/threshold_montage_wm_0bk_body.png)
 
 ![All three sampled contrasts at the top 20%.](docs/benchmark/contrasts_dice_20.png)
 
@@ -219,9 +225,7 @@ The brain figures are three contrasts where Exp2Brain beats every baseline, draw
 
 - Training targets are sparse Gaussians on reported peaks. They are not the original study images, and Pearson *r* is noisy when a contrast has few peaks.
 - Rewritten training text still varies in quality.
-- A large decoder step can drive an output BatchNorm toward zero and blank the prediction. Checkpoints are about 1 GB each.
-- The Dice lead over Text2Brain is small in absolute terms. Perfect Dice AUC is 0.25.
-- Pairwise accuracy is statistically tied with Text2Brain and still below NeuroQuery.
+- Pairwise accuracy is statistically tied with Text2Brain and still below NeuroQuery. Future investigation in adding more papers can help!
 - Between-query correlation is about 0.61, so predicted maps remain fairly similar across queries.
 - IBC reliability exists for 38 contrasts, and 21 of those sit above the mean. That reference is not a score the model is expected to reach.
 - The Neurosynth baseline is a term association, not the full website meta-analysis, and two queries have no vocabulary entry.
@@ -237,10 +241,10 @@ The brain figures are three contrasts where Exp2Brain beats every baseline, draw
 
 ## Troubleshooting
 
-| Symptom | Fix |
-|---|---|
-| `ModuleNotFoundError: nimare` | Run `.venv/bin/python`, not system Python |
-| Analysis will not overwrite an old folder | Run `python scripts/analyze_experiments.py --migrate-analysis` once |
-| Missing joined rows | Confirm an activation map exists for each exported block |
-| `last-epoch` does not match the log | Training expects the final checkpoint to be the last logged epoch |
-| A Hugging Face download lands in the wrong place | Download into `outputs/text2brain` |
+| Symptom                                          | Fix                                                                                                            |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `ModuleNotFoundError: nimare`                    | Run `.venv/bin/python`, not system Python or activate your virtual environment by: `source .venv/bin/activate` |
+| Analysis will not overwrite an old folder        | Run `python scripts/analyze_experiments.py --migrate-analysis` once                                            |
+| Missing joined rows                              | Confirm an activation map exists for each exported block                                                       |
+| `last-epoch` does not match the log              | Training expects the final checkpoint to be the last logged epoch                                              |
+| A Hugging Face download lands in the wrong place | Download into `outputs/text2brain`                                                                             |
