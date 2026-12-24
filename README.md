@@ -20,17 +20,22 @@ pip install -e ".[dev]"
 Python 3.12 or newer. A GPU is needed for full training. Optional `.env` keys:
 
 ```bash
-GEMINI_API_KEY=...    # text rewrite
-HF_TOKEN=...          # upload or download runs
+LOCAL_BASE_URL=http://localhost:1234/v1   # OpenAI-compatible endpoint for text rewrite and paraphrase
+LOCAL_MODEL=qwen/qwen3.5-9b               # model used to build v6_more_papers
+HF_TOKEN=...                              # upload or download runs
 HF_REPO=your-user/text2brains-runs
 ```
 
-Training and analysis need these files already built:
+The default rewriter is `locally`, which calls the endpoint above. `GEMINI_API_KEY` is only needed with `--rewriter gemini`.
 
-- `data/v4_short_query/processed/experiment_blocks.jsonl`
-- `data/v4_short_query/processed/activation_maps/index.jsonl`
-- `data/v4_short_query/processed/activation_maps/**/*.npy`
-- `data/v4_short_query/processed/activation_maps/brain_mask.npy`
+Training and analysis on the reported v6 runs need these files already built:
+
+- `data/v6_more_papers/processed/experiment_blocks.jsonl`
+- `data/v6_more_papers/processed/activation_maps/index.jsonl`
+- `data/v6_more_papers/processed/activation_maps/**/*.npy`
+- `data/v6_more_papers/processed/activation_maps/brain_mask.npy`
+
+An experiment picks its folder through the `dataset` field in its registry entry. The v6 runs set `"dataset": "v6_more_papers"`.
 
 ## Layout
 
@@ -60,8 +65,8 @@ Training maps come from published peak coordinates, not from the original statis
 Rebuild only when parsing or map construction changes. That path also needs `pubget_data/` and the NeuroQuery files.
 
 ```bash
-python scripts/run_pipeline.py --step all --rewriter gemini
-python scripts/build_activation_maps.py
+python scripts/run_pipeline.py --dataset v6_more_papers --step all --rewriter locally --paraphrase-provider locally
+python scripts/build_activation_maps.py --dataset v6_more_papers
 ```
 
 `--llm-structure` and `--llm-coord-space` handle harder tables. `--keyword-split` holds out by keyword instead of by PMID. `--limit N` is for debugging.
@@ -122,16 +127,21 @@ hf download <HF_REPO> \
 
 ## In-distribution results
 
-Mean brain-masked Pearson *r*, seed 42, from `correlation_summary.csv`.
+Mean brain-masked Pearson *r* on the `v6_more_papers` splits, from each run's `analysis/correlation_summary.csv`. Val and test use the `best-corr` checkpoint. Last-epoch train *r* measures memorization. Five-seed rows show mean ± SD over seeds 42–46. Control rows are seed 42.
 
-| Experiment | Train best | Val best | Test best |
+| Run | Val *r* | Test *r* | Train *r*, last epoch |
 |---|---:|---:|---:|
-| `full_none_mse` | 0.090 | 0.066 | 0.064 |
-| `full_relu_mse` | 0.007 | 0.006 | 0.007 |
-| `sigmoid_peak_weighted_mse` | 0.089 | — | 0.064 |
-| `none_peak_weighted_mse` | 0.092 | — | 0.060 |
+| `v6_relaxed_more_papers`, 5 seeds | 0.0794 ± 0.0002 | 0.0756 ± 0.0006 | 0.275 ± 0.004 |
+| `v6_relaxed_more_papers`, seed 42 | 0.0794 | 0.0759 | 0.268 |
+| No paraphrases (`v6_relaxed_more_papers_no_text_variants`) | 0.0774 | 0.0729 | 0.350 |
+| Shuffled training pairs (`v6_relaxed_more_papers_shuffle_train_text`) | 0.0568 | 0.0549 | 0.204 |
+| Shuffled text at inference, seed 42 checkpoint | 0.0405 | 0.0387 | — |
 
-`full_none_mse` is the strongest full-data run in that table. A ReLU output activation collapses and is not a useful baseline. Output BatchNorm can also collapse: after a large update its scale goes toward zero and the predicted map becomes nearly constant. Removing output BatchNorm makes small subsets easier to memorize, and the best validation checkpoint can get worse because that memorization starts earlier.
+Training on mismatched text–map pairs cuts held-out *r* by about 30%, and feeding wrong sentences to the trained model halves it. The paired text carries signal beyond a spatial prior. The shuffled-pair model still scores above 0 because an average activation pattern correlates with most maps. That model is no better than the mean training map on HCP (see below).
+
+Removing paraphrases lowers held-out *r* and raises last-epoch train *r* from 0.268 to 0.350, so paraphrases reduce memorization. On HCP that run has a higher Dice AUC (0.109) but lower pairwise accuracy (0.556) and higher between-query correlation (0.845) than the seed 42 v6 run. It moves toward one shared map.
+
+The v5 five-seed run (`v5_relaxed_short_query_tags`) reaches val 0.0764 ± 0.0006 and test 0.0759 ± 0.0003. Its splits come from a smaller paper set, so compare v5 and v6 on the HCP benchmark rather than on these numbers.
 
 ## External benchmark
 
@@ -254,3 +264,5 @@ Third-party models, datasets, and article content keep their own terms. These in
 | Missing joined rows                              | Confirm an activation map exists for each exported block                                                       |
 | `last-epoch` does not match the log              | Training expects the final checkpoint to be the last logged epoch                                              |
 | A Hugging Face download lands in the wrong place | Download into `outputs/text2brain`                                                                             |
+
+For more information, please contact Dang Cong Khai at dangcongkhai2k5@gmail.com!
