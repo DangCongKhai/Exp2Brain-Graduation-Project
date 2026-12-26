@@ -1,0 +1,17 @@
+{
+  "dataset": "v6_more_papers",
+  "split_seed": 43,
+  "source_jsonl": "/Users/mac/Desktop/Code/Personal_Project/VNUK/Graduation_Project/data/v6_more_papers/processed/experiment_blocks.jsonl",
+  "n_blocks": 17064,
+  "n_pmids": 5789,
+  "n_train_blocks": 13050,
+  "n_val_blocks": 2305,
+  "n_test_blocks": 1709,
+  "n_train_pmids": 4442,
+  "n_val_pmids": 757,
+  "n_test_pmids": 590,
+  "n_blocks_without_maps": 3,
+  "test_ratio": 0.1,
+  "val_ratio": 0.15,
+  "keyword_split": false
+}
