@@ -202,6 +202,10 @@ def test_v6_relaxed_experiment_copies_v5_settings_onto_the_new_dataset():
         "v6_relaxed_more_papers",
         "v6_relaxed_more_papers_shuffle_train_text",
         "v6_relaxed_more_papers_no_text_variants",
+        "v6_relaxed_more_papers_split43",
+        "v6_relaxed_more_papers_split44",
+        "v6_relaxed_more_papers_split45",
+        "v6_relaxed_more_papers_split46",
     }
     v6_config = build_experiment_config(base, v6_registry, "v6_relaxed_more_papers")
     v5_config = build_experiment_config(
@@ -242,6 +246,42 @@ def test_v6_ablation_runs_change_only_the_named_training_text_setting():
     assert no_variants.model_dump(exclude={"experiment_name", "use_text_variants"}) == (
         baseline.model_dump(exclude={"experiment_name", "use_text_variants"})
     )
+
+
+def test_v6_split_runs_only_change_the_experiment_blocks_path():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    registry = load_experiment_registry(
+        repo_root / "configs/experiments_v6_text2brain.json"
+    )
+    baseline = build_experiment_config(base, registry, "v6_relaxed_more_papers")
+    shared_map_paths = {
+        "activation_index_path": (
+            "data/v6_more_papers/processed/activation_maps/index.jsonl"
+        ),
+        "activation_maps_root": "data/v6_more_papers/processed/activation_maps",
+        "brain_mask_path": (
+            "data/v6_more_papers/processed/activation_maps/brain_mask.npy"
+        ),
+    }
+    for split_seed in (43, 44, 45, 46):
+        experiment_name = f"v6_relaxed_more_papers_split{split_seed}"
+        split_config = build_experiment_config(base, registry, experiment_name)
+        assert split_config.dataset == "v6_more_papers"
+        assert split_config.experiment_blocks_path == (
+            "data/v6_more_papers/processed/splits/"
+            f"split_seed_{split_seed}/experiment_blocks.jsonl"
+        )
+        assert split_config.activation_index_path == shared_map_paths[
+            "activation_index_path"
+        ]
+        assert split_config.activation_maps_root == shared_map_paths[
+            "activation_maps_root"
+        ]
+        assert split_config.brain_mask_path == shared_map_paths["brain_mask_path"]
+        assert split_config.model_dump(
+            exclude={"experiment_name", "experiment_blocks_path"}
+        ) == baseline.model_dump(exclude={"experiment_name", "experiment_blocks_path"})
 
 
 def test_v5_corr_weight_runs_copy_the_relaxed_baseline():
@@ -478,13 +518,14 @@ def test_run_experiment_analysis_requests_last_checkpoint(monkeypatch, tmp_path)
 
     monkeypatch.setattr("scripts.run_experiments.subprocess.run", fake_run)
     exit_code = run_experiment_analysis(
-        tmp_path, tmp_path / "experiments.json", "overfit_subset128_mse"
+        tmp_path, tmp_path / "experiments.json", "overfit_subset128_mse", 42
     )
     assert exit_code == 0
     command = list(captured["command"])
     assert command[command.index("--checkpoints") + 1] == "best-corr,last"
     assert command[command.index("--splits") + 1] == "train,val,test"
     assert command[command.index("--only") + 1] == "overfit_subset128_mse"
+    assert command[command.index("--seed") + 1] == "42"
 
 
 def test_write_train_time_records_elapsed_seconds(tmp_path):
