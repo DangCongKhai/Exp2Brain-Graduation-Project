@@ -6,7 +6,7 @@ The encoder is SciBERT. The decoder is a 3D convolutional network. Training uses
 
 ![Exp2Brain pipeline. The parser turns each table contrast into a target map. An LLM rewrites and paraphrases the contrast text. Fine-tuned SciBERT and a 3D transposed-convolution decoder predict the map from one sampled sentence.](docs/exp2brain_architecture.png)
 
-*Figure 1. Exp2Brain pipeline. The parser reads each activation table and builds one target map per contrast from its reported peaks. Qwen3.5 uses the paper title, abstract, methods, table labels, captions, and notes to rewrite each contrast as a short sentence and generate paraphrases. During training, one sentence is sampled per map. Fine-tuned SciBERT encodes it into a 768-d vector. A dense layer reshapes that vector into a 4 × 5 × 4 volume with 64 channels. Four transposed-convolution blocks upsample it, and a final 3 × 3 × 3 convolution produces the one-channel activation map.*
+*Figure 1. Exp2Brain pipeline. The parser reads each activation table and builds one target map per contrast from its reported peaks. Qwen3.5 uses the paper title, abstract, methods, table labels, captions, and notes to rewrite each contrast as a short sentence and generate paraphrases. During training, one sentence is sampled per map. Fine-tuned SciBERT encodes it into a 768-d vector. A dense layer reshapes that vector into a 4 × 5 × 4 volume with 64 channels. Three transposed-convolution blocks upsample it, and a final 3 × 3 × 3 convolution produces the one-channel activation map.*
 
 ## Setup
 
@@ -47,7 +47,7 @@ An experiment picks its folder through the `dataset` field in its registry entry
 | `configs/` | Base training config and experiment registries |
 | `data/<dataset>/processed/` | Exported blocks, caches, and activation maps for one dataset version |
 | `data/external/` | Local HCP, IBC, and Neurosynth files (not committed) |
-| `docs/benchmark/` | Figures embedded below |
+| `docs/` | Pipeline, map-construction, model, and benchmark figures |
 | `outputs/text2brain/` | Checkpoints, logs, and correlation reports |
 | `outputs/external_benchmark/` | Benchmark tables and brain figures |
 
@@ -72,6 +72,24 @@ python scripts/build_activation_maps.py --dataset v6_more_papers
 `--llm-structure` and `--llm-coord-space` handle harder tables. `--keyword-split` holds out by keyword instead of by PMID. `--limit N` is for debugging.
 
 Each reported peak is converted to MNI when needed, rendered as a 9 mm FWHM Gaussian on the 4 mm grid, brain-masked, cropped, and max-normalized.
+
+![Activation-map construction from paper XML. Tables are parsed into contrast peaks. Peak coordinates and coordinate space are resolved on two branches, then joined at rasterization.](docs/brain_activation_map_curation_flow.png)
+
+*Figure 2. Construction of experiment-level activation maps. The parser extracts peaks for each contrast. Non-peak tables are removed, and failed tables fall back to NeuroQuery coordinates. Coordinate space is resolved from the paper, with an LLM fallback, then Talairach peaks are converted to MNI. Peaks are rasterized as 9 mm FWHM Gaussians on the 4 mm grid and prepared as the training target.*
+
+The current v6 export is the seed-42 paper split. Extra paper splits reuse the same maps and rewrite only the `split` labels:
+
+```bash
+python scripts/build_split_seeds.py --dataset v6_more_papers --split-seeds 43,44,45,46
+```
+
+That writes `data/v6_more_papers/processed/splits/split_seed_<N>/experiment_blocks.jsonl`. Training for `v6_relaxed_more_papers_split<N>` reads that file. The shared maps stay in `activation_maps/`. The canonical `experiment_blocks.jsonl` is left unchanged.
+
+## Model
+
+![Exp2Brain model. A contrast sentence is encoded by fine-tuned SciBERT, projected to a 3D feature volume, and decoded into a predicted activation map.](docs/model_architecture.png)
+
+*Figure 3. Exp2Brain model. Fine-tuned SciBERT encodes the contrast sentence into a 768-d vector. A dense layer reshapes that vector into a 4 × 5 × 4 volume with 64 channels. Three transposed-convolution blocks upsample it, and a final 3 × 3 × 3 convolution produces the one-channel predicted activation map.*
 
 ## Train and score
 
@@ -116,6 +134,24 @@ python scripts/analyze_experiments.py \
 ```
 
 Those reports go under `analysis/diagnostics/` and do not replace the original-text scores. The aggregate table is `outputs/text2brain/correlation_summary.csv`. Per-sample files are `analysis/val_per_sample_correlations_best.csv` and `analysis/test_per_sample_correlations_best.csv`.
+
+Paper-split cross-validation keeps training seed 42 and changes only the held-out papers. `seed42` in the run folder is the training seed. The split seed is in the experiment name:
+
+```bash
+python scripts/run_experiments.py \
+  --experiments configs/experiments_v6_text2brain.json \
+  --only v6_relaxed_more_papers_split43,v6_relaxed_more_papers_split44,v6_relaxed_more_papers_split45,v6_relaxed_more_papers_split46 \
+  --seeds 42 \
+  --keep-alive
+```
+
+Each finished run is `outputs/text2brain/v6_relaxed_more_papers_split<N>/seed42/`. After the HCP/IBC benchmark for those runs and for the original `v6_relaxed_more_papers/seed42` run:
+
+```bash
+python scripts/aggregate_cv_splits.py
+```
+
+That report compares the five paper splits. It is separate from the five training-seed summary.
 
 On a cloud machine, upload the code, configs, `experiment_blocks.jsonl`, and `activation_maps/`, then train there. Finished runs are uploaded to `HF_REPO`. Download one the same way as in [Model weights](#model-weights), changing the `--include` path to the run you want.
 
