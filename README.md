@@ -265,13 +265,15 @@ Grey bars are the IBC↔HCP Dice AUC. Contrasts are sorted from the most reliabl
 
 ![Dice AUC on the 21 reliable contrasts, seed 42.](docs/benchmark/dice_auc_barplot_reliable.png)
 
-The brain figures are three contrasts where Exp2Brain beats every baseline on seed 42, sampled with `random.Random(0)`: move right foot, move left foot, and body image 0-back task vs fixation. In the overlap figure, blue is the target only, red is the prediction only, and yellow is the intersection. The left-hand percent is the top-k threshold.
+The seed-42 brain figures show **Visual feature matching vs fixation**, **Move right hand**, **Mental motion vs random motion**. Exp2Brain has higher Dice AUC than all four baselines on these examples. The selection ranks Dice AUC winners with IBC maps first and picks at most one contrast per HCP task family with no shared label keywords.
 
-![Overlap for body image 0-back task vs fixation.](docs/benchmark/dice_overlap_wm_0bk_body.png)
+Each continuous map has a horizontal color scale directly below the brains, in native intensity units. The scale endpoints show the displayed cutoff and maximum. Dice uses the complete top-k voxel masks. Exp2Brain's Dice is bold when it exceeds the other displayed predictions at that threshold. IBC is a reference map. In the overlap figure, blue marks target-only voxels, red marks prediction-only voxels, and yellow marks the intersection.
 
-![Top-k surfaces for the same contrast. Each row is one threshold.](docs/benchmark/threshold_montage_wm_0bk_body.png)
+![Top-k mask overlap for Visual feature matching vs fixation.](docs/benchmark/dice_overlap_relational_match.png)
 
-![All three sampled contrasts at the top 20%.](docs/benchmark/contrasts_dice_20.png)
+![Top 10%, 20%, and 30% surface maps with individual intensity scales for Visual feature matching vs fixation.](docs/benchmark/threshold_montage_relational_match.png)
+
+![Three distinct contrasts at the top 20%, with a separate intensity scale under each map.](docs/benchmark/contrasts_dice_20.png)
 
 ## Limitations
 
