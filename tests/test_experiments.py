@@ -206,6 +206,9 @@ def test_v6_relaxed_experiment_copies_v5_settings_onto_the_new_dataset():
         "v6_relaxed_more_papers_split44",
         "v6_relaxed_more_papers_split45",
         "v6_relaxed_more_papers_split46",
+        "v6_frozen_encoder_brain_masked_mse_paraphrase",
+        "v6_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase",
+        "v6_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase",
     }
     v6_config = build_experiment_config(base, v6_registry, "v6_relaxed_more_papers")
     v5_config = build_experiment_config(
@@ -282,6 +285,45 @@ def test_v6_split_runs_only_change_the_experiment_blocks_path():
         assert split_config.model_dump(
             exclude={"experiment_name", "experiment_blocks_path"}
         ) == baseline.model_dump(exclude={"experiment_name", "experiment_blocks_path"})
+
+
+def test_v6_loss_comparison_copies_the_v3_frozen_encoder_runs():
+    repo_root = Path(__file__).resolve().parents[1]
+    base = load_train_config(repo_root / "configs/train_text2brain.json")
+    v3_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v3_text2brain.json"
+    )
+    v6_registry = load_experiment_registry(
+        repo_root / "configs/experiments_v6_text2brain.json"
+    )
+    baseline = build_experiment_config(base, v6_registry, "v6_relaxed_more_papers")
+    ignored = {
+        "experiment_name",
+        "dataset",
+        "experiment_blocks_path",
+        "activation_index_path",
+        "activation_maps_root",
+        "brain_mask_path",
+        "text_variant_checks",
+        "early_stopping_patience",
+    }
+    for loss_name in (
+        "brain_masked_mse",
+        "brain_masked_peak_weighted_mse",
+        "brain_masked_peak_weighted_mse_corr",
+    ):
+        suffix = f"frozen_encoder_{loss_name}_paraphrase"
+        v3_config = build_experiment_config(base, v3_registry, f"v3_{suffix}")
+        v6_config = build_experiment_config(base, v6_registry, f"v6_{suffix}")
+        assert v6_config.loss_name == loss_name
+        assert v6_config.freeze_encoder is True
+        assert v6_config.early_stopping_patience == 50
+        assert v6_config.dataset == "v6_more_papers"
+        assert v6_config.experiment_blocks_path == baseline.experiment_blocks_path
+        assert v6_config.text_variant_checks == baseline.text_variant_checks
+        assert v6_config.model_dump(exclude=ignored) == v3_config.model_dump(
+            exclude=ignored
+        )
 
 
 def test_v5_corr_weight_runs_copy_the_relaxed_baseline():

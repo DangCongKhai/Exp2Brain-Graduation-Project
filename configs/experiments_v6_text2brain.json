@@ -184,5 +184,77 @@
     "freeze_encoder": false,
     "encoder_pooling": "pooler",
     "weight_decay": 1e-3
+  },
+  "v6_frozen_encoder_brain_masked_mse_paraphrase": {
+    "dataset": "v6_more_papers",
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_mse",
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "text_variant_checks": [
+      "ok",
+      "hidden_swap",
+      "phrase_not_copied",
+      "side_not_found",
+      "direction_dropped",
+      "compare_word_missing",
+      "synonym_cap",
+      "task_required"
+    ],
+    "shuffle_train_text": false,
+    "early_stopping_patience": 50,
+    "freeze_encoder": true,
+    "weight_decay": 1e-6
+  },
+  "v6_frozen_encoder_brain_masked_peak_weighted_mse_paraphrase": {
+    "dataset": "v6_more_papers",
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse",
+    "peak_weight": 10.0,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "text_variant_checks": [
+      "ok",
+      "hidden_swap",
+      "phrase_not_copied",
+      "side_not_found",
+      "direction_dropped",
+      "compare_word_missing",
+      "synonym_cap",
+      "task_required"
+    ],
+    "shuffle_train_text": false,
+    "early_stopping_patience": 50,
+    "freeze_encoder": true,
+    "weight_decay": 1e-6
+  },
+  "v6_frozen_encoder_brain_masked_peak_weighted_mse_corr_paraphrase": {
+    "dataset": "v6_more_papers",
+    "output_activation": "none",
+    "output_batchnorm": true,
+    "loss_name": "brain_masked_peak_weighted_mse_corr",
+    "peak_weight": 10.0,
+    "corr_weight": 0.01,
+    "train_subset_size": null,
+    "input_text_mode": "original",
+    "use_text_variants": true,
+    "text_variant_checks": [
+      "ok",
+      "hidden_swap",
+      "phrase_not_copied",
+      "side_not_found",
+      "direction_dropped",
+      "compare_word_missing",
+      "synonym_cap",
+      "task_required"
+    ],
+    "shuffle_train_text": false,
+    "early_stopping_patience": 50,
+    "freeze_encoder": true,
+    "weight_decay": 1e-6
   }
 }
