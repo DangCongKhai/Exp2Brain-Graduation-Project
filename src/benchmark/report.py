@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import ListedColormap, Normalize
+from matplotlib.lines import Line2D
 from matplotlib.ticker import MultipleLocator
 from scipy import stats
 
@@ -319,17 +320,21 @@ def plot_dice_auc_distribution(
     paired: dict[str, dict[str, float | None]],
     reference_model: str,
     output_path: Path,
+    *,
+    seed_label: str | None = None,
 ) -> None:
     """Horizontal box-and-strip plot of per-contrast Dice AUC.
 
     The reference model is the top row and has no p-value. Each other row is
-    annotated with the paired t-test p-value against that reference.
+    annotated with the supplied unadjusted paired-sample t-test p-value.
+    For a seed aggregate, the caller also supplies the paired contrast counts.
 
     Args:
         scores (list[PerContrastScore]): Per-contrast Dice AUC scores.
         paired: ``t`` and ``p`` for each model compared with the reference.
         reference_model (str): Model drawn on the top row.
         output_path (Path): PNG destination.
+        seed_label: Label for a seed-averaged analysis. Omit for a single run.
     """
     series: list[tuple[str, list[float]]] = []
     for model_name in _distribution_model_order(reference_model, scores):
@@ -344,7 +349,9 @@ def plot_dice_auc_distribution(
         return
     positions = list(range(len(series) - 1, -1, -1))
     figure, axis = plt.subplots(figsize=(8.4, 0.54 * len(series) + 1.18))
-    figure.subplots_adjust(left=0.19, right=0.77, top=0.87, bottom=0.18)
+    figure.subplots_adjust(left=0.19, right=0.77, top=0.81 if seed_label else 0.87, bottom=0.18)
+    if seed_label:
+        figure.suptitle(f"HCP Dice AUC across contrasts  ·  {seed_label}", fontsize=11, y=0.97)
     axis.set_axisbelow(True)
     axis.grid(axis="x", color="#d3d3d3", linewidth=0.8)
     axis.spines[["top", "right"]].set_visible(False)
@@ -384,12 +391,19 @@ def plot_dice_auc_distribution(
     axis.set_xlim(min(0.0, low) - 0.04 * span, high + 0.045 * span)
     axis.set_ylim(-0.5, len(series) - 0.5)
     axis.xaxis.set_major_locator(MultipleLocator(0.02))
-    axis.text(1.04, 1.025, "Paired $t$-test vs. " + _display_name(reference_model),
+    heading = (
+        "Paired $t$-test · unadjusted" if seed_label
+        else "Paired $t$-test vs. " + _display_name(reference_model)
+    )
+    axis.text(1.04, 1.025, heading,
               transform=axis.transAxes, fontsize=9, color="#4f4f4f", clip_on=False)
     for (model_name, _values), position in zip(series, positions):
         if model_name == reference_model:
             continue
-        p_label = _format_p_value(paired.get(model_name, {}).get("p"))
+        comparison = paired.get(model_name, {})
+        p_label = _format_p_value(comparison.get("p"))
+        if seed_label and p_label and comparison.get("n") is not None:
+            p_label += rf"  $(n={comparison['n']})$"
         if not p_label:
             continue
         axis.text(
@@ -418,6 +432,9 @@ def plot_reliable_dice(
     scores: list[PerContrastScore],
     reliability: list[ReliabilityRow],
     output_path: Path,
+    *,
+    seed_label: str | None = None,
+    exp2brain_sd: dict[str, float] | None = None,
 ) -> None:
     """Bar chart of Dice AUC on the reliable contrasts, sorted by IBC–HCP agreement.
 
@@ -428,6 +445,8 @@ def plot_reliable_dice(
         scores (list[PerContrastScore]): Per-contrast scores.
         reliability (list[ReliabilityRow]): Reliability rows.
         output_path (Path): PNG destination.
+        seed_label: Label for a seed-averaged analysis.
+        exp2brain_sd: Sample SD across seeds by contrast, used for error bars.
     """
     reliable = [row for row in reliability if row.reliable]
     reliable.sort(key=lambda row: row.dice_auc, reverse=True)
@@ -435,37 +454,68 @@ def plot_reliable_dice(
         return
     contrast_ids = [row.contrast_id for row in reliable]
     labels = [row.query_text for row in reliable]
-    model_names = ["IBC contrast", *list(dict.fromkeys(score.model for score in scores))]
+    model_names = ["IBC contrast", *_distribution_model_order("exp2brain", scores)]
     lookup = {(score.model, score.contrast_id): score.dice_auc for score in scores}
     ibc_dice = {row.contrast_id: row.dice_auc for row in reliable}
     positions = np.arange(len(contrast_ids))
     width = 0.8 / max(len(model_names), 1)
-    figure, axis = plt.subplots(figsize=(max(14, len(contrast_ids) * 0.55), 6.4))
+    size = (max(14, len(contrast_ids) * 0.72), 6.1) if seed_label else (14, 6.4)
+    figure, axis = plt.subplots(figsize=size)
     default_colors = list(plt.rcParams["axes.prop_cycle"].by_key()["color"])
     color_index = 0
+    has_missing = False
     for model_index, model_name in enumerate(model_names):
         if model_name == "IBC contrast":
             heights = [ibc_dice[contrast_id] for contrast_id in contrast_ids]
             color = "#9e9e9e"
         else:
-            heights = [lookup.get((model_name, contrast_id), 0.0) for contrast_id in contrast_ids]
-            color = default_colors[color_index % len(default_colors)]
+            missing_value = np.nan if seed_label else 0.0
+            heights = [lookup.get((model_name, contrast_id), missing_value) for contrast_id in contrast_ids]
+            default = default_colors[color_index % len(default_colors)]
+            color = _BOXPLOT_COLORS.get(model_name, default) if seed_label else default
             color_index += 1
+        x = positions + model_index * width
+        sd = (
+            [exp2brain_sd[c] for c in contrast_ids]
+            if exp2brain_sd is not None and model_name == "exp2brain" else None
+        )
+        label = "Exp2Brain (mean ± 1 SD)" if sd is not None else _display_name(model_name)
         axis.bar(
-            positions + model_index * width,
+            x,
             heights,
             width=width,
-            label=_display_name(model_name),
+            label=label,
             color=color,
+            yerr=sd,
+            error_kw={"elinewidth": 0.8, "capsize": 2, "ecolor": "#272727"},
         )
+        if seed_label:
+            missing = ~np.isfinite(heights)
+            if np.any(missing):
+                has_missing = True
+                axis.scatter(x[missing], np.full(missing.sum(), 0.003), marker="x",
+                             s=22, color="#424242", linewidths=1.2, zorder=4)
     axis.set_xticks(positions + width * (len(model_names) - 1) / 2)
-    axis.set_xticklabels(labels, rotation=70, ha="right", fontsize=8)
+    axis.set_xticklabels(labels, rotation=55 if seed_label else 70, ha="right", fontsize=9 if seed_label else 8)
     axis.set_ylabel("Dice AUC")
-    axis.set_title("Dice AUC on above-mean IBC–HCP contrasts")
-    axis.legend(fontsize=8, frameon=False, loc="center left", bbox_to_anchor=(1.01, 0.5))
+    if seed_label:
+        figure.suptitle(f"Dice AUC on {len(reliable)} reliable HCP contrasts  ·  {seed_label}", y=0.98, fontsize=13)
+        axis.set_axisbelow(True)
+        axis.grid(axis="y", color="#e2e2e2", linewidth=0.7)
+        axis.spines[["top", "right"]].set_visible(False)
+        axis.set_xlim(-0.35, len(reliable) - 1 + len(model_names) * width + 0.25)
+        handles, labels = axis.get_legend_handles_labels()
+        if has_missing:
+            handles.append(Line2D([], [], marker="x", color="#424242", linestyle="none"))
+            labels.append("No prediction")
+        axis.legend(handles, labels, fontsize=9, frameon=False, loc="lower center",
+                    bbox_to_anchor=(0.5, 1.01), ncols=len(handles))
+    else:
+        axis.set_title("Dice AUC on above-mean IBC–HCP contrasts")
+        axis.legend(fontsize=8, frameon=False, loc="center left", bbox_to_anchor=(1.01, 0.5))
     figure.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=150, bbox_inches="tight")
+    figure.savefig(output_path, dpi=220 if seed_label else 150, bbox_inches="tight")
     plt.close(figure)
 
 

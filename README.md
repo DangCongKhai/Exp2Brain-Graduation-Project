@@ -223,6 +223,13 @@ Targets and predictions are resampled to `(40, 48, 40)`. Scores use voxels insid
 ```
 
 The aggregate writes `outputs/external_benchmark/v6_relaxed_more_papers/seed_summary.json`.
+Draw the publication figures from the archived per-contrast scores and seed summary:
+
+```bash
+.venv/bin/python -m scripts.plot_benchmark_seed_aggregate \
+  --benchmark-dir outputs/external_benchmark/v6_relaxed_more_papers \
+  --label "Exp2Brain v6"
+```
 
 ### Benchmark results
 
@@ -238,14 +245,14 @@ Five-seed means for `v6_relaxed_more_papers`, seeds 42–46. Exp2Brain values in
 
 Neurosynth misses `Move tongue` and `2-back vs 0-back`. Those two queries add Dice AUC 0.
 
-The five-seed paired tests average each contrast across seeds, then compare Exp2Brain with each baseline. Positive *t* means Exp2Brain is higher. The reported *p* is the Holm-adjusted Wilcoxon *p*.
+The five-seed paired tests average each contrast across seeds, then compare Exp2Brain with each baseline. Positive *t* means Exp2Brain is higher. The boxplot displays the unadjusted paired-sample *t*-test *p*-values. The archived Holm-adjusted Wilcoxon results are listed separately for the prespecified benchmark criterion.
 
-| Baseline | Dice *t* | Holm Wilcoxon *p* | *n* |
-|---|---:|---:|---:|
-| Text2Brain | 2.56 | 0.019 | 47 |
-| NeuroQuery | 2.44 | 0.019 | 47 |
-| Neurosynth | 12.60 | 5.68×10⁻¹² | 45 |
-| Mean training map | 9.36 | 1.84×10⁻¹⁰ | 47 |
+| Baseline | Dice *t* | Paired *t*-test *p* | Holm Wilcoxon *p* | *n* |
+|---|---:|---:|---:|---:|
+| Text2Brain | 2.56 | 0.01394 | 0.01877 | 47 |
+| NeuroQuery | 2.44 | 0.01845 | 0.01920 | 47 |
+| Neurosynth | 12.60 | 3.42×10⁻¹⁶ | 5.68×10⁻¹² | 45 |
+| Mean training map | 9.36 | 3.23×10⁻¹² | 1.84×10⁻¹⁰ | 47 |
 
 The paired Dice difference versus Text2Brain is +0.0046, with a 95% interval of [0.0010, 0.0082]. Versus the v5 five-seed result the Dice difference is +0.0025, with a 95% interval of [-0.0007, 0.0056].
 
@@ -255,15 +262,15 @@ Three claims were fixed before the five-seed runs:
 - Pairwise closes the gap with Text2Brain: met. The bootstrap difference is +0.018, with a 95% interval of [-0.033, 0.060]. The interval includes 0 and stays above -0.05.
 - Between-query correlation stays below 0.70: met. The five-seed mean is 0.608.
 
-Exp2Brain has the highest mean Dice among these models. NeuroQuery still ranks maps more distinctly: its pairwise accuracy is 0.692 and its between-query correlation is 0.259. The figures below come from the seed 42 run, not the five-seed result.
+Exp2Brain has the highest mean Dice among these models. NeuroQuery still ranks maps more distinctly: its pairwise accuracy is 0.692 and its between-query correlation is 0.259.
 
-The box plot shows per-contrast Dice AUC for seed 42. The *p* values are unadjusted paired t-tests against Exp2Brain on that seed. Neurosynth's two missed queries count as 0 here, so *n* is 47 for every row.
+Each boxplot point represents one HCP contrast. Exp2Brain scores are averaged over training seeds 42–46 within each contrast. The annotations give unadjusted, two-sided paired-sample *t*-test *p*-values against Exp2Brain. Neurosynth has 45 paired contrasts because two queries failed. The other comparisons have 47.
 
-![Paired Dice AUC for seed 42. Exp2Brain is the top row. Other rows show the paired p-value.](docs/benchmark/dice_auc_paired_tests.png)
+![HCP Dice AUC across contrasts using seeds 42–46, with paired-sample t-test p-values.](docs/benchmark/dice_auc_paired_t_test_five_seeds.png)
 
-Grey bars are the IBC↔HCP Dice AUC. Contrasts are sorted from the most reliable on the left.
+The reliable-subset plot shows Exp2Brain's five-seed mean and ±1 sample standard deviation for each contrast. The baseline scores and the grey IBC–HCP reference bars are fixed. The 21 contrasts are sorted by IBC–HCP Dice AUC. Crosses mark the two Neurosynth queries with no prediction.
 
-![Dice AUC on the 21 reliable contrasts, seed 42.](docs/benchmark/dice_auc_barplot_reliable.png)
+![Dice AUC on the 21 reliable contrasts, with Exp2Brain error bars across five training seeds.](docs/benchmark/dice_auc_barplot_reliable_five_seeds.png)
 
 The seed-42 brain figures show **Visual feature matching vs fixation**, **Move right hand**, **Mental motion vs random motion**. Exp2Brain has higher Dice AUC than all four baselines on these examples. The selection ranks Dice AUC winners with IBC maps first and picks at most one contrast per HCP task family with no shared label keywords.
 
