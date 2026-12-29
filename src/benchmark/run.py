@@ -7,7 +7,7 @@ import csv
 import hashlib
 import json
 import logging
-import random
+import re
 import shutil
 import traceback
 from pathlib import Path
@@ -17,14 +17,6 @@ import numpy as np
 from src.benchmark.io import load_contrast_registry, load_hcp_maps, load_ibc_group_maps
 from src.dataset_paths import resolve_processed_path
 from src.benchmark.metrics import dice_auc, masked_pearson
-from src.benchmark.predictors import (
-    MeanTrainingMapPredictor,
-    NeuroQueryPredictor,
-    NeurosynthPredictor,
-    OfficialText2BrainPredictor,
-    OurModelPredictor,
-    training_map_paths,
-)
 from src.benchmark.reliability import reliability_rows
 from src.benchmark.report import (
     paired_tests,
@@ -57,7 +49,7 @@ _KNOWN_MODEL_NAMES = {
 }
 _TEXT2BRAIN_ALIASES = {"official_text2brain", "ngohgia_text2brain"}
 _COMPARISON_MODELS = ("text2brain", "neuroquery", "neurosynth", "mean_train_map")
-_QUALITATIVE_SAMPLE_SEED = 0
+_LABEL_CONNECTORS = frozenset({"a", "an", "and", "of", "the", "to", "versus", "vs"})
 _GLASS_PNG_NAMES = {
     "exp2brain.png",
     "text2brain.png",
@@ -679,6 +671,15 @@ def build_predictors(config: BenchmarkConfig, repo_root: Path, reference_image) 
     Returns:
         list: Predictor objects with ``name`` and ``predict`` or ``predict_one``.
     """
+    from src.benchmark.predictors import (
+        MeanTrainingMapPredictor,
+        NeuroQueryPredictor,
+        NeurosynthPredictor,
+        OfficialText2BrainPredictor,
+        OurModelPredictor,
+        training_map_paths,
+    )
+
     predictors = []
     for run in config.our_runs:
         run_dir = Path(run) if Path(run).is_absolute() else repo_root / run
@@ -821,7 +822,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
         reference_model,
         output_dir / "dice_auc_paired_tests.png",
     )
-    example_contrast_ids = select_qualitative_contrasts(scores)
+    example_contrast_ids = select_qualitative_contrasts(scores, ibc_contrasts=set(ibc_maps))
     _write_qualitative_figures(
         entries,
         predictions_by_model,
@@ -838,49 +839,45 @@ def run_benchmark(config: BenchmarkConfig) -> dict:
 def select_qualitative_contrasts(
     scores: list[PerContrastScore],
     limit: int = 3,
+    *,
+    ibc_contrasts: set[str] | None = None,
 ) -> list[str]:
-    """Pick contrasts where Exp2Brain beats every other model.
+    """Rank winners first, then prefer IBC-backed examples with high Dice AUC.
 
-    When more than ``limit`` contrasts win, three of them are drawn with
-    ``random.Random(0)`` so the same scores always produce the same sample.
-    When fewer win, the remaining slots are filled from Exp2Brain's next-highest
-    Dice AUC, in that order.
-
-    Args:
-        scores (list[PerContrastScore]): Per-contrast scores for every model.
-        limit (int): Number of contrasts to return.
-
-    Returns:
-        list[str]: Contrast ids. Sampled winners keep the random order.
+    Pick at most one contrast per HCP task family and skip labels with
+    overlapping keywords. Return fewer than the limit if needed to preserve
+    diversity. Comparisons with only failed or absent baselines are not wins.
     """
-    dice_by_model: dict[str, dict[str, float]] = {}
+    if limit <= 0:
+        return []
+    by_contrast: dict[str, dict[str, PerContrastScore]] = {}
     for score in scores:
-        dice_by_model.setdefault(score.model, {})[score.contrast_id] = score.dice_auc
-    exp2brain_scores = dice_by_model.get("exp2brain", {})
-    winners: list[tuple[float, str]] = []
-    remaining: list[tuple[float, str]] = []
-    for contrast_id, exp2brain_dice in exp2brain_scores.items():
-        beats_every_other_model = True
-        for model_name in _COMPARISON_MODELS:
-            other_dice = dice_by_model.get(model_name, {}).get(contrast_id)
-            if other_dice is not None and not exp2brain_dice > other_dice:
-                beats_every_other_model = False
-                break
-        if beats_every_other_model:
-            winners.append((exp2brain_dice, contrast_id))
-        else:
-            remaining.append((exp2brain_dice, contrast_id))
-    winners.sort(key=lambda item: (-item[0], item[1]))
-    remaining.sort(key=lambda item: (-item[0], item[1]))
-    if len(winners) > limit:
-        sampled = random.Random(_QUALITATIVE_SAMPLE_SEED).sample(winners, limit)
-        chosen = [contrast_id for _, contrast_id in sampled]
-    else:
-        chosen = [contrast_id for _, contrast_id in winners]
-    for _, contrast_id in remaining:
-        if len(chosen) >= limit:
-            break
+        by_contrast.setdefault(score.contrast_id, {})[score.model] = score
+    candidates = []
+    for contrast_id, models in by_contrast.items():
+        ours = models.get("exp2brain")
+        if ours is None or ours.failed or not np.isfinite(ours.dice_auc):
+            continue
+        scores_to_beat = [
+            models[name].dice_auc for name in _COMPARISON_MODELS
+            if name in models and not models[name].failed and np.isfinite(models[name].dice_auc)
+        ]
+        wins = bool(scores_to_beat) and ours.dice_auc > max(scores_to_beat)
+        has_ibc = contrast_id in (ibc_contrasts or set())
+        words = set(re.findall(r"[a-z0-9]+", ours.query_text.casefold())) - _LABEL_CONNECTORS
+        family = contrast_id.split("_", 1)[0].casefold()
+        candidates.append((not wins, not has_ibc, -ours.dice_auc, contrast_id, family, words))
+    chosen: list[str] = []
+    families: set[str] = set()
+    keywords: set[str] = set()
+    for _, _, _, contrast_id, family, words in sorted(candidates):
+        if family in families or not keywords.isdisjoint(words):
+            continue
         chosen.append(contrast_id)
+        families.add(family)
+        keywords.update(words)
+        if len(chosen) == limit:
+            break
     return chosen
 
 
@@ -1081,7 +1078,7 @@ def regenerate_qualitative_figures(config: BenchmarkConfig) -> None:
         reference_model,
         output_dir / "dice_auc_paired_tests.png",
     )
-    contrast_ids = select_qualitative_contrasts(scores)
+    contrast_ids = select_qualitative_contrasts(scores, ibc_contrasts=set(ibc_maps))
     predictions_by_model = load_saved_predictions(output_dir, set(contrast_ids))
     _write_qualitative_figures(
         entries, predictions_by_model, targets, ibc_maps, output_dir, brain_mask, contrast_ids
@@ -1163,6 +1160,8 @@ def refresh_neurosynth_scores(config: BenchmarkConfig) -> None:
     data_dir = Path(config.neurosynth_data_dir)
     if not data_dir.is_absolute():
         data_dir = repo_root / data_dir
+    from src.benchmark.predictors import NeurosynthPredictor
+
     predictor = NeurosynthPredictor(data_dir)
     query_rows = [(entry.contrast_id, entry.query_text) for entry in entries]
     queries = [query_text for _, query_text in query_rows]

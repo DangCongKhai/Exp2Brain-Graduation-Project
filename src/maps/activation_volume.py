@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from nimare.utils import tal2mni
 
 from src.inventory import write_jsonl
 from src.schemas import ActivationMapIndexRecord
@@ -75,6 +74,8 @@ def coordinates_to_mni(
     space = normalize_coordinate_space(coordinate_space)
     if space != "Talairach":
         return peaks
+    from nimare.utils import tal2mni
+
     converted = tal2mni(np.asarray(peaks, dtype=np.float64))
     return [(float(x), float(y), float(z)) for x, y, z in converted]
 

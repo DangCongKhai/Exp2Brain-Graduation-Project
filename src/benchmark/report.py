@@ -13,7 +13,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.colors import ListedColormap
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import ListedColormap, Normalize
+from matplotlib.ticker import MultipleLocator
 from scipy import stats
 
 from src.benchmark.metrics import (
@@ -53,6 +55,7 @@ _GLASS_TITLES = {
     "mean_train_map": "Mean train map",
 }
 _OVERLAP_CMAP = ListedColormap(["#2166ac", "#d73027", "#fee08b"])
+_INTENSITY_CMAP = "plasma"
 _FSAVERAGE_MESHES = None
 
 
@@ -340,22 +343,21 @@ def plot_dice_auc_distribution(
     if not series:
         return
     positions = list(range(len(series) - 1, -1, -1))
-    figure, axis = plt.subplots(figsize=(8.8, 1.15 * len(series) + 1.1))
+    figure, axis = plt.subplots(figsize=(8.4, 0.54 * len(series) + 1.18))
+    figure.subplots_adjust(left=0.19, right=0.77, top=0.87, bottom=0.18)
+    axis.set_axisbelow(True)
+    axis.grid(axis="x", color="#d3d3d3", linewidth=0.8)
+    axis.spines[["top", "right"]].set_visible(False)
+    for side in ("left", "bottom"):
+        axis.spines[side].set_color("#b0b0b0")
     boxplot = axis.boxplot(
         [values for _, values in series],
-        vert=False,
+        orientation="horizontal",
         positions=positions,
-        widths=0.55,
+        widths=0.72,
         patch_artist=True,
-        showfliers=True,
-        flierprops={
-            "marker": "o",
-            "markersize": 3.5,
-            "markerfacecolor": "#bdbdbd",
-            "markeredgecolor": "none",
-            "alpha": 0.9,
-        },
-        medianprops={"color": "black", "linewidth": 1.2},
+        showfliers=False,  # The point layer already includes every outlier.
+        medianprops={"color": "#424242", "linewidth": 1.4},
         whiskerprops={"color": "#616161", "linewidth": 1.0},
         capprops={"color": "#616161", "linewidth": 1.0},
         boxprops={"linewidth": 0.6, "edgecolor": "#424242"},
@@ -365,13 +367,13 @@ def plot_dice_auc_distribution(
     for patch, (model_name, values), position in zip(boxplot["boxes"], series, positions):
         patch.set_facecolor(_BOXPLOT_COLORS.get(model_name, "#90a4ae"))
         patch.set_alpha(0.9)
-        jitter = generator.normal(0.0, 0.04, size=len(values))
+        jitter = generator.uniform(-0.095, 0.095, size=len(values))
         axis.scatter(
             values,
             np.full(len(values), position) + jitter,
-            s=9,
+            s=15,
             c="black",
-            alpha=0.4,
+            alpha=0.34,
             linewidths=0,
             zorder=3,
         )
@@ -379,22 +381,24 @@ def plot_dice_auc_distribution(
     low = min(all_values)
     high = max(all_values)
     span = high - low if high > low else 0.05
-    axis.set_xlim(min(0.0, low) - 0.06 * span, high + 0.62 * span)
-    for model_name, _values, position in zip(
-        [name for name, _ in series],
-        [values for _, values in series],
-        positions,
-    ):
+    axis.set_xlim(min(0.0, low) - 0.04 * span, high + 0.045 * span)
+    axis.set_ylim(-0.5, len(series) - 0.5)
+    axis.xaxis.set_major_locator(MultipleLocator(0.02))
+    axis.text(1.04, 1.025, "Paired $t$-test vs. " + _display_name(reference_model),
+              transform=axis.transAxes, fontsize=9, color="#4f4f4f", clip_on=False)
+    for (model_name, _values), position in zip(series, positions):
         if model_name == reference_model:
             continue
         p_label = _format_p_value(paired.get(model_name, {}).get("p"))
         if not p_label:
             continue
         axis.text(
-            high + 0.58 * span,
+            1.04,
             position,
             p_label,
-            ha="right",
+            transform=axis.get_yaxis_transform(),
+            clip_on=False,
+            ha="left",
             va="center",
             fontsize=10,
             color="#424242",
@@ -402,11 +406,10 @@ def plot_dice_auc_distribution(
     axis.set_yticks(positions)
     axis.set_yticklabels([_display_name(model_name) for model_name, _ in series], fontsize=11)
     axis.set_xlabel("Dice AUC")
-    axis.set_title("Paired Dice AUC across contrasts")
+    axis.tick_params(axis="both", length=0, pad=4)
     axis.tick_params(axis="x", labelsize=10)
-    figure.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=150)
+    figure.savefig(output_path, dpi=240, bbox_inches="tight", pad_inches=0.12)
     plt.close(figure)
     logger.info("Wrote %s", output_path)
 
@@ -629,8 +632,7 @@ def _surface_columns(
     columns: list[tuple[str, np.ndarray | None]] = [
         ("HCP target", targets[entry.contrast_id])
     ]
-    if entry.contrast_id in ibc_maps:
-        columns.append(("IBC contrast", ibc_maps[entry.contrast_id]))
+    columns.append(("IBC contrast", ibc_maps.get(entry.contrast_id)))
     for model_name, model_maps in predictions_by_model.items():
         if model_name in _BASELINE_MODEL_NAMES:
             continue
@@ -644,8 +646,7 @@ def _surface_columns(
     )
     for model_name, title in named_baselines:
         volume = predictions_by_model.get(model_name, {}).get(entry.contrast_id)
-        if model_name == "neurosynth" or volume is not None:
-            columns.append((title, volume))
+        columns.append((title, volume))
     return columns
 
 
@@ -675,8 +676,7 @@ def _comparison_columns(
         ("neuroquery", "NeuroQuery"),
     ):
         volume = predictions_by_model.get(model_name, {}).get(entry.contrast_id)
-        if model_name == "neurosynth" or volume is not None:
-            columns.append((title, volume, True))
+        columns.append((title, volume, True))
     return columns
 
 
@@ -690,7 +690,7 @@ def _draw_surface_montage(
     from nilearn import plotting
 
     n_columns = max(len(columns), 1)
-    figure = plt.figure(figsize=(2.45 * n_columns, 2.05))
+    figure = plt.figure(figsize=(2.45 * n_columns, 2.38))
     grid = figure.add_gridspec(
         2,
         n_columns,
@@ -702,17 +702,13 @@ def _draw_surface_montage(
         top=0.86,
         bottom=0.02,
     )
+    dice_scores = _dice_scores_for_row(columns, target, brain_mask, 0.10)
     for column_index, (title, volume) in enumerate(columns):
         _draw_column_header(figure, grid[0, column_index], title)
         cell = grid[1, column_index]
-        caption = ""
-        if title != "HCP target":
-            if volume is None:
-                caption = "Dice = 0.000"
-            else:
-                caption = f"Dice = {_dice_at_fraction(volume, target, brain_mask, 0.10):.3f}"
+        caption = _dice_caption(dice_scores.get(title)) if title != "HCP target" else ""
         if volume is None:
-            _draw_missing_panel(figure, cell, "", caption)
+            _draw_missing_panel(figure, cell, "", caption, message=_missing_map_message(title))
             continue
         masked_volume, left_texture, right_texture = _project_hemispheres(volume, brain_mask)
         peak = float(np.max(masked_volume)) if masked_volume.size else 0.0
@@ -726,10 +722,11 @@ def _draw_surface_montage(
             threshold=threshold,
             vmin=threshold,
             vmax=peak if peak > 0.0 else None,
-            cmap="hot",
+            cmap=_INTENSITY_CMAP,
             plotting=plotting,
-            colorbar=column_index == n_columns - 1,
+            colorbar=True,
             caption_fontsize=_LARGE_CAPTION_FONTSIZE,
+            bold_caption=title == "Exp2Brain" and _exp2brain_wins_row(dice_scores),
         )
     figure.suptitle(query_text, fontsize=16)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -751,16 +748,17 @@ def _draw_dice_overlap(
     curve_rows = _dice_curve_rows(entry, predictions_by_model, target, ibc_map, brain_mask)
     n_columns = max(len(curve_rows), 1)
     n_rows = len(_THRESHOLD_FRACTIONS)
-    figure = plt.figure(figsize=(3.4 + 2.45 * n_columns, 0.36 + 1.48 * n_rows))
+    figure = plt.figure(figsize=(3.4 + 2.45 * n_columns, 0.78 + 1.48 * n_rows))
+    figure.suptitle(entry.query_text, y=0.975, fontsize=16)
     outer = figure.add_gridspec(
         1,
         2,
         width_ratios=[1.15, n_columns + 0.38],
         wspace=0.02,
-        left=0.035,
+        left=0.047,
         right=0.995,
-        top=0.98,
-        bottom=0.02,
+        top=0.87,
+        bottom=0.13,
     )
     curve_axis = figure.add_subplot(outer[0, 0])
     peak_dice = 0.0
@@ -779,7 +777,6 @@ def _draw_dice_overlap(
     curve_axis.set_ylim(-0.05 * upper, upper)
     curve_axis.set_xlabel("Threshold", fontsize=12)
     curve_axis.set_ylabel("Dice", fontsize=12)
-    curve_axis.set_title(entry.query_text, fontsize=13)
     curve_axis.tick_params(labelsize=11)
     curve_axis.legend(fontsize=10, loc="best", frameon=False)
     overlap_grid = outer[0, 1].subgridspec(
@@ -790,6 +787,11 @@ def _draw_dice_overlap(
         wspace=0.02,
         hspace=0.04,
     )
+    curve_columns = [(title, volume) for title, _, _, volume in curve_rows]
+    dice_by_fraction = {
+        fraction: _dice_scores_for_row(curve_columns, target, brain_mask, fraction)
+        for fraction in _THRESHOLD_FRACTIONS
+    }
     for column_index, (title, _fractions, _scores, volume) in enumerate(curve_rows):
         _draw_column_header(figure, overlap_grid[0, column_index + 1], title)
         for row_index, fraction in enumerate(_THRESHOLD_FRACTIONS):
@@ -802,21 +804,22 @@ def _draw_dice_overlap(
                     figure,
                     cell,
                     "",
-                    "Dice = 0.000",
+                    "Dice unavailable",
                     caption_fontsize=_LARGE_CAPTION_FONTSIZE,
+                    message=_missing_map_message(title),
                 )
                 continue
             labels = overlap_label_volume(volume, target, brain_mask, fraction)
             _masked, left_texture, right_texture = _project_hemispheres(
                 labels, brain_mask, interpolation="nearest_most_frequent"
             )
-            dice = _dice_at_fraction(volume, target, brain_mask, fraction)
+            dice_scores = dice_by_fraction[fraction]
             _draw_lateral_pair(
                 figure,
                 cell,
                 np.rint(left_texture),
                 np.rint(right_texture),
-                f"Dice = {dice:.3f}",
+                _dice_caption(dice_scores[title]),
                 threshold=0.5,
                 vmin=1,
                 vmax=3,
@@ -825,6 +828,7 @@ def _draw_dice_overlap(
                 colorbar=False,
                 roi=True,
                 caption_fontsize=_LARGE_CAPTION_FONTSIZE,
+                bold_caption=title == "Exp2Brain" and _exp2brain_wins_row(dice_scores),
             )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=140)
@@ -898,34 +902,42 @@ def _missing_map_message(column_title: str) -> str:
     return "no map"
 
 
-def _cell_caption(
-    volume: np.ndarray | None,
+def _dice_scores_for_row(
+    columns: list[tuple[str, np.ndarray | None]],
     target: np.ndarray,
     brain_mask: np.ndarray,
     fraction: float,
-    show_dice: bool,
-) -> str:
-    percent = int(round(fraction * 100))
-    if not show_dice:
-        return f"{percent}%"
-    if volume is None:
-        return "Dice = 0.000"
-    return f"Dice = {_dice_at_fraction(volume, target, brain_mask, fraction):.3f}"
+) -> dict[str, float]:
+    return {
+        title: _dice_at_fraction(volume, target, brain_mask, fraction)
+        for title, volume in columns
+        if volume is not None and title != "HCP target"
+    }
+
+
+def _exp2brain_wins_row(scores: dict[str, float]) -> bool:
+    """Compare unrounded scores of the displayed predictions. IBC is a reference."""
+    baselines = [value for title, value in scores.items() if title not in ("Exp2Brain", "IBC contrast")]
+    ours = scores.get("Exp2Brain")
+    return ours is not None and bool(baselines) and ours > max(baselines)
+
+
+def _dice_caption(score: float | None) -> str:
+    return "Dice unavailable" if score is None else f"Dice = {score:.3f}"
 
 
 def _draw_continuous_top_k_cell(
     figure,
     cell,
     volume: np.ndarray | None,
-    target: np.ndarray,
     brain_mask: np.ndarray,
     fraction: float,
-    show_dice: bool,
+    caption: str,
     plotting,
-    colorbar: bool,
-    missing_message: str = "no vocabulary hit",
+    *,
+    missing_message: str,
+    bold_caption: bool,
 ) -> None:
-    caption = _cell_caption(volume, target, brain_mask, fraction, show_dice)
     if volume is None:
         _draw_missing_panel(
             figure,
@@ -951,11 +963,26 @@ def _draw_continuous_top_k_cell(
         threshold=threshold,
         vmin=threshold,
         vmax=peak if peak > 0.0 else None,
-        cmap="hot",
+        cmap=_INTENSITY_CMAP,
         plotting=plotting,
-        colorbar=colorbar,
+        colorbar=True,
         caption_fontsize=_LARGE_CAPTION_FONTSIZE,
+        bold_caption=bold_caption,
     )
+
+
+def _draw_threshold_row(figure, cells, columns, target, brain_mask, fraction, plotting) -> None:
+    dice_scores = _dice_scores_for_row(
+        [(title, volume) for title, volume, _ in columns], target, brain_mask, fraction
+    )
+    exp2brain_wins = _exp2brain_wins_row(dice_scores)
+    for cell, (title, volume, show_dice) in zip(cells, columns):
+        caption = _dice_caption(dice_scores.get(title)) if show_dice else f"{fraction:.0%}"
+        _draw_continuous_top_k_cell(
+            figure, cell, volume, brain_mask, fraction, caption, plotting,
+            missing_message=_missing_map_message(title),
+            bold_caption=title == "Exp2Brain" and exp2brain_wins,
+        )
 
 
 def _draw_threshold_montage(
@@ -969,7 +996,7 @@ def _draw_threshold_montage(
 
     n_columns = max(len(columns), 1)
     n_rows = len(_THRESHOLD_FRACTIONS)
-    figure = plt.figure(figsize=(2.45 * n_columns, 0.42 + 1.48 * n_rows))
+    figure = plt.figure(figsize=(2.45 * n_columns, 0.42 + 1.84 * n_rows))
     grid = figure.add_gridspec(
         n_rows + 1,
         n_columns,
@@ -984,19 +1011,8 @@ def _draw_threshold_montage(
     for column_index, (title, _volume, _show_dice) in enumerate(columns):
         _draw_column_header(figure, grid[0, column_index], title)
     for row_index, fraction in enumerate(_THRESHOLD_FRACTIONS):
-        for column_index, (title, volume, show_dice) in enumerate(columns):
-            _draw_continuous_top_k_cell(
-                figure,
-                grid[row_index + 1, column_index],
-                volume,
-                target,
-                brain_mask,
-                fraction,
-                show_dice,
-                plotting,
-                colorbar=column_index == n_columns - 1,
-                missing_message=_missing_map_message(title),
-            )
+        cells = [grid[row_index + 1, i] for i in range(n_columns)]
+        _draw_threshold_row(figure, cells, columns, target, brain_mask, fraction, plotting)
     figure.suptitle(query_text, fontsize=16)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=140)
@@ -1020,7 +1036,7 @@ def _draw_contrast_summary(
     ]
     n_columns = max(len(columns) for columns in column_sets)
     n_rows = len(entries)
-    figure = plt.figure(figsize=(2.45 * n_columns + 2.6, 0.42 + 1.48 * n_rows))
+    figure = plt.figure(figsize=(2.45 * n_columns + 2.6, 0.42 + 1.84 * n_rows))
     grid = figure.add_gridspec(
         n_rows + 1,
         n_columns + 1,
@@ -1049,22 +1065,8 @@ def _draw_contrast_summary(
             fontsize=15,
         )
         target = targets[entry.contrast_id]
-        for column_index in range(n_columns):
-            if column_index >= len(columns):
-                continue
-            title, volume, show_dice = columns[column_index]
-            _draw_continuous_top_k_cell(
-                figure,
-                grid[row_index + 1, column_index + 1],
-                volume,
-                target,
-                brain_mask,
-                fraction,
-                show_dice,
-                plotting,
-                colorbar=column_index == len(columns) - 1,
-                missing_message=_missing_map_message(title),
-            )
+        cells = [grid[row_index + 1, i + 1] for i in range(len(columns))]
+        _draw_threshold_row(figure, cells, columns, target, brain_mask, fraction, plotting)
     figure.suptitle(f"Dice at the top {percent}%", fontsize=16)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=140)
@@ -1099,9 +1101,7 @@ def _project_hemispheres(
     """
     from nilearn import surface
 
-    from src.training.utilities import zero_outside_brain_for_plot
-
-    masked_volume = zero_outside_brain_for_plot(volume, brain_mask)
+    masked_volume = np.asarray(volume, dtype=np.float32) * brain_mask
     image = array_to_cropped_nifti(masked_volume)
     meshes = _fsaverage_meshes()
     left_texture = surface.vol_to_surf(
@@ -1165,12 +1165,25 @@ def _draw_lateral_pair(
     colorbar: bool,
     roi: bool = False,
     caption_fontsize: float = 16,
+    bold_caption: bool = False,
 ) -> None:
     meshes = _fsaverage_meshes()
-    inner = cell.subgridspec(2, 2, height_ratios=[1.0, 0.34], wspace=0.0, hspace=0.0)
+    show_scale = colorbar and vmin is not None and vmax is not None and vmax > vmin
+    ratios = [1.0, 0.17, 0.27] if colorbar else [1.0, 0.34]
+    inner = cell.subgridspec(len(ratios), 2, height_ratios=ratios, wspace=0.0, hspace=0.0)
     left_axis = figure.add_subplot(inner[0, 0], projection="3d")
     right_axis = figure.add_subplot(inner[0, 1], projection="3d")
-    caption_axis = figure.add_subplot(inner[1, :])
+    if show_scale:
+        scale_axis = figure.add_subplot(inner[1, :])
+        scale_axis.axis("off")
+        color_axis = scale_axis.inset_axes([0.34, 0.83, 0.32, 0.32])
+        mapping = ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap)
+        scale = figure.colorbar(mapping, cax=color_axis, orientation="horizontal")
+        scale.set_ticks([])
+        scale.outline.set_linewidth(0.6)
+        scale_axis.text(0.31, 0.99, f"{vmin:.3g}", ha="right", va="center", fontsize=10)
+        scale_axis.text(0.69, 0.99, f"{vmax:.3g}", ha="left", va="center", fontsize=10)
+    caption_axis = figure.add_subplot(inner[-1, :])
     caption_axis.axis("off")
     if caption:
         caption_axis.text(
@@ -1180,6 +1193,7 @@ def _draw_lateral_pair(
             ha="center",
             va="top",
             fontsize=caption_fontsize,
+            fontweight="bold" if bold_caption else "normal",
         )
     plot = plotting.plot_surf_roi if roi else plotting.plot_surf_stat_map
     shared = {
@@ -1208,8 +1222,7 @@ def _draw_lateral_pair(
         view="lateral",
         bg_map=meshes["sulc_right"],
         axes=right_axis,
-        colorbar=colorbar,
-        **{key: value for key, value in shared.items() if key != "colorbar"},
+        **shared,
     )
     _zoom_brain(left_axis)
     _zoom_brain(right_axis)

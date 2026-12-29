@@ -100,55 +100,31 @@ def test_exp2brain_and_text2brain_names():
     )
 
 
-def test_select_qualitative_contrasts_samples_winners_then_fills():
-    import random
-
+def test_select_qualitative_contrasts_prefers_distinct_winners():
     from src.benchmark.run import select_qualitative_contrasts
     from src.benchmark.schemas import PerContrastScore
 
-    def score(contrast_id: str, model: str, dice_auc: float) -> PerContrastScore:
-        return PerContrastScore(
-            contrast_id=contrast_id,
-            query_text=contrast_id,
-            model=model,
-            dice_auc=dice_auc,
-        )
-
-    contrast_dice = {
-        "win_high": {"exp2brain": 0.90, "text2brain": 0.40, "neuroquery": 0.30, "neurosynth": 0.10, "mean_train_map": 0.20},
-        "win_mid": {"exp2brain": 0.40, "text2brain": 0.20, "neuroquery": 0.10, "neurosynth": 0.10, "mean_train_map": 0.10},
-        "lose_high_ours": {"exp2brain": 0.35, "text2brain": 0.50, "neuroquery": 0.10, "neurosynth": 0.10, "mean_train_map": 0.10},
-        "win_other": {"exp2brain": 0.30, "text2brain": 0.10, "neuroquery": 0.10, "neurosynth": 0.10, "mean_train_map": 0.10},
-        "win_low": {"exp2brain": 0.20, "text2brain": 0.10, "neuroquery": 0.05, "neurosynth": 0.05, "mean_train_map": 0.05},
-    }
+    cases = [
+        ("motor_left", "Move left foot", 0.21, 0.05),
+        ("motor_right", "Move right foot", 0.18, 0.05),
+        ("wm_face", "Face image task vs fixation", 0.19, 0.05),
+        ("language_match", "Feature matching vs fixation", 0.17, 0.05),
+        ("social_random", "Mental motion versus random motion", 0.16, 0.05),
+        ("emotion_shapes", "Shape comparison", 0.15, 0.16),
+    ]
     scores = [
-        score(contrast_id, model, dice_auc)
-        for contrast_id, model_scores in contrast_dice.items()
-        for model, dice_auc in model_scores.items()
+        PerContrastScore(contrast_id=contrast, query_text=query, model=model, dice_auc=value)
+        for contrast, query, ours, baseline in cases
+        for model, value in (("exp2brain", ours), ("text2brain", baseline))
     ]
-    winner_rows = [
-        (0.90, "win_high"),
-        (0.40, "win_mid"),
-        (0.30, "win_other"),
-        (0.20, "win_low"),
+    chosen = ["motor_left", "wm_face", "social_random"]
+    assert select_qualitative_contrasts(scores) == chosen
+    assert select_qualitative_contrasts(list(reversed(scores))) == chosen
+    assert select_qualitative_contrasts(scores, ibc_contrasts={"motor_right"}) == [
+        "motor_right", "wm_face", "social_random",
     ]
-    winner_rows.sort(key=lambda item: (-item[0], item[1]))
-    expected_sample = [
-        contrast_id for _, contrast_id in random.Random(0).sample(winner_rows, 3)
-    ]
-    assert select_qualitative_contrasts(scores, limit=3) == expected_sample
-    assert select_qualitative_contrasts(scores, limit=3) == expected_sample
-    assert expected_sample != ["win_high", "win_mid", "win_other"]
-    fewer_winners = [
-        item
-        for item in scores
-        if item.contrast_id not in {"win_low", "win_other"}
-    ]
-    assert select_qualitative_contrasts(fewer_winners, limit=3) == [
-        "win_high",
-        "win_mid",
-        "lose_high_ours",
-    ]
+    fewer = [row for row in scores if row.contrast_id not in {"social_random", "motor_left"}]
+    assert select_qualitative_contrasts(fewer) == ["wm_face", "motor_right", "emotion_shapes"]
 
 
 def test_overlap_label_volume_marks_target_prediction_and_intersection():
