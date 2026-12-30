@@ -212,7 +212,7 @@ def plot_learning_curves(
         if val_loss_col in metrics.columns
         else metrics.iloc[0:0]
     )
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharex=True)
+    fig, axes = plt.subplots(1, 2, figsize=(9.2, 3.7), sharex=True)
 
     if not train_metrics.empty:
         axes[0].plot(
@@ -241,9 +241,9 @@ def plot_learning_curves(
             axes[0].set_ylim(0, max(loss_values) * 1.35)
     axes[0].set_xlabel("Epoch")
     axes[0].set_ylabel("Loss")
-    axes[0].set_title(format_loss_title(config))
+    axes[0].set_title(format_loss_title(config), fontsize=14)
     if axes[0].get_legend_handles_labels()[0]:
-        axes[0].legend(fontsize=8)
+        axes[0].legend(fontsize=10)
 
     if "train/corr" in metrics.columns:
         train_corr = metrics.dropna(subset=["train/corr"]).sort_values("epoch")
@@ -263,14 +263,14 @@ def plot_learning_curves(
                 color="0.35",
                 linestyle="--",
                 linewidth=1,
-                label=f"best val correlation (epoch {int(best_corr_row['epoch'])})",
+                label=f"best validation r (epoch {int(best_corr_row['epoch'])})",
             )
     axes[1].axhline(0, color="0.7", linewidth=0.8)
     axes[1].set_xlabel("Epoch")
     axes[1].set_ylabel("Pearson r")
-    axes[1].set_title("Correlation")
+    axes[1].set_title("Correlation", fontsize=14)
     if axes[1].get_legend_handles_labels()[0]:
-        axes[1].legend(fontsize=8)
+        axes[1].legend(fontsize=10)
 
     right_epoch = max(first_epoch + 1, axes[0].get_xlim()[1])
     axes[0].set_xlim(0, right_epoch)
@@ -300,15 +300,18 @@ def plot_learning_curves(
         [0, first_epoch, *ticks[(ticks > first_epoch) & (ticks <= right_epoch)]]
     )
 
+    for axis in axes:
+        axis.xaxis.label.set_size(12)
+        axis.yaxis.label.set_size(12)
+        axis.tick_params(labelsize=11)
+        axis.spines[["top", "right"]].set_visible(False)
     if title:
-        fig.suptitle(title)
-        fig.tight_layout()
-    else:
-        fig.tight_layout()
+        fig.suptitle(title, fontsize=15)
+    fig.tight_layout(pad=0.7)
     if output_path is not None:
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(output, dpi=150, bbox_inches="tight")
+        fig.savefig(output, dpi=300, bbox_inches="tight", pad_inches=0.08)
     return fig
 
 

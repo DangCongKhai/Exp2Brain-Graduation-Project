@@ -36,7 +36,7 @@ def mean_difference(ours, baseline):
     return {"mean_difference": mean, "ci95_low": mean - half_width, "ci95_high": mean + half_width}
 
 
-def plot_reliable_long_prompts(scores, reliability, prompts, seed_sd, output_path):
+def plot_reliable_long_prompts(scores, reliability, prompts, seed_sd, output_path, *, dpi=300):
     import matplotlib.pyplot as plt
     from src.benchmark.report import _BOXPLOT_COLORS
 
@@ -45,18 +45,18 @@ def plot_reliable_long_prompts(scores, reliability, prompts, seed_sd, output_pat
     positions = np.arange(len(ordered))
     bar_width = 0.112
     figure, (left, right) = plt.subplots(
-        ncols=2, sharey=True, figsize=(13.2, 1.16 * len(ordered) + 1.3),
-        gridspec_kw={"width_ratios": (1.0, 1.05), "wspace": 0.03},
+        ncols=2, sharey=True, figsize=(11.8, 1.06 * len(ordered) + 1.23),
+        gridspec_kw={"width_ratios": (1.20, 1.0), "wspace": 0.018},
     )
-    figure.subplots_adjust(left=0.036, right=0.966, bottom=0.055, top=0.878)
-    figure.suptitle(f"Dice AUC on {len(ordered)} reliable HCP contrasts", fontsize=16, y=0.975)
-    left.set_title("Exact long descriptions used for inference", loc="left", fontsize=11, pad=13)
+    figure.subplots_adjust(left=0.03, right=0.97, bottom=0.05, top=0.88)
+    figure.suptitle(f"Dice AUC on {len(ordered)} reliable HCP contrasts", fontsize=18, y=0.988)
+    left.set_title("Exact long descriptions used for inference", loc="left", fontsize=14, pad=7)
     left.set_axis_off()
     for position, row in zip(positions, ordered, strict=True):
         left.text(
-            0, position, fill(prompts[row.contrast_id], width=68, break_long_words=False,
+            0, position, fill(prompts[row.contrast_id], width=58, break_long_words=False,
                               break_on_hyphens=False),
-            transform=left.get_yaxis_transform(), va="center", fontsize=9.5, linespacing=1.22,
+            transform=left.get_yaxis_transform(), va="center", fontsize=12.8, linespacing=1.12,
         )
     for index, (model, name) in enumerate(series.items()):
         color = "#9e9e9e" if model == "ibc" else _BOXPLOT_COLORS[model]
@@ -72,17 +72,19 @@ def plot_reliable_long_prompts(scores, reliability, prompts, seed_sd, output_pat
     right.set_ylim(len(ordered) - 0.5, -0.5)
     right.set_yticks([])
     right.set_xlim(left=0)
-    right.set_xlabel("Dice AUC")
+    right.set_xlabel("Dice AUC", fontsize=16)
+    right.tick_params(axis="x", labelsize=13)
     right.set_axisbelow(True)
     right.grid(axis="x", color="#e4e4e4", linewidth=0.7)
     right.spines[["top", "right"]].set_visible(False)
     handles, legend_labels = right.get_legend_handles_labels()
     figure.legend(
-        handles, legend_labels, loc="upper center", bbox_to_anchor=(0.5, 0.948),
-        ncols=len(series), frameon=False, fontsize=9.5,
+        handles, legend_labels, loc="upper center", bbox_to_anchor=(0.5, 0.955),
+        ncols=len(series), frameon=False, fontsize=11.5,
         title="Exp2Brain v6 seeds 42–46",
+        title_fontsize=12,
     )
-    figure.savefig(output_path, dpi=220, bbox_inches="tight", pad_inches=0.15)
+    figure.savefig(output_path, dpi=dpi, bbox_inches="tight", pad_inches=0.08)
     plt.close(figure)
 
 
