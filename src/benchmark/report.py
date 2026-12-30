@@ -16,6 +16,7 @@ import pandas as pd
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from matplotlib.ticker import MultipleLocator
 from scipy import stats
 
@@ -55,7 +56,8 @@ _GLASS_TITLES = {
     "neurosynth": "Neurosynth",
     "mean_train_map": "Mean train map",
 }
-_OVERLAP_CMAP = ListedColormap(["#2166ac", "#d73027", "#fee08b"])
+_OVERLAP_COLORS = ("#2166ac", "#d73027", "#fee08b")
+_OVERLAP_CMAP = ListedColormap(_OVERLAP_COLORS)
 _INTENSITY_CMAP = "plasma"
 _FSAVERAGE_MESHES = None
 
@@ -568,8 +570,8 @@ def plot_contrast_threshold_summaries(
 ) -> None:
     """Save one brain grid per threshold for the selected contrasts.
 
-    Each file has one row per contrast and the same columns as the per-contrast
-    threshold montage. The three files are the 10%, 20%, and 30% levels.
+    Each contrast has an intensity row and a color-coded overlap row. The three
+    files show the 10%, 20%, and 30% thresholds.
 
     Args:
         entries (list[ContrastRegistryEntry]): Registry rows.
@@ -808,7 +810,7 @@ def _draw_dice_overlap(
         left=0.047,
         right=0.995,
         top=0.87,
-        bottom=0.13,
+        bottom=0.17,
     )
     curve_axis = figure.add_subplot(outer[0, 0])
     peak_dice = 0.0
@@ -859,27 +861,19 @@ def _draw_dice_overlap(
                     message=_missing_map_message(title),
                 )
                 continue
-            labels = overlap_label_volume(volume, target, brain_mask, fraction)
-            _masked, left_texture, right_texture = _project_hemispheres(
-                labels, brain_mask, interpolation="nearest_most_frequent"
-            )
             dice_scores = dice_by_fraction[fraction]
-            _draw_lateral_pair(
+            _draw_overlap_cell(
                 figure,
                 cell,
-                np.rint(left_texture),
-                np.rint(right_texture),
+                volume,
+                target,
+                brain_mask,
+                fraction,
                 _dice_caption(dice_scores[title]),
-                threshold=0.5,
-                vmin=1,
-                vmax=3,
-                cmap=_OVERLAP_CMAP,
-                plotting=plotting,
-                colorbar=False,
-                roi=True,
-                caption_fontsize=_LARGE_CAPTION_FONTSIZE,
+                plotting,
                 bold_caption=title == "Exp2Brain" and _exp2brain_wins_row(dice_scores),
             )
+    _draw_overlap_legend(figure)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=140)
     plt.close(figure)
@@ -976,6 +970,57 @@ def _dice_caption(score: float | None) -> str:
     return "Dice unavailable" if score is None else f"Dice = {score:.3f}"
 
 
+def _draw_overlap_legend(figure) -> None:
+    target, prediction, overlap = _OVERLAP_COLORS
+    figure.legend(
+        handles=[
+            Patch(facecolor=target, edgecolor="0.25", label="Target only"),
+            Patch(facecolor=overlap, edgecolor="0.25", label="Overlap"),
+            Patch(facecolor=prediction, edgecolor="0.25", label="Prediction only"),
+        ],
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.015),
+        ncol=3,
+        frameon=False,
+        fontsize=_LARGE_CAPTION_FONTSIZE,
+        handlelength=1.0,
+    )
+
+
+def _draw_overlap_cell(
+    figure,
+    cell,
+    volume: np.ndarray,
+    target: np.ndarray,
+    brain_mask: np.ndarray,
+    fraction: float,
+    caption: str,
+    plotting,
+    *,
+    bold_caption: bool,
+) -> None:
+    labels = overlap_label_volume(volume, target, brain_mask, fraction)
+    _, left_texture, right_texture = _project_hemispheres(
+        labels, brain_mask, interpolation="nearest_most_frequent"
+    )
+    _draw_lateral_pair(
+        figure,
+        cell,
+        np.rint(left_texture),
+        np.rint(right_texture),
+        caption,
+        threshold=0.5,
+        vmin=1,
+        vmax=3,
+        cmap=_OVERLAP_CMAP,
+        plotting=plotting,
+        colorbar=False,
+        roi=True,
+        caption_fontsize=_LARGE_CAPTION_FONTSIZE,
+        bold_caption=bold_caption,
+    )
+
+
 def _draw_continuous_top_k_cell(
     figure,
     cell,
@@ -1021,17 +1066,29 @@ def _draw_continuous_top_k_cell(
     )
 
 
-def _draw_threshold_row(figure, cells, columns, target, brain_mask, fraction, plotting) -> None:
+def _draw_threshold_row(
+    figure, cells, columns, target, brain_mask, fraction, plotting, *, show_overlap: bool = False
+) -> None:
     dice_scores = _dice_scores_for_row(
         [(title, volume) for title, volume, _ in columns], target, brain_mask, fraction
     )
     exp2brain_wins = _exp2brain_wins_row(dice_scores)
     for cell, (title, volume, show_dice) in zip(cells, columns):
+        bold_caption = title == "Exp2Brain" and exp2brain_wins
         caption = _dice_caption(dice_scores.get(title)) if show_dice else f"{fraction:.0%}"
+        if show_overlap:
+            pair = cell.subgridspec(2, 1, height_ratios=[1.08, 1.0], hspace=0.02)
+            cell = pair[0, 0]
+            if show_dice and volume is not None:
+                _draw_overlap_cell(
+                    figure, pair[1, 0], volume, target, brain_mask, fraction, caption, plotting,
+                    bold_caption=bold_caption,
+                )
+                caption = ""
         _draw_continuous_top_k_cell(
             figure, cell, volume, brain_mask, fraction, caption, plotting,
             missing_message=_missing_map_message(title),
-            bold_caption=title == "Exp2Brain" and exp2brain_wins,
+            bold_caption=bold_caption,
         )
 
 
@@ -1086,18 +1143,18 @@ def _draw_contrast_summary(
     ]
     n_columns = max(len(columns) for columns in column_sets)
     n_rows = len(entries)
-    figure = plt.figure(figsize=(2.45 * n_columns + 2.6, 0.42 + 1.84 * n_rows))
+    figure = plt.figure(figsize=(2.45 * n_columns + 2.6, 1.0 + 3.35 * n_rows))
     grid = figure.add_gridspec(
         n_rows + 1,
         n_columns + 1,
         width_ratios=[1.2, *([1.0] * n_columns)],
-        height_ratios=[0.26, *([1.0] * n_rows)],
+        height_ratios=[0.13, *([1.0] * n_rows)],
         wspace=0.01,
-        hspace=0.02,
+        hspace=0.06,
         left=0.005,
         right=0.995,
-        top=0.90,
-        bottom=0.02,
+        top=0.93,
+        bottom=0.062,
     )
     percent = int(round(fraction * 100))
     header_columns = max(column_sets, key=len)
@@ -1108,7 +1165,7 @@ def _draw_contrast_summary(
         label_axis.axis("off")
         label_axis.text(
             0.98,
-            0.55,
+            0.74,
             "\n".join(textwrap.wrap(entry.query_text, width=22)),
             ha="right",
             va="center",
@@ -1116,8 +1173,11 @@ def _draw_contrast_summary(
         )
         target = targets[entry.contrast_id]
         cells = [grid[row_index + 1, i + 1] for i in range(len(columns))]
-        _draw_threshold_row(figure, cells, columns, target, brain_mask, fraction, plotting)
-    figure.suptitle(f"Dice at the top {percent}%", fontsize=16)
+        _draw_threshold_row(
+            figure, cells, columns, target, brain_mask, fraction, plotting, show_overlap=True
+        )
+    figure.suptitle(f"Dice at the top {percent}%", y=0.975, fontsize=16)
+    _draw_overlap_legend(figure)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=140)
     plt.close(figure)

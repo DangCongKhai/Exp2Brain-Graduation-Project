@@ -240,19 +240,21 @@ Five-seed means for `v6_relaxed_more_papers`, seeds 42–46. Exp2Brain values in
 | Exp2Brain | 0.104 ± 0.002 | 0.109 ± 0.002 | 0.286 ± 0.006 | 0.326 ± 0.010 | 0.651 ± 0.027 | 0.608 ± 0.047 |
 | Text2Brain | 0.100 | 0.104 | 0.274 | 0.318 | 0.637 | 0.625 |
 | NeuroQuery | 0.096 | 0.096 | 0.264 | 0.266 | 0.692 | 0.259 |
-| Mean training map | 0.077 | 0.080 | 0.161 | 0.192 | 0.500 | 1.000 |
+| Mean training map | 0.077 | 0.081 | 0.162 | 0.193 | 0.500 | 1.000 |
 | Neurosynth | 0.061 | 0.058 | 0.103 | 0.108 | 0.681 | 0.119 |
+
+The mean-map baseline averages the saved Gaussian volumes in each run’s training split. It uses the same map for all queries. The corrected baseline averages 8,239 v5 maps or 13,036 v6 maps for the canonical splits.
 
 Neurosynth misses `Move tongue` and `2-back vs 0-back`. Those two queries add Dice AUC 0.
 
 The five-seed paired tests average each contrast across seeds, then compare Exp2Brain with each baseline. Positive *t* means Exp2Brain is higher. The boxplot displays the unadjusted paired-sample *t*-test *p*-values. The archived Holm-adjusted Wilcoxon results are listed separately for the prespecified benchmark criterion.
 
 | Baseline | Dice *t* | Paired *t*-test *p* | Holm Wilcoxon *p* | *n* |
-|---|---:|---:|---:|---:|
+| ---: | ---: | ---: | ---: | ---: |
 | Text2Brain | 2.56 | 0.01394 | 0.01877 | 47 |
 | NeuroQuery | 2.44 | 0.01845 | 0.01920 | 47 |
 | Neurosynth | 12.60 | 3.42×10⁻¹⁶ | 5.68×10⁻¹² | 45 |
-| Mean training map | 9.36 | 3.23×10⁻¹² | 1.84×10⁻¹⁰ | 47 |
+| Mean training map | 9.29 | 3.98×10⁻¹² | 2.81×10⁻¹⁰ | 47 |
 
 The paired Dice difference versus Text2Brain is +0.0046, with a 95% interval of [0.0010, 0.0082]. Versus the v5 five-seed result the Dice difference is +0.0025, with a 95% interval of [-0.0007, 0.0056].
 
@@ -274,13 +276,30 @@ The reliable-subset plot shows Exp2Brain's five-seed mean and ±1 sample standar
 
 The seed-42 brain figures show **Visual feature matching vs fixation**, **Move right hand**, **Mental motion vs random motion**. Exp2Brain has higher Dice AUC than all four baselines on these examples. The selection ranks Dice AUC winners with IBC maps first and picks at most one contrast per HCP task family with no shared label keywords.
 
-Each continuous map has a horizontal color scale directly below the brains, in native intensity units. The scale endpoints show the displayed cutoff and maximum. Dice uses the complete top-k voxel masks. Exp2Brain's Dice is bold when it exceeds the other displayed predictions at that threshold. IBC is a reference map. In the overlap figure, blue marks target-only voxels, red marks prediction-only voxels, and yellow marks the intersection.
+Each continuous map has a horizontal color scale directly below the brains, in native intensity units. The scale endpoints show the displayed cutoff and maximum. The multi-contrast figure pairs each comparison map with its top-k overlap against HCP. In both overlap figures, blue marks target-only voxels, yellow marks the intersection, and red marks prediction-only voxels. Dice uses the complete top-k voxel masks. Exp2Brain's Dice is bold when it exceeds the other displayed predictions at that threshold. IBC is a reference map.
 
 ![Top-k mask overlap for Visual feature matching vs fixation.](docs/benchmark/dice_overlap_relational_match.png)
 
 ![Top 10%, 20%, and 30% surface maps with individual intensity scales for Visual feature matching vs fixation.](docs/benchmark/threshold_montage_relational_match.png)
 
-![Three distinct contrasts at the top 20%, with a separate intensity scale under each map.](docs/benchmark/contrasts_dice_20.png)
+![Three contrasts at the top 20%, with intensity scales and color-coded overlap against HCP.](docs/benchmark/contrasts_dice_20.png)
+
+### Long HCP descriptions
+
+This exploratory comparison uses 27 HCP contrasts with long prompts, including 11 of the original reliable contrasts. Each Exp2Brain contrast score is averaged over seeds 42–46. The two-sided paired-sample *t*-test uses one pair per contrast, as in the short-description benchmark.
+
+| Baseline | Dice AUC difference | Paired *t* | Paired *t*-test *p* | Holm Wilcoxon *p* |
+| ---: | ---: | ---: | ---: | ---: |
+| Text2Brain | +0.00401 | 3.01 | 0.00570 | 0.01400 |
+| NeuroQuery | +0.01481 | 2.95 | 0.00662 | 0.01400 |
+| Neurosynth | +0.04026 | 6.82 | 3.07×10⁻⁷ | 4.17×10⁻⁶ |
+| Mean training map | +0.02971 | 5.65 | 6.04×10⁻⁶ | 9.07×10⁻⁵ |
+
+The long-prompt Dice AUC difference versus Text2Brain has a 95% paired interval of [+0.00127, +0.00674]. The separate comparison of Exp2Brain with its own short-prompt results on the same targets gives +0.00404, with a 95% interval of [−0.00292, +0.01101] and a paired *p* of 0.244. [Protocol and result locations](docs/benchmark/prompt_registries.md#long-hcp-descriptions)
+
+![Long-description Dice AUC with five-seed averages and paired-sample t-test p-values.](docs/benchmark/dice_auc_paired_t_test_hcp_long_five_seeds.png)
+
+![Dice AUC with the exact inputs for the 11 reliable long-description contrasts and five-seed Exp2Brain error bars.](docs/benchmark/dice_auc_barplot_reliable_hcp_long_five_seeds.png)
 
 ## Limitations
 

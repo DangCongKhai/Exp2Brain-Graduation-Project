@@ -109,15 +109,15 @@ def output_dir_for_run(run: str | Path, repo_root: Path) -> Path:
     return repo_root / "outputs" / "external_benchmark" / experiment_name(run) / seed_name
 
 
-def dataset_files_for_run(run: str | Path, repo_root: Path) -> tuple[str, str]:
-    """Read the brain mask and training-map glob recorded for a checkpoint.
+def brain_mask_for_run(run: str | Path, repo_root: Path) -> str:
+    """Read the brain mask recorded for a checkpoint.
 
     Args:
         run (str | Path): Run directory that may contain ``train_config.json``.
         repo_root (Path): Repository root.
 
     Returns:
-        tuple[str, str]: Brain-mask path and training-map glob, relative to the repo.
+        str: Brain-mask path relative to the repo.
     """
     from src.training.config import load_train_config
 
@@ -126,13 +126,8 @@ def dataset_files_for_run(run: str | Path, repo_root: Path) -> tuple[str, str]:
         run_dir = repo_root / run_dir
     config_path = run_dir / "train_config.json"
     if not config_path.is_file():
-        return (
-            "data/v4_short_query/processed/activation_maps/brain_mask.npy",
-            "data/v4_short_query/processed/activation_maps/**/*.npy",
-        )
-    config = load_train_config(config_path)
-    maps_root = Path(config.activation_maps_root)
-    return config.brain_mask_path, str(maps_root / "**/*.npy")
+        return "data/v4_short_query/processed/activation_maps/brain_mask.npy"
+    return load_train_config(config_path).brain_mask_path
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -140,6 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--registry",
         default="data/external/benchmark/hcp_ibc_contrast_registry.json",
+    )
+    parser.add_argument(
+        "--output-dir",
+        help="Override the report directory for an alternate benchmark registry.",
     )
     parser.add_argument("--our-run", action="append", default=[])
     parser.add_argument("--our-checkpoint", default="best-corr")
@@ -150,6 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--train-maps-glob",
         default=None,
+        help="Optionally restrict the mean baseline to matching files within the run's training split.",
     )
     parser.add_argument(
         "--official-checkpoint",
@@ -178,17 +178,15 @@ def config_from_args(args: argparse.Namespace) -> BenchmarkConfig:
         raise SystemExit("Pass exactly one --our-run. Each checkpoint gets its own output folder.")
     repo_root = Path(args.repo_root).resolve()
     baselines = [name.strip() for name in args.baselines.split(",") if name.strip()]
-    brain_mask_path, train_maps_glob = dataset_files_for_run(our_runs[0], repo_root)
-    if args.train_maps_glob:
-        train_maps_glob = args.train_maps_glob
+    brain_mask_path = brain_mask_for_run(our_runs[0], repo_root)
     return BenchmarkConfig(
         registry_path=args.registry,
         our_runs=our_runs,
         our_checkpoint=args.our_checkpoint,
         baselines=baselines,
-        train_maps_glob=train_maps_glob,
+        train_maps_glob=args.train_maps_glob,
         brain_mask_path=brain_mask_path,
-        output_dir=str(output_dir_for_run(our_runs[0], repo_root)),
+        output_dir=args.output_dir or str(output_dir_for_run(our_runs[0], repo_root)),
         official_checkpoint=args.official_checkpoint,
         official_bert_dir=args.official_bert_dir,
         neuroquery_data_dir=args.neuroquery_data_dir,
@@ -692,7 +690,10 @@ def build_predictors(config: BenchmarkConfig, repo_root: Path, reference_image) 
     for baseline in config.baselines:
         try:
             if baseline == "mean_train_map":
-                paths = training_map_paths(config.train_maps_glob, repo_root)
+                if len(config.our_runs) != 1:
+                    raise ValueError("The mean-map baseline requires exactly one training run")
+                run_dir = repo_root / config.our_runs[0]
+                paths = training_map_paths(run_dir, repo_root, config.train_maps_glob)
                 predictors.append(MeanTrainingMapPredictor(paths))
             elif baseline in {"text2brain", "official_text2brain", "ngohgia_text2brain"}:
                 checkpoint = Path(config.official_checkpoint)

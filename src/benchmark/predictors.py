@@ -62,21 +62,24 @@ def average_activation_maps(map_paths: list[Path]) -> np.ndarray:
     return (total / count).astype(np.float32)
 
 
-def training_map_paths(pattern: str, repo_root: Path) -> list[Path]:
-    """Expand a glob of training maps relative to the repository root.
+def training_map_paths(
+    run_dir: Path, repo_root: Path, pattern: str | None = None,
+) -> list[Path]:
+    """Select the activation maps actually assigned to this run's training split."""
+    from glob import glob
 
-    Args:
-        pattern (str): Glob such as ``data/<dataset>/processed/activation_maps/**/*.npy``.
-        repo_root (Path): Repository root.
+    from src.training.config import load_train_config
+    from src.training.datamodule import Text2BrainDataModule
 
-    Returns:
-        list[Path]: Matching files, excluding ``brain_mask.npy``.
-    """
-    return [
-        path
-        for path in sorted(repo_root.glob(pattern))
-        if path.is_file() and path.name != "brain_mask.npy"
-    ]
+    config = load_train_config(run_dir / "train_config.json")
+    rows = Text2BrainDataModule(config, repo_root).load_split_rows(("train",))["train"]
+    paths = [Path(row["npy_path"]) for row in rows]
+    if pattern is not None:
+        allowed = {Path(path).resolve() for path in glob(str(repo_root / pattern), recursive=True)}
+        paths = [path for path in paths if path.resolve() in allowed]
+    if not paths:
+        raise ValueError(f"No training activation maps selected for {run_dir}")
+    return sorted(paths)
 
 
 class OurModelPredictor:
